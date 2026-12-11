@@ -1,0 +1,323 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Server wires all /v1/* HTTP/UDS endpoints for gateway-ctl.
+type Server struct {
+	cfg          Config
+	supervisor   *Supervisor
+	logs         *LogBuffer
+	dataplane    *DataplaneHook
+	auth         *AuthMiddleware
+	agentVersion string
+	mux          *http.ServeMux
+}
+
+func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *DataplaneHook, agentVersion string) *Server {
+	s := &Server{
+		cfg:          cfg,
+		supervisor:   sup,
+		logs:         logs,
+		dataplane:    dataplane,
+		auth:         NewAuthMiddleware(cfg.Tokens()),
+		agentVersion: agentVersion,
+		mux:          http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler(kind transportKind) http.Handler {
+	return s.auth.Wrap(kind, s.mux)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/v1/healthz", s.handleHealthz)
+	s.mux.HandleFunc("/v1/health", s.handleHealthz)
+	s.mux.HandleFunc("/v1/info", s.handleInfo)
+	s.mux.HandleFunc("/v1/validate", s.handleValidate)
+	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
+	s.mux.HandleFunc("/v1/apply", s.handleApply)
+	s.mux.HandleFunc("/v1/reload", s.handleReload)
+	s.mux.HandleFunc("/v1/service/reload", s.handleReload)
+	s.mux.HandleFunc("/v1/rollback", s.handleRollback)
+	s.mux.HandleFunc("/v1/logs", s.handleLogs)
+	s.mux.HandleFunc("/v1/logs/failover", s.handleFailoverLogs)
+	s.mux.HandleFunc("/v1/diagnostics", s.handleDiagnostics)
+	s.mux.HandleFunc("/v1/diagnostics/pbr-return", s.handleDiagnostics)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	payload := s.supervisor.HealthSnapshot(r.Context())
+	status := http.StatusOK
+	if ok, _ := payload["ok"].(bool); !ok {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, payload)
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.supervisor.InfoSnapshot(s.agentVersion, runtime.GOARCH))
+}
+
+func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var req ValidateRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	subCerts := true
+	if req.SubstituteMissingCerts != nil {
+		subCerts = *req.SubstituteMissingCerts
+	}
+	res := s.supervisor.ValidateConfig(r.Context(), req.ConfigJSON, subCerts)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var req ApplyRequest
+	if err := s.decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	var verifyTimeout time.Duration
+	if req.VerifyTimeoutSec > 0 {
+		verifyTimeout = time.Duration(req.VerifyTimeoutSec) * time.Second
+	}
+	res, status := s.supervisor.ApplyConfig(r.Context(), req.ConfigJSON, strings.TrimSpace(req.CommitSHA), verifyTimeout)
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var req struct {
+		VerifyTimeoutSec int `json:"verify_timeout_sec"`
+	}
+	if r.ContentLength != 0 {
+		if err := s.decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	}
+	var verifyTimeout time.Duration
+	if req.VerifyTimeoutSec > 0 {
+		verifyTimeout = time.Duration(req.VerifyTimeoutSec) * time.Second
+	}
+	res, status := s.supervisor.Reload(r.Context(), verifyTimeout)
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var req struct {
+		VerifyTimeoutSec int `json:"verify_timeout_sec"`
+	}
+	if r.ContentLength != 0 {
+		if err := s.decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	}
+	var verifyTimeout time.Duration
+	if req.VerifyTimeoutSec > 0 {
+		verifyTimeout = time.Duration(req.VerifyTimeoutSec) * time.Second
+	}
+	res, status := s.supervisor.Rollback(r.Context(), verifyTimeout)
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleFailoverLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Get("source") == "" {
+		q.Set("source", "failover")
+	}
+	if q.Get("tail") == "" && q.Get("limit") != "" {
+		q.Set("tail", q.Get("limit"))
+	}
+	r.URL.RawQuery = q.Encode()
+	s.handleLogs(w, r)
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	q := r.URL.Query()
+	source := strings.ToLower(strings.TrimSpace(q.Get("source")))
+	if source == "" {
+		source = "all"
+	}
+	level := strings.ToLower(strings.TrimSpace(q.Get("level")))
+	tail := 100
+	if rawTail := strings.TrimSpace(q.Get("tail")); rawTail != "" {
+		if n, err := strconv.Atoi(rawTail); err == nil && n > 0 {
+			tail = n
+		}
+	} else if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			tail = n
+		}
+	}
+	if tail > maxLogTailLimit {
+		tail = maxLogTailLimit
+	}
+
+	streamMode := strings.ToLower(strings.TrimSpace(q.Get("stream")))
+	if streamMode == "sse" || streamMode == "true" {
+		s.serveLogsSSE(w, r, source, level, tail)
+		return
+	}
+
+	entries := s.logs.Query(source, level, tail)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"source":  source,
+		"level":   level,
+		"count":   len(entries),
+		"entries": entries,
+	})
+}
+
+func (s *Server) serveLogsSSE(w http.ResponseWriter, r *http.Request, source, level string, tail int) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "streaming unsupported"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	// Subscribe before reading history to avoid gaps.
+	ch, cancel := s.logs.Subscribe()
+	defer cancel()
+
+	for _, e := range s.logs.Query(source, level, tail) {
+		if err := writeSSEEvent(w, "log", e); err != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case entry, open := <-ch:
+			if !open {
+				return
+			}
+			if !entryMatchesFilter(entry, source, level) {
+				continue
+			}
+			if err := writeSSEEvent(w, "log", entry); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSEEvent(w io.Writer, event string, payload any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, string(b))
+	return err
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	diag := CollectDiagnostics(r.Context(), s.cfg, s.supervisor.CurrentOverlay(), s.dataplane)
+	writeJSON(w, http.StatusOK, diag)
+}
+
+func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	limit := s.cfg.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("request body exceeds limit of %d bytes", maxBytesErr.Limit),
+		})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"ok":    false,
+		"error": fmt.Sprintf("invalid JSON request body: %v", err),
+	})
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter, allowed string) {
+	w.Header().Set("Allow", allowed)
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+		"ok":    false,
+		"error": fmt.Sprintf("method not allowed; use %s", allowed),
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

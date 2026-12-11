@@ -66,8 +66,8 @@ def test_create_gateway_driver_selection_and_metadata(tmp_path):
     nmeta = drv_native.metadata()
     assert nmeta["driver_name"] == "native_agent"
     assert nmeta["ssh_available"] is False
+    assert nmeta["control_available"] is True
     assert nmeta["control_endpoint"] == "unix:///run/policygate/gateway-ctl.sock"
-    assert nmeta["phase2_stub"] is True
 
     # Invalid driver raises ValueError
     cfg_bad = _make_settings(tmp_path, gateway_driver="unknown_driver")
@@ -132,22 +132,22 @@ def test_legacy_ssh_driver_pbr_probe_and_operations(monkeypatch):
     assert pbr_err["status"] == "error"
 
 
-def test_native_agent_driver_phase2_contract():
+def test_native_agent_driver_unconfigured_graceful_behavior():
     drv = NativeAgentDriver(
         base_url="http://127.0.0.1:9095",
-        control_url="http://127.0.0.1:9099",
+        control_socket="",
+        control_url="",
     )
     assert drv.driver_name == "native_agent"
-    assert drv.control_endpoint == "http://127.0.0.1:9099"
+    assert drv.ssh_available is False
+    assert drv.control_available is False
     assert drv.build_ws_url("logs", "level=warning") == "ws://127.0.0.1:9095/logs?level=warning"
     assert drv.get_failover_logs() == []
+    assert drv.validate_remote_config("{}")[0] == "skipped"
+    assert drv.apply_config("{}")[0] is False
+    assert drv.reload_gateway()[0] is False
     pbr = drv.probe_pbr_return()
     assert pbr["status"] == "skipped"
-    assert "Phase 2" in pbr["summary"]
-    with pytest.raises(NotImplementedError):
-        drv.validate_remote_config("{}")
-    with pytest.raises(NotImplementedError):
-        drv.reload_gateway()
 
 
 def test_system_status_exposes_gateway_metadata(test_env):

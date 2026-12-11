@@ -270,6 +270,17 @@ def _validate_singbox(
     except Exception as exc:
         return "error", f"sing-box JSON 解析失败: {exc}"
 
+    driver = gateway_driver or create_gateway_driver(settings) if check_router else None
+    if check_router and driver is not None and driver.driver_name == "native_agent" and driver.control_available:
+        try:
+            r_status, r_detail = driver.validate_remote_config(content)
+            if r_status == "ok":
+                return "ok", r_detail
+            if r_status == "error":
+                return "error", r_detail
+        except Exception as exc:
+            return "error", f"原生网关远端校验失败（{exc}）"
+
     local_msg: str | None = None
     if settings.has_singbox():
         with tempfile.TemporaryDirectory(prefix="pp-singbox-") as td:
@@ -313,7 +324,7 @@ def _validate_singbox(
 
     if check_router:
         driver = gateway_driver or create_gateway_driver(settings)
-        if driver.ssh_available or driver.driver_name != "legacy_ssh":
+        if driver.control_available:
             try:
                 r_status, r_detail = driver.validate_remote_config(content)
                 if r_status == "ok":
@@ -332,7 +343,7 @@ def _validate_singbox(
     if local_msg:
         return "ok", local_msg
 
-    return "skipped", "离线/开发模式：未配置 sing-box 二进制或 ROUTER_SSH，已完成 JSON 结构校验"
+    return "skipped", "离线/开发模式：未配置 sing-box 二进制或网关控制通道，已完成 JSON 结构校验"
 
 
 def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None = None) -> tuple[str, str]:
@@ -513,9 +524,11 @@ async def run_validation_pipeline(
     check_remote: bool = False,
     check_router: bool = True,
     reload_momo: bool = False,
+    reload_gateway: bool | None = None,
     gateway_driver: GatewayDriver | None = None,
 ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """Stream SSE events for the 5-step compile -> render -> validate -> diff -> (publish) pipeline."""
+    should_reload_gateway = reload_gateway if reload_gateway is not None else reload_momo
     steps_state: list[dict[str, Any]] = [
         {"step": 1, "title": "编译策略", "status": "pending", "detail": ""},
         {"step": 2, "title": "生成三端与设备配置", "status": "pending", "detail": ""},
@@ -756,6 +769,7 @@ async def run_validation_pipeline(
                 "applied": False,
                 "no_changes": True,
                 "momo_reloaded": False,
+                "gateway_reloaded": False,
                 "steps": steps_state,
                 "errors": all_errors,
                 "warnings": all_warnings,
@@ -803,14 +817,24 @@ async def run_validation_pipeline(
 
     yield ("log", {"step": 5, "level": "ok", "message": "✅ 线上 singbox / clash / surge 已验证与预演版本逐字节一致"})
 
-    momo_reloaded = False
-    if reload_momo:
-        if driver.ssh_available or driver.driver_name != "legacy_ssh":
-            yield ("log", {"step": 5, "level": "info", "message": f"正在通过 {driver.driver_name} 驱动通知网关重载 ..."})
+    gateway_reloaded = False
+    if should_reload_gateway:
+        if driver.control_available:
+            if driver.driver_name == "native_agent":
+                yield ("log", {"step": 5, "level": "info", "message": "正在通过 native_agent 驱动原子推送配置并探活 ..."})
+            else:
+                yield ("log", {"step": 5, "level": "info", "message": f"正在通过 {driver.driver_name} 驱动通知网关重载 ..."})
             try:
-                ok, detail = await asyncio.to_thread(driver.reload_gateway)
+                if hasattr(driver, "apply_config"):
+                    ok, detail = await asyncio.to_thread(
+                        driver.apply_config,
+                        rendered["singbox"],
+                        commit_sha=manifest["commit_sha"],
+                    )
+                else:
+                    ok, detail = await asyncio.to_thread(driver.reload_gateway)
                 if ok:
-                    momo_reloaded = True
+                    gateway_reloaded = True
                     yield ("log", {"step": 5, "level": "ok", "message": f"✅ {detail}"})
                 else:
                     all_warnings.append(detail)
@@ -819,12 +843,12 @@ async def run_validation_pipeline(
                 all_warnings.append(f"网关重载异常: {exc}")
                 yield ("log", {"step": 5, "level": "warn", "message": f"⚠️ 网关重载异常: {exc}"})
         else:
-            yield ("log", {"step": 5, "level": "info", "message": "未配置网关 SSH 控制通道，跳过网关重载"})
+            yield ("log", {"step": 5, "level": "info", "message": "未配置网关控制通道，跳过网关下发/重载"})
 
     yield _emit_step(
         4,
         "ok",
-        f"已发布 {manifest['short_sha']}" + (" · 代理网关已重载" if momo_reloaded else ""),
+        f"已发布 {manifest['short_sha']}" + (" · 代理网关已生效" if gateway_reloaded else ""),
     )
     yield (
         "result",
@@ -834,7 +858,8 @@ async def run_validation_pipeline(
             "commit_sha": manifest["commit_sha"],
             "short_sha": manifest["short_sha"],
             "published_at": manifest["published_at"],
-            "momo_reloaded": momo_reloaded,
+            "momo_reloaded": gateway_reloaded,
+            "gateway_reloaded": gateway_reloaded,
             "steps": steps_state,
             "errors": all_errors,
             "warnings": all_warnings,

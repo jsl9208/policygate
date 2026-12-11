@@ -18,8 +18,8 @@ def _make_auto_publish_callback(app_state: Any):
         settings = app_state.settings
         rt = getattr(app_state, "runtime_settings", None)
         gateway_driver = getattr(app_state, "gateway_driver", None)
-        ssh_enabled = bool(
-            gateway_driver.ssh_available
+        control_enabled = bool(
+            gateway_driver.control_available
             if gateway_driver is not None
             else (rt.router_ssh() if rt is not None else settings.router_ssh)
         )
@@ -31,8 +31,8 @@ def _make_auto_publish_callback(app_state: Any):
             apply=True,
             message=f"同步外部订阅: {sub.get('name', sub.get('id', ''))}",
             check_remote=False,
-            check_router=ssh_enabled,
-            reload_momo=ssh_enabled,
+            check_router=control_enabled,
+            reload_gateway=control_enabled,
             gateway_driver=gateway_driver,
         ):
             if ev == "result":

@@ -76,6 +76,11 @@ def get_system_status(request: Request) -> dict[str, Any]:
     manifest = store.load_live_manifest()
     router_ssh = rt.router_ssh() if rt is not None else settings.router_ssh
     deployment_mode = rt.deployment_mode() if rt is not None else "pbr_router"
+    gateway_control_available = bool(
+        gateway_driver.control_available
+        if gateway_driver is not None
+        else (bool(router_ssh) and deployment_mode != "client_only")
+    )
     return {
         "dirty": store.is_draft_dirty(),
         "has_live": store.has_live(),
@@ -85,6 +90,7 @@ def get_system_status(request: Request) -> dict[str, Any]:
             "mihomo": settings.has_mihomo(),
             "singbox": settings.has_singbox(),
             "router_ssh_configured": bool(router_ssh) and deployment_mode != "client_only",
+            "gateway_control_available": gateway_control_available,
         },
         "gateway": gateway_driver.metadata() if gateway_driver else None,
         "features": build_features_flags(request),
@@ -158,7 +164,7 @@ async def publish_apply(payload: PublishApplyRequest, request: Request) -> Strea
             message=payload.message,
             check_remote=payload.check_remote,
             check_router=payload.check_router,
-            reload_momo=payload.reload_momo,
+            reload_gateway=payload.effective_reload_gateway,
             gateway_driver=gateway_driver,
         ):
             yield _sse_pack(ev, data)
@@ -238,7 +244,7 @@ async def rollback_history(sha: str, payload: RollbackRequest, request: Request)
         message=f"Rollback to {sha[:7]}",
         check_remote=False,
         check_router=True,
-        reload_momo=payload.reload_momo,
+        reload_gateway=payload.effective_reload_gateway,
         gateway_driver=gateway_driver,
     ):
         if ev == "result":

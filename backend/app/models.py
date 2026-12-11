@@ -90,11 +90,21 @@ class PublishApplyRequest(BaseModel):
     check_remote: bool = True
     check_router: bool = True
     reload_momo: bool = True
+    reload_gateway: bool | None = None
+
+    @property
+    def effective_reload_gateway(self) -> bool:
+        return self.reload_gateway if self.reload_gateway is not None else self.reload_momo
 
 
 class RollbackRequest(BaseModel):
     auto_publish: bool = False
     reload_momo: bool = False
+    reload_gateway: bool | None = None
+
+    @property
+    def effective_reload_gateway(self) -> bool:
+        return self.reload_gateway if self.reload_gateway is not None else self.reload_momo
 
 
 class DelayTestRequest(BaseModel):

@@ -1,0 +1,4 @@
+# Official SagerNet/sing-box release archive SHA256 checksums
+# Verified against https://github.com/SagerNet/sing-box/releases/tag/v1.12.25
+a1ec76e2b6b139eb747a1b1ebee7d14b8d4be5a833596cad8070a31ef960301f  sing-box-1.12.25-linux-amd64.tar.gz
+719b76196c8b31efa636b2d8f669e314547e0da0a5ab38a75e1882d307bbd154  sing-box-1.12.25-linux-arm64.tar.gz

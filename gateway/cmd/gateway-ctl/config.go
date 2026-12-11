@@ -1,0 +1,185 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultSocketPath       = "/run/policygate/gateway-ctl.sock"
+	defaultTokenFile        = "/run/secrets/gateway-ctl/token"
+	defaultConfigPath       = "/var/lib/policygate-gateway/config.json"
+	defaultBootstrapConfig  = "/etc/policygate-gateway/bootstrap-config.json"
+	defaultSingBoxBin       = "/usr/local/bin/sing-box"
+	defaultDataplaneScript  = "/usr/local/libexec/policygate-dataplane.sh"
+	defaultNetworkMode      = "pbr_return"
+	defaultProxyEngine      = "tproxy"
+	defaultMaxRequestBytes  = 8 * 1024 * 1024 // 8 MiB
+	defaultValidateTimeout  = 15 * time.Second
+	defaultStopGraceTimeout = 5 * time.Second
+	defaultVerifyTimeout    = 10 * time.Second
+	defaultStabilityWindow  = 1 * time.Second
+	defaultProbeInterval    = 200 * time.Millisecond
+)
+
+// Config holds runtime configuration for gateway-ctl.
+type Config struct {
+	SocketPath       string
+	HTTPListen       string
+	Token            string
+	TokenFile        string
+	PrevToken        string
+	ConfigPath       string
+	BootstrapConfig  string
+	SingBoxBin       string
+	DataplaneScript  string
+	NetworkMode      string
+	ProxyEngine      string
+	ClashProbeURL    string
+	MaxRequestBytes  int64
+	ValidateTimeout  time.Duration
+	StopGraceTimeout time.Duration
+	VerifyTimeout    time.Duration
+	StabilityWindow  time.Duration
+	ProbeInterval    time.Duration
+}
+
+// LoadConfig reads gateway-ctl configuration from environment variables.
+func LoadConfig() Config {
+	socketPath := envOrDefault("GATEWAY_CTL_SOCKET", defaultSocketPath)
+	if strings.EqualFold(socketPath, "none") || strings.EqualFold(socketPath, "disabled") {
+		socketPath = ""
+	}
+
+	tokenFile := envOrDefault("GATEWAY_CTL_TOKEN_FILE", defaultTokenFile)
+	token := strings.TrimSpace(os.Getenv("GATEWAY_CTL_TOKEN"))
+	if token == "" && tokenFile != "" {
+		if raw, err := os.ReadFile(tokenFile); err == nil {
+			token = strings.TrimSpace(string(raw))
+		}
+	}
+
+	prevToken := strings.TrimSpace(os.Getenv("GATEWAY_CTL_TOKEN_PREV"))
+
+	stabilityWindow := defaultStabilityWindow
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_CTL_STABILITY_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 {
+			stabilityWindow = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	probeInterval := defaultProbeInterval
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_CTL_PROBE_INTERVAL_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 10 {
+			probeInterval = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	verifyTimeout := defaultVerifyTimeout
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_CTL_VERIFY_TIMEOUT_SEC")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec >= 1 {
+			verifyTimeout = time.Duration(sec) * time.Second
+		}
+	}
+
+	return Config{
+		SocketPath:       socketPath,
+		HTTPListen:       strings.TrimSpace(os.Getenv("GATEWAY_CTL_LISTEN")),
+		Token:            token,
+		TokenFile:        tokenFile,
+		PrevToken:        prevToken,
+		ConfigPath:       envOrDefault("GATEWAY_CONFIG_PATH", defaultConfigPath),
+		BootstrapConfig:  envOrDefault("GATEWAY_BOOTSTRAP_CONFIG", defaultBootstrapConfig),
+		SingBoxBin:       envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
+		DataplaneScript:  envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
+		NetworkMode:      strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
+		ProxyEngine:      strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
+		ClashProbeURL:    strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
+		MaxRequestBytes:  defaultMaxRequestBytes,
+		ValidateTimeout:  defaultValidateTimeout,
+		StopGraceTimeout: defaultStopGraceTimeout,
+		VerifyTimeout:    verifyTimeout,
+		StabilityWindow:  stabilityWindow,
+		ProbeInterval:    probeInterval,
+	}
+}
+
+// Validate enforces Fail-Closed startup invariants.
+func (c Config) Validate() error {
+	if c.SocketPath == "" && c.HTTPListen == "" {
+		return errors.New("at least one of GATEWAY_CTL_SOCKET or GATEWAY_CTL_LISTEN must be configured")
+	}
+	if c.HTTPListen != "" {
+		if _, _, err := net.SplitHostPort(c.HTTPListen); err != nil {
+			return fmt.Errorf("invalid GATEWAY_CTL_LISTEN %q: %w", c.HTTPListen, err)
+		}
+		if !isLoopbackListenAddr(c.HTTPListen) && c.Token == "" {
+			return fmt.Errorf(
+				"fail-closed: GATEWAY_CTL_LISTEN=%q binds a non-loopback address without GATEWAY_CTL_TOKEN or GATEWAY_CTL_TOKEN_FILE",
+				c.HTTPListen,
+			)
+		}
+	}
+	if c.ConfigPath == "" {
+		return errors.New("GATEWAY_CONFIG_PATH must not be empty")
+	}
+	if c.SingBoxBin == "" {
+		return errors.New("SINGBOX_BIN must not be empty")
+	}
+	return nil
+}
+
+// LKGPath returns the path to the Last-Known-Good configuration backup.
+func (c Config) LKGPath() string {
+	return c.ConfigPath + ".lkg"
+}
+
+// CommitMetaPath returns the path storing the last applied commit SHA metadata.
+func (c Config) CommitMetaPath() string {
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".commit_sha")
+}
+
+// Tokens returns all currently accepted Bearer tokens (primary + optional previous for rotation).
+func (c Config) Tokens() []string {
+	var tokens []string
+	if c.Token != "" {
+		tokens = append(tokens, c.Token)
+	}
+	if c.PrevToken != "" && c.PrevToken != c.Token {
+		tokens = append(tokens, c.PrevToken)
+	}
+	return tokens
+}
+
+func envOrDefault(key, fallback string) string {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+		return val
+	}
+	return fallback
+}
+
+// isLoopbackListenAddr returns true only when host is explicitly loopback (127.0.0.0/8, ::1, or localhost).
+func isLoopbackListenAddr(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback()
+}

@@ -1,10 +1,10 @@
 """GatewayDriver abstraction for decoupling PolicyGate control plane from gateway transport.
 
-Phase 1 provides:
+Provides:
 - `LegacySSHDriver` (default, `GATEWAY_DRIVER=legacy_ssh`): wraps Clash/sing-box/Mihomo HTTP & WS API
   plus optional SSH operations (remote `sing-box check`, service reload, failover logs, read-only PBR probe).
-- `NativeAgentDriver` (`GATEWAY_DRIVER=native_agent`): Phase 2 contract/stub for the containerized
-  `gateway-ctl` control daemon over Unix domain socket or internal HTTP API.
+- `NativeAgentDriver` (`GATEWAY_DRIVER=native_agent`): communicates with the containerized
+  `gateway-ctl` control daemon over Unix domain socket or internal HTTP API with Bearer authentication.
 """
 from __future__ import annotations
 
@@ -318,6 +318,10 @@ class GatewayDriver(ABC):
     def ssh_available(self) -> bool:
         return False
 
+    @property
+    def control_available(self) -> bool:
+        return self.ssh_available
+
     def metadata(self) -> dict[str, Any]:
         """Return safe, non-sensitive gateway metadata for API & UI consumption."""
         return {
@@ -326,6 +330,7 @@ class GatewayDriver(ABC):
             "base_url": self.base_url,
             "ws_base_url": self.ws_base_url,
             "ssh_available": self.ssh_available,
+            "control_available": self.control_available,
         }
 
     def get_clash_secret(self) -> str:
@@ -444,6 +449,13 @@ class GatewayDriver(ABC):
 
         Returns `(ok, detail)`.
         """
+
+    def apply_config(self, singbox_json: str, *, commit_sha: str = "") -> tuple[bool, str]:
+        """Apply rendered sing-box config to the gateway.
+
+        Default implementation delegates to `reload_gateway()` for pull-based drivers.
+        """
+        return self.reload_gateway()
 
     @abstractmethod
     def get_failover_logs(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -820,15 +832,17 @@ class LegacySSHDriver(GatewayDriver):
 
 
 class NativeAgentDriver(GatewayDriver):
-    """Phase 2 GatewayDriver interface/stub for containerized `gateway-ctl`.
+    """GatewayDriver talking to the containerized `gateway-ctl` daemon via UDS or HTTP + Bearer token.
 
-    Planned `gateway-ctl` control API contract (over Unix domain socket `GATEWAY_CTL_SOCKET`
-    such as `/run/policygate/gateway-ctl.sock` or internal HTTP `GATEWAY_CTL_URL`):
-      - `GET  /v1/health`                 -> daemon readiness & sing-box/Mihomo core metadata
-      - `POST /v1/config/check`           -> validate candidate sing-box JSON (`validate_remote_config`)
-      - `POST /v1/service/reload`         -> atomic config apply & hot reload (`reload_gateway`)
-      - `GET  /v1/logs/failover?limit=N`  -> structured failover events (`get_failover_logs`)
-      - `GET  /v1/diagnostics/pbr-return` -> read-only nftables/ip-rule inspection (`probe_pbr_return`)
+    Supported `gateway-ctl` `/v1/*` endpoints:
+      - `GET  /v1/healthz`      -> daemon readiness & sing-box process status (`get_gateway_health`)
+      - `GET  /v1/info`         -> version, capabilities, active config overlay (`get_gateway_info`)
+      - `POST /v1/validate`     -> non-destructive `sing-box check` (`validate_remote_config`)
+      - `POST /v1/apply`        -> atomic config apply with LKG auto-rollback (`apply_config`)
+      - `POST /v1/reload`       -> validate & reload active config (`reload_gateway`)
+      - `POST /v1/rollback`     -> restore LKG backup & restart (`rollback_gateway`)
+      - `GET  /v1/logs`         -> in-memory ring-buffer logs (`get_failover_logs`)
+      - `GET  /v1/diagnostics`  -> read-only dataplane / sysctl / PBR inspection (`probe_pbr_return`)
 
     Clash HTTP & WebSocket endpoints remain directly accessible via `base_url`.
     """
@@ -841,12 +855,22 @@ class NativeAgentDriver(GatewayDriver):
         *,
         control_socket: str = "",
         control_url: str = "",
+        control_token: str = "",
+        control_token_file: str = "/run/secrets/gateway-ctl/token",
         store: Any = None,
         runtime_settings: Any = None,
+        request_timeout: float = 20.0,
     ) -> None:
         super().__init__(base_url=base_url, store=store, runtime_settings=runtime_settings)
         self.control_socket = (control_socket or "").strip()
         self.control_url = (control_url or "").strip().rstrip("/")
+        self.control_token = (control_token or "").strip()
+        self.control_token_file = (control_token_file or "").strip()
+        self.request_timeout = float(request_timeout)
+
+    @property
+    def control_available(self) -> bool:
+        return self.deployment_mode != "client_only" and bool(self.control_socket or self.control_url)
 
     @property
     def control_endpoint(self) -> str:
@@ -856,37 +880,311 @@ class NativeAgentDriver(GatewayDriver):
             return self.control_url
         return "unix:///run/policygate/gateway-ctl.sock"
 
+    def _resolve_control_token(self) -> str:
+        if self.control_token:
+            return self.control_token
+        candidates: list[Path] = []
+        if self.control_token_file:
+            candidates.append(Path(self.control_token_file))
+        if self.store is not None and getattr(self.store, "secrets_dir", None):
+            candidates.append(Path(self.store.secrets_dir) / "gateway-ctl.token")
+        for path in candidates:
+            try:
+                if path.is_file():
+                    tok = path.read_text(encoding="utf-8").strip()
+                    if tok:
+                        return tok
+            except OSError:
+                continue
+        return ""
+
+    def _make_control_client(self, timeout: float) -> httpx.Client:
+        if self.control_socket:
+            transport = httpx.HTTPTransport(uds=self.control_socket)
+            return httpx.Client(
+                transport=transport,
+                base_url="http://gateway-ctl.local",
+                timeout=timeout,
+                trust_env=False,
+            )
+        return httpx.Client(
+            base_url=self.control_url,
+            timeout=timeout,
+            trust_env=False,
+        )
+
+    def _request_control(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        if not self.control_socket and not self.control_url:
+            return 0, None, "未配置 gateway-ctl 控制口（GATEWAY_CTL_SOCKET 或 GATEWAY_CTL_URL）"
+
+        token = self._resolve_control_token()
+        known_secrets = tuple(s for s in (token, self.get_clash_secret()) if s)
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        req_timeout = timeout if timeout is not None else self.request_timeout
+        try:
+            with self._make_control_client(req_timeout) as client:
+                resp = client.request(
+                    method=method,
+                    url=path,
+                    headers=headers,
+                    json=json_body,
+                    params=params,
+                )
+        except httpx.TimeoutException as exc:
+            return 0, None, f"gateway-ctl 请求超时：{redact_secrets(exc, *known_secrets)}"
+        except Exception as exc:
+            return 0, None, f"无法连接 gateway-ctl（{self.control_endpoint}）：{redact_secrets(exc, *known_secrets)}"
+
+        data: dict[str, Any] | None = None
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = None
+
+        err_msg = ""
+        if data is not None and data.get("error"):
+            err_msg = redact_secrets(str(data.get("error")), *known_secrets)
+        elif resp.status_code >= 400:
+            body_preview = redact_secrets((resp.text or "").strip()[:300], *known_secrets)
+            err_msg = body_preview or f"HTTP {resp.status_code}"
+
+        return resp.status_code, data, err_msg
+
     def metadata(self) -> dict[str, Any]:
         base = super().metadata()
         base["control_endpoint"] = self.control_endpoint
-        base["phase2_stub"] = True
+        base["control_token_configured"] = bool(self._resolve_control_token())
         return base
 
+    def get_gateway_health(self) -> dict[str, Any]:
+        if not self.control_available:
+            return {
+                "ok": False,
+                "status": "unconfigured",
+                "error": "未配置 gateway-ctl 控制口",
+            }
+        status, data, err = self._request_control("GET", "/v1/healthz", timeout=5.0)
+        if status in (200, 503) and data is not None:
+            return data
+        if status in (401, 403):
+            return {"ok": False, "status": "unauthorized", "error": "gateway-ctl 鉴权失败（请检查 Bearer Token）"}
+        return {"ok": False, "status": "unreachable", "error": err or f"HTTP {status}"}
+
+    def get_gateway_info(self) -> dict[str, Any]:
+        if not self.control_available:
+            return {"ok": False, "error": "未配置 gateway-ctl 控制口"}
+        status, data, err = self._request_control("GET", "/v1/info", timeout=8.0)
+        if status == 200 and data is not None:
+            result = dict(data)
+            result.setdefault("ok", True)
+            return result
+        if status in (401, 403):
+            return {"ok": False, "error": "gateway-ctl 鉴权失败（请检查 Bearer Token）"}
+        return {"ok": False, "error": err or f"获取网关信息失败（HTTP {status}）"}
+
     def validate_remote_config(self, singbox_json: str) -> tuple[str, str]:
-        raise NotImplementedError(
-            f"NativeAgentDriver.validate_remote_config 将在 Phase 2 通过 gateway-ctl ({self.control_endpoint}) "
-            "POST /v1/config/check 实现"
+        if self.deployment_mode == "client_only":
+            return "skipped", "当前为纯客户端订阅模式，跳过原生网关 sing-box 校验"
+        if not self.control_available:
+            return "skipped", "未配置 gateway-ctl 控制口，跳过原生网关 sing-box 校验"
+
+        status, data, err = self._request_control(
+            "POST",
+            "/v1/validate",
+            json_body={"config_json": singbox_json, "substitute_missing_certs": True},
+            timeout=max(20.0, self.request_timeout),
         )
+        if status in (401, 403):
+            return "error", "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
+        if status == 200 and data is not None:
+            if data.get("ok"):
+                ver = str(data.get("singbox_version") or "").strip()
+                ver_label = f"sing-box {ver}" if ver and ver != "unknown" else "sing-box"
+                return "ok", f"原生网关 {ver_label} 校验通过"
+            detail = err or "未知校验错误"
+            return "error", f"原生网关 sing-box 校验失败: {detail}"
+        return "error", f"原生网关校验请求失败: {err or f'HTTP {status}'}"
+
+    def apply_config(self, singbox_json: str, *, commit_sha: str = "") -> tuple[bool, str]:
+        if self.deployment_mode == "client_only":
+            return False, "当前为纯客户端订阅模式，跳过原生网关配置下发"
+        if not self.control_available:
+            return False, "未配置 gateway-ctl 控制口，跳过原生网关配置下发"
+
+        status, data, err = self._request_control(
+            "POST",
+            "/v1/apply",
+            json_body={
+                "config_json": singbox_json,
+                "commit_sha": commit_sha,
+                "verify_timeout_sec": 10,
+            },
+            timeout=max(25.0, self.request_timeout),
+        )
+        if status in (401, 403):
+            return False, "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
+        if status == 409:
+            return False, "原生网关正在执行另一次配置应用，请稍后重试（409 Conflict）"
+        if status == 422:
+            return False, f"原生网关预检未通过，线上进程保持运行：{err or 'sing-box check failed'}"
+        if status == 200 and data is not None and data.get("ok"):
+            pid = data.get("pid")
+            pid_note = f"（PID {pid}）" if pid else ""
+            return True, f"原生网关已原子应用配置并探活通过{pid_note}"
+        if data is not None and data.get("rolled_back"):
+            return False, f"原生网关新配置探活失败，已自动回滚至 LKG：{err or 'runtime verification failed'}"
+        return False, f"原生网关配置应用失败：{err or f'HTTP {status}'}"
 
     def reload_gateway(self) -> tuple[bool, str]:
-        raise NotImplementedError(
-            f"NativeAgentDriver.reload_gateway 将在 Phase 2 通过 gateway-ctl ({self.control_endpoint}) "
-            "POST /v1/service/reload 实现"
+        if self.deployment_mode == "client_only":
+            return False, "当前为纯客户端订阅模式，跳过原生网关重载"
+        if not self.control_available:
+            return False, "未配置 gateway-ctl 控制口，跳过原生网关重载"
+
+        status, data, err = self._request_control(
+            "POST",
+            "/v1/reload",
+            json_body={"verify_timeout_sec": 10},
+            timeout=max(25.0, self.request_timeout),
         )
+        if status in (401, 403):
+            return False, "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
+        if status == 409:
+            return False, "原生网关正在执行另一次重载操作（409 Conflict）"
+        if status == 200 and data is not None and data.get("ok"):
+            pid = data.get("pid")
+            pid_note = f"（PID {pid}）" if pid else ""
+            return True, f"原生网关已重载生效{pid_note}"
+        return False, f"原生网关重载失败：{err or f'HTTP {status}'}"
+
+    def rollback_gateway(self) -> tuple[bool, str]:
+        if self.deployment_mode == "client_only":
+            return False, "当前为纯客户端订阅模式，跳过原生网关回滚"
+        if not self.control_available:
+            return False, "未配置 gateway-ctl 控制口，跳过原生网关回滚"
+
+        status, data, err = self._request_control(
+            "POST",
+            "/v1/rollback",
+            json_body={"verify_timeout_sec": 10},
+            timeout=max(25.0, self.request_timeout),
+        )
+        if status in (401, 403):
+            return False, "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）"
+        if status == 404:
+            return False, "原生网关不存在可回滚的 LKG 备份配置"
+        if status == 409:
+            return False, "原生网关正在执行另一次操作（409 Conflict）"
+        if status == 200 and data is not None and data.get("ok"):
+            pid = data.get("pid")
+            pid_note = f"（PID {pid}）" if pid else ""
+            return True, f"原生网关已回滚至 LKG 配置并探活通过{pid_note}"
+        return False, f"原生网关回滚失败：{err or f'HTTP {status}'}"
 
     def get_failover_logs(self, limit: int = 30) -> list[dict[str, Any]]:
-        # Non-fatal stub so runtime overview continues working in Phase 2 bring-up
-        return []
+        if not self.control_available:
+            return []
+        clamped = max(1, min(int(limit), 500))
+        status, data, _err = self._request_control(
+            "GET",
+            "/v1/logs",
+            params={"source": "all", "tail": clamped},
+            timeout=6.0,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return []
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            ts = str(item.get("timestamp") or "")
+            level = str(item.get("level") or "info")
+            msg = str(item.get("message") or "")
+            src = str(item.get("source") or "agent")
+            result.append(
+                {
+                    "timestamp": ts,
+                    "level": level,
+                    "source": src,
+                    "message": msg,
+                    "raw": f"[{src}] {msg}",
+                }
+            )
+        result.reverse()
+        return result[:clamped]
 
     def probe_pbr_return(self) -> dict[str, Any]:
+        mode = self.deployment_mode
+        if mode == "client_only":
+            return {
+                "status": "skipped",
+                "summary": "当前为纯客户端订阅模式，无需探测网关对称回程（PBR Return）",
+                "details": {
+                    "driver": self.driver_name,
+                    "deployment_mode": mode,
+                    "control_endpoint": self.control_endpoint,
+                },
+            }
+        if not self.control_available:
+            return {
+                "status": "skipped",
+                "summary": "未配置 gateway-ctl 控制口，已跳过原生网关诊断探测",
+                "details": {
+                    "driver": self.driver_name,
+                    "deployment_mode": mode,
+                    "control_endpoint": self.control_endpoint,
+                },
+            }
+
+        status, data, err = self._request_control("GET", "/v1/diagnostics", timeout=8.0)
+        if status in (401, 403):
+            return {
+                "status": "error",
+                "summary": "gateway-ctl 鉴权失败（请检查控制面 Bearer Token）",
+                "details": {"driver": self.driver_name, "error": "unauthorized"},
+            }
+        if status != 200 or not isinstance(data, dict):
+            return {
+                "status": "error",
+                "summary": f"原生网关诊断探测失败：{err or f'HTTP {status}'}",
+                "details": {"driver": self.driver_name, "error": err or f"HTTP {status}"},
+            }
+
+        pbr = data.get("pbr_return") if isinstance(data.get("pbr_return"), dict) else {}
+        pbr_status = str(pbr.get("status") or "warn")
+        pbr_summary = str(pbr.get("summary") or "原生网关已完成诊断探测")
+        details = {
+            "driver": self.driver_name,
+            "network_mode": data.get("network_mode"),
+            "proxy_engine": data.get("proxy_engine"),
+            "sysctls": data.get("sysctls"),
+            "dataplane": data.get("dataplane"),
+            "dns_inbound": data.get("dns_inbound"),
+            "pbr_return_table_present": bool(pbr.get("table_present", False)),
+            "policy_ip_rules": pbr.get("policy_ip_rules") or [],
+            "pbr_table_preview": pbr.get("table_preview") or [],
+            "packet_counters": pbr.get("packet_counters") or {},
+        }
         return {
-            "status": "skipped",
-            "summary": "NativeAgentDriver (gateway-ctl) 对称回程探测将在 Phase 2 接入",
-            "details": {
-                "driver": self.driver_name,
-                "control_endpoint": self.control_endpoint,
-                "planned_endpoint": "GET /v1/diagnostics/pbr-return",
-            },
+            "status": pbr_status,
+            "summary": pbr_summary,
+            "details": details,
         }
 
 
@@ -914,6 +1212,8 @@ def create_gateway_driver(
             base_url=base_url,
             control_socket=settings.gateway_ctl_socket,
             control_url=settings.gateway_ctl_url,
+            control_token=settings.gateway_ctl_token,
+            control_token_file=settings.gateway_ctl_token_file,
             store=store,
             runtime_settings=runtime_settings,
         )

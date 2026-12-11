@@ -43,6 +43,8 @@ class Settings:
     gateway_local_check_url: str = "http://127.0.0.1:9095/version"
     gateway_ctl_socket: str = ""
     gateway_ctl_url: str = ""
+    gateway_ctl_token: str = ""
+    gateway_ctl_token_file: str = "/run/secrets/gateway-ctl/token"
     agh_env_path: Path | None = None
     diag_domestic_domain: str = "www.baidu.com"
     diag_overseas_domain: str = "www.google.com"
@@ -163,6 +165,9 @@ def load_settings() -> Settings:
         or "http://127.0.0.1:9095/version",
         gateway_ctl_socket=os.environ.get("GATEWAY_CTL_SOCKET", "").strip(),
         gateway_ctl_url=os.environ.get("GATEWAY_CTL_URL", "").strip().rstrip("/"),
+        gateway_ctl_token=os.environ.get("GATEWAY_CTL_TOKEN", "").strip(),
+        gateway_ctl_token_file=os.environ.get("GATEWAY_CTL_TOKEN_FILE", "/run/secrets/gateway-ctl/token").strip()
+        or "/run/secrets/gateway-ctl/token",
         agh_env_path=agh_env_path,
         diag_domestic_domain=os.environ.get("DIAG_DOMESTIC_DOMAIN", "www.baidu.com").strip() or "www.baidu.com",
         diag_overseas_domain=os.environ.get("DIAG_OVERSEAS_DOMAIN", "www.google.com").strip() or "www.google.com",
