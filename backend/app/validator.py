@@ -373,18 +373,122 @@ def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None =
 
 
 def _validate_surge(content: str, expect_wg_ip: str | None = None) -> tuple[str, str, list[str]]:
-    """Validate Surge conf: no missing source, required sections, optional WireGuard HomeWG."""
+    """Validate Surge conf: no missing source, required sections, underlying-proxy refs/cycles, optional WireGuard HomeWG."""
     warnings: list[str] = []
-    missing_sources = [l for l in content.splitlines() if l.startswith("# [no surge source]")]
+    lines = content.splitlines()
+    missing_sources = [l for l in lines if l.startswith("# [no surge source]")]
     if missing_sources:
         return "error", f"Surge 有 {len(missing_sources)} 条规则缺少来源: {missing_sources[0]}", warnings
 
-    skipped = [l[2:] for l in content.splitlines() if l.startswith("# [skipped:")]
+    skipped = [l[2:] for l in lines if l.startswith("# [skipped:")]
     warnings.extend(skipped)
 
     for sec in ("[General]", "[Proxy]", "[Proxy Group]", "[Rule]"):
         if sec not in content:
             return "error", f"Surge 配置缺少段 {sec}", warnings
+
+    # Static validation of [Proxy] underlying-proxy targets & cycle detection
+    declared_proxies: set[str] = set()
+    declared_groups: set[str] = set()
+    group_members: dict[str, list[str]] = {}
+    subnet_groups: set[str] = set()
+    underlying_refs: dict[str, str] = {}
+    section = ""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if "=" not in stripped:
+            continue
+        lhs, rhs = stripped.split("=", 1)
+        entry_name = lhs.strip()
+        if not entry_name:
+            continue
+        if section == "Proxy":
+            declared_proxies.add(entry_name)
+            for part in rhs.split(","):
+                item = part.strip()
+                if "=" not in item:
+                    continue
+                k, v = item.split("=", 1)
+                if k.strip().lower() == "underlying-proxy":
+                    underlying_refs[entry_name] = v.strip()
+        elif section == "Proxy Group":
+            declared_groups.add(entry_name)
+            parts = [p.strip() for p in rhs.split(",") if p.strip()]
+            if parts:
+                if parts[0].lower() == "subnet":
+                    subnet_groups.add(entry_name)
+                else:
+                    group_members[entry_name] = [p for p in parts[1:] if "=" not in p]
+
+    disallowed_builtin = {
+        "direct",
+        "reject",
+        "reject-drop",
+        "reject-tinygif",
+        "reject-no-drop",
+        "block",
+        "compatible",
+        "🎯 全球直连",
+    }
+    valid_targets = declared_proxies | declared_groups
+    for proxy_name, target in underlying_refs.items():
+        if not target:
+            return "error", f"Surge [Proxy] 节点 '{proxy_name}' 的 underlying-proxy 不能为空", warnings
+        if target.lower() in disallowed_builtin:
+            return "error", f"Surge [Proxy] 节点 '{proxy_name}' 的 underlying-proxy 不能指向内置策略 '{target}'", warnings
+        if target == proxy_name:
+            return "error", f"Surge [Proxy] 节点 '{proxy_name}' 的 underlying-proxy 存在自引用", warnings
+        if target not in valid_targets:
+            return "error", f"Surge [Proxy] 节点 '{proxy_name}' 的 underlying-proxy 指向未定义策略 '{target}'", warnings
+
+    # Direct proxy-to-proxy cycle check
+    for start in underlying_refs:
+        path: list[str] = [start]
+        visited: set[str] = {start}
+        cur = underlying_refs[start]
+        while cur in underlying_refs:
+            if cur in visited:
+                cycle = " -> ".join(path[path.index(cur):] + [cur])
+                return "error", f"Surge [Proxy] underlying-proxy 存在循环引用: {cycle}", warnings
+            visited.add(cur)
+            path.append(cur)
+            cur = underlying_refs[cur]
+
+    # Groundedness check for group-mediated inevitable cycles (e.g. A -> Group -> [A])
+    if underlying_refs:
+        grounded: set[str] = {
+            "DIRECT",
+            "REJECT",
+            "REJECT-DROP",
+            "REJECT-TINYGIF",
+            "REJECT-NO-DROP",
+            "COMPATIBLE",
+        }
+        grounded.update(p for p in declared_proxies if p not in underlying_refs)
+        grounded.update(subnet_groups)
+        changed = True
+        while changed:
+            changed = False
+            for proxy_name, target in underlying_refs.items():
+                if proxy_name not in grounded and target in grounded:
+                    grounded.add(proxy_name)
+                    changed = True
+            for gname, members in group_members.items():
+                if gname not in grounded and any(m in grounded for m in members):
+                    grounded.add(gname)
+                    changed = True
+        for proxy_name, target in underlying_refs.items():
+            if proxy_name not in grounded:
+                return (
+                    "error",
+                    f"Surge [Proxy] 节点 '{proxy_name}' 的 underlying-proxy '{target}' 存在循环引用",
+                    warnings,
+                )
 
     wg_info = ""
     if expect_wg_ip is not None:

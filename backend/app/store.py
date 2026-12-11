@@ -531,6 +531,7 @@ class PolicyStore:
     def load_all_node_records(self) -> list[dict[str, Any]]:
         """Merge manual nodes + enabled external subscription cached nodes with deterministic tag deduplication."""
         import copy
+        from .node_parser import normalize_detour
         from .subscriptions import slugify_subscription_name
 
         records: list[dict[str, Any]] = []
@@ -547,15 +548,35 @@ class PolicyStore:
             seen_tags.add(tag)
             return tag
 
+        def _rewrite_source_detours(source_records: list[dict[str, Any]], tag_map: dict[str, str]) -> None:
+            for rec in source_records:
+                ob = rec.get("outbound")
+                if not isinstance(ob, dict) or "detour" not in ob:
+                    continue
+                detour = normalize_detour(ob.get("detour"))
+                if not detour:
+                    ob.pop("detour", None)
+                elif detour in tag_map:
+                    ob["detour"] = tag_map[detour]
+                else:
+                    ob["detour"] = detour
+
         # 1. Manual nodes first (preserving exact order & enabled state)
+        manual_records: list[dict[str, Any]] = []
+        manual_tag_map: dict[str, str] = {}
         for n in self.load_nodes():
             rec = copy.deepcopy(n)
             ob = rec.get("outbound") or {}
             if rec.get("enabled", True):
-                ob["tag"] = _dedup_tag(ob.get("tag", ""))
+                orig_tag = str(ob.get("tag") or "").strip() or "node"
+                final_tag = _dedup_tag(orig_tag)
+                manual_tag_map.setdefault(orig_tag, final_tag)
+                ob["tag"] = final_tag
             rec["outbound"] = ob
             rec["source"] = "manual"
-            records.append(rec)
+            manual_records.append(rec)
+        _rewrite_source_detours(manual_records, manual_tag_map)
+        records.extend(manual_records)
 
         # 2. Enabled external subscriptions cached outbounds
         if self.subscriptions_path.is_file():
@@ -590,12 +611,17 @@ class PolicyStore:
                     if ts and ts not in sub_tags:
                         sub_tags.append(ts)
 
+                sub_records: list[dict[str, Any]] = []
+                sub_tag_map: dict[str, str] = {}
                 for idx, raw_ob in enumerate(obs):
                     if not isinstance(raw_ob, dict):
                         continue
                     ob = copy.deepcopy(raw_ob)
-                    ob["tag"] = _dedup_tag(ob.get("tag", ""))
-                    records.append({
+                    orig_tag = str(ob.get("tag") or "").strip() or "node"
+                    final_tag = _dedup_tag(orig_tag)
+                    sub_tag_map.setdefault(orig_tag, final_tag)
+                    ob["tag"] = final_tag
+                    sub_records.append({
                         "id": f"sub:{sub_id}:{idx}",
                         "enabled": True,
                         "outbound": ob,
@@ -605,6 +631,8 @@ class PolicyStore:
                         "source": f"subscription:{sub_name}",
                         "subscription_id": sub_id,
                     })
+                _rewrite_source_detours(sub_records, sub_tag_map)
+                records.extend(sub_records)
 
         return records
 

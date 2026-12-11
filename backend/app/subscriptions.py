@@ -32,6 +32,7 @@ from .node_parser import (
     _b64decode_padded,
     clash_proxy_to_singbox,
     client_compat,
+    normalize_detour,
     parse_uri,
 )
 
@@ -151,9 +152,14 @@ def parse_userinfo_header(header_value: str | None) -> dict[str, int] | None:
     return result or None
 
 
-def deduplicate_outbounds(outbounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deterministically deduplicate outbound tags across manual + subscription nodes."""
-    seen: set[str] = set()
+def deduplicate_outbounds(
+    outbounds: list[dict[str, Any]],
+    *,
+    reserved_tags: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically deduplicate outbound tags while keeping intra-batch detour references aligned."""
+    seen: set[str] = set(reserved_tags or ())
+    original_to_final: dict[str, str] = {}
     result: list[dict[str, Any]] = []
     for ob in outbounds:
         item = copy.deepcopy(ob)
@@ -165,8 +171,20 @@ def deduplicate_outbounds(outbounds: list[dict[str, Any]]) -> list[dict[str, Any
                 idx += 1
             tag = f"{base_tag} #{idx}"
         seen.add(tag)
+        original_to_final.setdefault(base_tag, tag)
         item["tag"] = tag
         result.append(item)
+
+    for item in result:
+        if "detour" in item:
+            detour = normalize_detour(item.get("detour"))
+            if not detour:
+                item.pop("detour", None)
+            elif detour in original_to_final:
+                item["detour"] = original_to_final[detour]
+            else:
+                item["detour"] = detour
+
     return result
 
 
@@ -211,6 +229,12 @@ def parse_subscription_content(raw_text: str) -> dict[str, Any]:
                     ob = copy.deepcopy(entry)
                     ob["type"] = otype
                     ob["tag"] = str(ob.get("tag") or f"{otype}-{ob['server']}:{ob['server_port']}").strip()
+                    if "detour" in ob:
+                        clean_detour = normalize_detour(ob.get("detour"))
+                        if clean_detour:
+                            ob["detour"] = clean_detour
+                        else:
+                            ob.pop("detour", None)
                     outbounds.append(ob)
                 return {
                     "format": "singbox_json",
@@ -304,25 +328,79 @@ def filter_and_prefix_outbounds(
             raise ValueError(f"包含正则语法无效: {exc}") from exc
 
     prefix = name_prefix or ""
-    kept: list[dict[str, Any]] = []
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    dropped_tags: set[str] = set()
     filtered_out = 0
-    protocol_counts: dict[str, int] = {}
 
     for ob in outbounds:
         tag = str(ob.get("tag") or "").strip()
         if ex_rx is not None and ex_rx.search(tag):
             filtered_out += 1
+            if tag:
+                dropped_tags.add(tag)
             continue
         if in_rx is not None and not in_rx.search(tag):
             filtered_out += 1
+            if tag:
+                dropped_tags.add(tag)
             continue
-        item = copy.deepcopy(ob)
-        item["tag"] = f"{prefix}{tag}" if prefix else tag
+        candidates.append((tag, copy.deepcopy(ob)))
+
+    # Iteratively prune nodes whose detour targets a filtered-out node in the same subscription
+    while True:
+        kept_orig_tags = {orig_tag for orig_tag, _ in candidates if orig_tag}
+        next_candidates: list[tuple[str, dict[str, Any]]] = []
+        pruned_any = False
+        for orig_tag, item in candidates:
+            detour = normalize_detour(item.get("detour"))
+            if detour and detour in dropped_tags and detour not in kept_orig_tags:
+                filtered_out += 1
+                if orig_tag:
+                    dropped_tags.add(orig_tag)
+                pruned_any = True
+                continue
+            next_candidates.append((orig_tag, item))
+        candidates = next_candidates
+        if not pruned_any:
+            break
+
+    seen: set[str] = set()
+    orig_to_final: dict[str, str] = {}
+    kept: list[dict[str, Any]] = []
+    protocol_counts: dict[str, int] = {}
+
+    for orig_tag, item in candidates:
+        base_tag = (
+            f"{prefix}{orig_tag}"
+            if prefix
+            else (orig_tag or f"{item.get('type', 'node')}-{item.get('server', 'host')}")
+        )
+        final_tag = base_tag
+        if final_tag in seen:
+            idx = 2
+            while f"{base_tag} #{idx}" in seen:
+                idx += 1
+            final_tag = f"{base_tag} #{idx}"
+        seen.add(final_tag)
+        if orig_tag:
+            orig_to_final.setdefault(orig_tag, final_tag)
+        item["tag"] = final_tag
         kept.append(item)
         ptype = str(item.get("type") or "unknown")
         protocol_counts[ptype] = protocol_counts.get(ptype, 0) + 1
 
-    kept = deduplicate_outbounds(kept)
+    # Rewrite intra-subscription detour targets to final prefixed/deduplicated tags;
+    # leave policy group names (e.g. region or scene groups) untouched.
+    for item in kept:
+        if "detour" in item:
+            detour = normalize_detour(item.get("detour"))
+            if not detour:
+                item.pop("detour", None)
+            elif detour in orig_to_final:
+                item["detour"] = orig_to_final[detour]
+            else:
+                item["detour"] = detour
+
     return kept, filtered_out, protocol_counts
 
 

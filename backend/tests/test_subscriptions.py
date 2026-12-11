@@ -11,6 +11,7 @@ import pytest
 
 from app.subscriptions import (
     DEFAULT_EXCLUDE_REGEX,
+    deduplicate_outbounds,
     filter_and_prefix_outbounds,
     mask_subscription_url,
     parse_subscription_content,
@@ -275,3 +276,99 @@ def test_subscriptions_api_crud_sync_merge_secrets_isolation_and_drift(test_env,
     assert r_del.status_code == 200
     assert not cache_file.exists()
     assert client.get("/api/subscriptions").json()["subscriptions"] == []
+
+
+def test_detour_rewriting_on_dedup_prefix_filter_and_cross_source_merge(test_env):
+    # 1. sing-box JSON import normalizes / strips invalid or DIRECT detours
+    sb_payload = json.dumps({
+        "outbounds": [
+            {"type": "trojan", "tag": "HK-Relay", "server": "hk.test", "server_port": 443, "password": "p", "detour": "DIRECT"},
+            {"type": "trojan", "tag": "HK-Bad", "server": "hk2.test", "server_port": 443, "password": "p", "detour": "🇭🇰 香港, skip-cert-verify=true"},
+            {"type": "trojan", "tag": "US-Exit", "server": "us.test", "server_port": 443, "password": "p", "detour": "  HK-Relay  "},
+        ]
+    })
+    parsed = parse_subscription_content(sb_payload)
+    by_tag = {o["tag"]: o for o in parsed["outbounds"]}
+    assert "detour" not in by_tag["HK-Relay"]
+    assert "detour" not in by_tag["HK-Bad"]
+    assert by_tag["US-Exit"]["detour"] == "HK-Relay"
+
+    # 2. deduplicate_outbounds preserves intra-batch detour alignment without touching policy groups
+    deduped = deduplicate_outbounds(
+        [
+            {"type": "trojan", "tag": "HK-Relay", "server": "a.test", "server_port": 443, "password": "p"},
+            {"type": "trojan", "tag": "HK-Relay", "server": "b.test", "server_port": 443, "password": "p"},
+            {"type": "trojan", "tag": "HK-Relay #2", "server": "c.test", "server_port": 443, "password": "p"},
+            {"type": "trojan", "tag": "US-To-Second", "server": "d.test", "server_port": 443, "password": "p", "detour": "HK-Relay #2"},
+            {"type": "trojan", "tag": "SG-To-Group", "server": "e.test", "server_port": 443, "password": "p", "detour": "🇭🇰 香港"},
+        ]
+    )
+    d_by_tag = {o["tag"]: o for o in deduped}
+    assert "HK-Relay #2 #2" in d_by_tag
+    assert d_by_tag["US-To-Second"]["detour"] == "HK-Relay #2 #2"
+    assert d_by_tag["SG-To-Group"]["detour"] == "🇭🇰 香港"
+
+    # 3. filter_and_prefix_outbounds rewrites intra-sub node detours, leaves groups unprefixed,
+    #    and drops landing nodes whose upstream was filtered out in the same subscription
+    raw_sub = [
+        {"type": "trojan", "tag": "HK-Relay", "server": "hk.test", "server_port": 443, "password": "p"},
+        {"type": "trojan", "tag": "维护-Relay", "server": "m.test", "server_port": 443, "password": "p"},
+        {"type": "trojan", "tag": "US-Via-HK", "server": "us1.test", "server_port": 443, "password": "p", "detour": "HK-Relay"},
+        {"type": "trojan", "tag": "US-Via-Dropped", "server": "us2.test", "server_port": 443, "password": "p", "detour": "维护-Relay"},
+        {"type": "trojan", "tag": "US-Via-Cascade", "server": "us3.test", "server_port": 443, "password": "p", "detour": "US-Via-Dropped"},
+        {"type": "trojan", "tag": "SG-Via-Group", "server": "sg.test", "server_port": 443, "password": "p", "detour": "🇭🇰 香港"},
+    ]
+    kept, filtered_out, proto_counts = filter_and_prefix_outbounds(
+        raw_sub,
+        exclude_regex=DEFAULT_EXCLUDE_REGEX,
+        name_prefix="[SubA] ",
+    )
+    assert filtered_out == 3  # 维护-Relay + US-Via-Dropped + US-Via-Cascade
+    assert proto_counts == {"trojan": 3}
+    k_by_tag = {o["tag"]: o for o in kept}
+    assert set(k_by_tag.keys()) == {"[SubA] HK-Relay", "[SubA] US-Via-HK", "[SubA] SG-Via-Group"}
+    assert k_by_tag["[SubA] US-Via-HK"]["detour"] == "[SubA] HK-Relay"
+    assert k_by_tag["[SubA] SG-Via-Group"]["detour"] == "🇭🇰 香港"
+
+    # 4. PolicyStore.load_all_node_records rewrites same-source detour when cross-source dedup renames tag to 'X #2'
+    app = test_env["app"]
+    store = app.state.store
+    svc = app.state.subscriptions
+
+    store.save_nodes([
+        {
+            "id": "manual-1",
+            "enabled": True,
+            "outbound": {"type": "trojan", "tag": "HK-Relay", "server": "manual-hk.test", "server_port": 443, "password": "p"},
+            "note": "",
+            "tier": "standard",
+            "tags": [],
+        },
+        {
+            "id": "manual-2",
+            "enabled": True,
+            "outbound": {"type": "trojan", "tag": "Manual-Exit", "server": "manual-us.test", "server_port": 443, "password": "p", "detour": "HK-Relay"},
+            "note": "",
+            "tier": "standard",
+            "tags": [],
+        },
+    ])
+
+    created_sub = svc.create_subscription({
+        "name": "OverlapSub",
+        "url": "https://overlap.example.test/sub",
+        "enabled": True,
+    })
+    sub_id = created_sub["id"]
+    svc.save_cached_outbounds(sub_id, [
+        {"type": "trojan", "tag": "HK-Relay", "server": "sub-hk.test", "server_port": 443, "password": "p"},
+        {"type": "trojan", "tag": "Sub-Exit", "server": "sub-us.test", "server_port": 443, "password": "p", "detour": "HK-Relay"},
+        {"type": "trojan", "tag": "Sub-Group-Exit", "server": "sub-sg.test", "server_port": 443, "password": "p", "detour": "🇭🇰 香港"},
+    ])
+
+    merged = store.get_enabled_outbounds()
+    m_by_tag = {o["tag"]: o for o in merged}
+    assert m_by_tag["Manual-Exit"]["detour"] == "HK-Relay"
+    assert "HK-Relay #2" in m_by_tag
+    assert m_by_tag["Sub-Exit"]["detour"] == "HK-Relay #2"
+    assert m_by_tag["Sub-Group-Exit"]["detour"] == "🇭🇰 香港"

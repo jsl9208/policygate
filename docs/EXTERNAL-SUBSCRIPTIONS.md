@@ -27,14 +27,23 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 | `VMess` (TCP / WebSocket) | ✅ | ✅ | ✅ | Surge 自动启用 `vmess-aead=true` |
 | `VMess` (gRPC) | ✅ | ✅ | ⏭️ 自动跳过 | 自动从 Surge 剔除，绝不退化为 `= direct` |
 | `Shadowsocks` (AEAD / simple-obfs) | ✅ | ✅ | ✅ | 完整保留 `obfs-local` / `simple-obfs` 插件与 `udp-relay=true` |
-| `Shadowsocks` (SS2022 / v2ray-plugin) | ✅ | ✅ | ⏭️ 自动跳过 | 完整支持 `sing-box` 与 `Mihomo`，自动从 Surge 剔除 |
+| `Shadowsocks` (SS2022 AES-GCM) | ✅ | ✅ | ✅ | 支持 `2022-blake3-aes-128-gcm` 与 `2022-blake3-aes-256-gcm`（不含 `v2ray-plugin`） |
+| `Shadowsocks` (SS2022 ChaCha20 / v2ray-plugin) | ✅ | ✅ | ⏭️ 自动跳过 | 完整支持 `sing-box` 与 `Mihomo`，ChaCha20 与 `v2ray-plugin` 自动从 Surge 剔除 |
 | `VLESS` (TLS / Reality / Vision) | ✅ | ✅ | ⏭️ 自动跳过 | 完整保留 `reality-opts` / `flow` / `client-fingerprint` |
 | `Hysteria2`（无 obfs） | ✅ | ✅ | ✅ | 支持 `sni` / `insecure` / `mport` 多端口跳跃 / 带宽参数 |
 | `Hysteria2`（含 salamander obfs） | ✅ | ✅ | ⏭️ 自动跳过 | Surge 5 原生不含 salamander 混淆，自动剔除 |
 | `TUIC v5` | ✅ | ✅ | ⏭️ 自动跳过 | 支持 `congestion_control` / `udp_relay_mode` / `alpn` / `disable_sni` |
-| `AnyTLS` | ✅ | ✅ | ⏭️ 自动跳过 | 适配 `sing-box 1.12.x` 与 `Mihomo`，支持 `utls` 与空闲会话参数 |
+| `AnyTLS` | ✅ | ✅ | ✅ | 适配 `sing-box 1.12.x`、`Mihomo` 与 Surge（需 Surge iOS 5.17.0+ / Mac 6.4.3+），`sing-box` 与 `Mihomo` 同时保留 `utls` 与空闲会话参数 |
 
 > **关键安全保障**：Surge 渲染采用严格的**能力白名单**机制，任何不兼容节点均会被安全剔除并同步更新策略组，彻底杜绝节点被错误回落为 `= direct` 导致流量直连泄露的问题。
+
+### 🔗 跨端链式代理（`detour` / `dialer-proxy` / `underlying-proxy`）
+
+PolicyGate 原生支持在三端间统一保留并转换链式代理字段：导入 Clash YAML 中的 `dialer-proxy` / `dialer_proxy` 或 `sing-box` JSON 中的 `detour` 后，渲染时自动分别输出为 `sing-box` 的 `detour`、`Mihomo` 的 `dialer-proxy` 与 `Surge` 的 `underlying-proxy`。
+
+- **输入规范化与内置策略剥离**：自动过滤非法字符与非字符串值，防止 Surge INI 参数注入；指向 `DIRECT`、`🎯 全球直连`、`REJECT`、`BLOCK` 等内置策略时自动省略 `detour`，确保 `sing-box 1.12.x` 校验通过。
+- **前缀、过滤与去重联动**：当订阅配置了名称前缀、正则过滤或跨来源重名去重时，同源链式引用会自动同步改写为最新节点名（不影响策略组名）；若前置节点在同订阅内被正则过滤移除，依赖它的落地节点也会一并安全剔除。
+- **Fail-closed 安全剔除**：每个客户端独立执行可达性与成环收敛校验；若某链式节点的前置目标在当前客户端不可用（例如 Surge 剔除了不兼容的 VLESS 前置节点或某地区组为空），或存在自引用、环引用与策略组必然环，系统会在该客户端**直接剔除该链式节点**，绝不静默去除前置代理而退化为直连。
 
 ---
 

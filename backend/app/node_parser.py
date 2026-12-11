@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -32,8 +33,42 @@ SUPPORTED_SINGBOX_TYPES = frozenset({
 })
 
 SUPPORTED_CLASH_TYPES = SUPPORTED_SINGBOX_TYPES
-SURGE_ALLOWED_TYPES = frozenset({"trojan", "vmess", "shadowsocks", "hysteria2"})
+SURGE_ALLOWED_TYPES = frozenset({"trojan", "vmess", "shadowsocks", "hysteria2", "anytls"})
 SURGE_SUPPORTED_SS_PLUGINS = frozenset({"", "obfs-local", "simple-obfs", "obfs"})
+SURGE_SUPPORTED_SS2022_METHODS = frozenset({
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+})
+DETOUR_BUILTIN_OMIT = frozenset({
+    "direct",
+    "🎯 全球直连",
+    "reject",
+    "reject-drop",
+    "reject-tinygif",
+    "reject-no-drop",
+    "block",
+})
+
+
+def normalize_detour(raw: Any) -> str:
+    """Normalize and sanitize a proxy detour / dialer-proxy target name.
+
+    Returns an empty string when raw is non-string, blank, contains INI/control
+    characters (comma, equals, CR/LF, ord < 32), or targets a built-in
+    direct/reject policy (sing-box 1.12+ forbids detouring to an empty direct
+    outbound).
+    """
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    for ch in val:
+        if ch in {",", "\r", "\n", "="} or ord(ch) < 32:
+            return ""
+    if val.lower() in DETOUR_BUILTIN_OMIT:
+        return ""
+    return val
 
 
 class UnsupportedProxyError(ValueError):
@@ -665,6 +700,15 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
     if not server or not (1 <= port <= 65535):
         raise ValueError(f"Invalid server/port for proxy {name or ptype}")
     tag = name or f"{ptype}-{server}:{port}"
+    raw_detour = proxy.get("dialer-proxy")
+    if raw_detour in (None, ""):
+        raw_detour = proxy.get("dialer_proxy")
+    dialer_proxy = normalize_detour(raw_detour)
+
+    def _finalize(outbound: dict[str, Any]) -> dict[str, Any]:
+        if dialer_proxy:
+            outbound["detour"] = dialer_proxy
+        return outbound
 
     if ptype in {"ss", "shadowsocks"}:
         method = str(proxy.get("cipher") or proxy.get("method") or "").strip()
@@ -686,7 +730,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
                 out["plugin"] = pname
                 if popts:
                     out["plugin_opts"] = popts
-        return out
+        return _finalize(out)
 
     if ptype == "vmess":
         uid = str(proxy.get("uuid") or "").strip()
@@ -718,7 +762,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype == "vless":
         uid = str(proxy.get("uuid") or "").strip()
@@ -764,7 +808,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype == "trojan":
         password = str(proxy.get("password") or "")
@@ -793,7 +837,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         tr = _parse_clash_transport(proxy)
         if tr:
             out["transport"] = tr
-        return out
+        return _finalize(out)
 
     if ptype in {"hysteria2", "hy2"}:
         password = str(proxy.get("password") or proxy.get("auth") or "")
@@ -832,7 +876,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
             out["up_mbps"] = up_mbps
         if down_mbps:
             out["down_mbps"] = down_mbps
-        return out
+        return _finalize(out)
 
     if ptype == "tuic":
         uid = str(proxy.get("uuid") or "").strip()
@@ -866,7 +910,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
         udp_mode = str(proxy.get("udp-relay-mode") or proxy.get("udp_relay_mode") or "").strip().lower()
         if udp_mode in {"native", "quic"}:
             out["udp_relay_mode"] = udp_mode
-        return out
+        return _finalize(out)
 
     if ptype == "anytls":
         password = str(proxy.get("password") or "")
@@ -901,7 +945,7 @@ def clash_proxy_to_singbox(proxy: dict[str, Any]) -> dict[str, Any]:
             out["idle_session_timeout"] = idle_to
         if min_idle is not None and str(min_idle).isdigit():
             out["min_idle_session"] = int(min_idle)
-        return out
+        return _finalize(out)
 
     raise UnsupportedProxyError(f"Unsupported Clash proxy type: {ptype or 'unknown'}")
 
@@ -1134,6 +1178,13 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
                 out["up_mbps"] = existing["up_mbps"]
             if existing.get("down_mbps"):
                 out["down_mbps"] = existing["down_mbps"]
+        elif t == "anytls":
+            if existing.get("idle_session_check_interval"):
+                out["idle_session_check_interval"] = existing["idle_session_check_interval"]
+            if existing.get("idle_session_timeout"):
+                out["idle_session_timeout"] = existing["idle_session_timeout"]
+            if existing.get("min_idle_session") is not None:
+                out["min_idle_session"] = existing["min_idle_session"]
     elif t == "tuic":
         uid = req.get("uuid") if req.get("uuid") not in (None, "") else existing.get("uuid", "")
         if not uid:
@@ -1190,29 +1241,63 @@ def build_outbound_from_structured(req: dict[str, Any], existing_outbound: dict[
                 tr["service_name"] = req["grpc_service_name"].strip()
             out["transport"] = tr
 
+    if "detour" in req and req.get("detour") is not None:
+        detour = normalize_detour(req.get("detour"))
+    else:
+        detour = normalize_detour(existing.get("detour"))
+    if detour:
+        out["detour"] = detour
+
     return out
 
 
 def is_surge_compatible(outbound: dict[str, Any]) -> bool:
-    """Explicit Surge 5 capability allowlist (kept 1:1 with generator.js)."""
+    """Explicit Surge capability allowlist (kept 1:1 with generator.js)."""
+    if not isinstance(outbound, dict):
+        return False
     t = str(outbound.get("type") or "").strip().lower()
+    server = str(outbound.get("server") or "").strip()
+    raw_port = outbound.get("server_port")
+    if isinstance(raw_port, bool) or raw_port is None:
+        return False
+    if isinstance(raw_port, int):
+        port = raw_port
+    elif isinstance(raw_port, float):
+        if not math.isfinite(raw_port) or not raw_port.is_integer():
+            return False
+        port = int(raw_port)
+    elif isinstance(raw_port, str):
+        raw_port_s = raw_port.strip()
+        if not re.fullmatch(r"[0-9]+", raw_port_s):
+            return False
+        normalized = raw_port_s.lstrip("0") or "0"
+        if len(normalized) > 5:
+            return False
+        port = int(normalized)
+    else:
+        return False
+    if not t or not server or not (1 <= port <= 65535):
+        return False
     if t not in SURGE_ALLOWED_TYPES:
         return False
-    tr_type = str((outbound.get("transport") or {}).get("type") or "").strip().lower()
+    tr = outbound.get("transport")
+    tr_type = str((tr if isinstance(tr, dict) else {}).get("type") or "").strip().lower()
     if t == "trojan":
         return tr_type in {"", "ws"}
     if t == "vmess":
         return tr_type in {"", "ws"}
     if t == "shadowsocks":
         method = str(outbound.get("method") or "").strip().lower()
-        if method.startswith("2022-"):
+        if method.startswith("2022-") and method not in SURGE_SUPPORTED_SS2022_METHODS:
             return False
         plugin = str(outbound.get("plugin") or "").strip().lower()
         return plugin in SURGE_SUPPORTED_SS_PLUGINS
     if t == "hysteria2":
         obfs = outbound.get("obfs") or {}
-        if isinstance(obfs, dict) and obfs.get("type"):
+        if isinstance(obfs, dict) and str(obfs.get("type") or "").strip():
             return False
+        return True
+    if t == "anytls":
         return True
     return False
 

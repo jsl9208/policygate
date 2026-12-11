@@ -346,10 +346,629 @@ function buildInlineRules(ruleset, outbound) {
   return out;
 }
 
+var DETOUR_BUILTIN_OMIT = {
+  "direct": true,
+  "🎯 全球直连": true,
+  "reject": true,
+  "reject-drop": true,
+  "reject-tinygif": true,
+  "reject-no-drop": true,
+  "block": true,
+};
+
+function normalizeDetour(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  var val = raw.trim();
+  if (!val) {
+    return "";
+  }
+  for (var i = 0; i < val.length; i++) {
+    var code = val.charCodeAt(i);
+    var ch = val.charAt(i);
+    if (code < 32 || ch === "," || ch === "=" || ch === "\r" || ch === "\n") {
+      return "";
+    }
+  }
+  if (DETOUR_BUILTIN_OMIT[val.toLowerCase()]) {
+    return "";
+  }
+  return val;
+}
+
+function parseSurgeProxyLineMeta(line) {
+  if (typeof line !== "string") return null;
+  var trimmed = line.trim();
+  if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") {
+    return null;
+  }
+  var eqIdx = trimmed.indexOf("=");
+  if (eqIdx <= 0) return null;
+  var name = trimmed.slice(0, eqIdx).trim();
+  if (!name) return null;
+  var rhs = trimmed.slice(eqIdx + 1);
+  var parts = rhs.split(",");
+  var rawDetour = "";
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim();
+    var pEq = part.indexOf("=");
+    if (pEq > 0 && part.slice(0, pEq).trim().toLowerCase() === "underlying-proxy") {
+      rawDetour = part.slice(pEq + 1).trim();
+      break;
+    }
+  }
+  return {
+    name: name,
+    detour: normalizeDetour(rawDetour),
+    hasRawDetour: rawDetour !== "",
+  };
+}
+
+function canOpenSurgeQuote(current) {
+  var trimmed = current.trim();
+  if (!trimmed) return true;
+  var eqIdx = trimmed.indexOf("=");
+  return eqIdx > 0 && trimmed.slice(eqIdx + 1).trim() === "";
+}
+
+function splitSurgeCommaTokens(str) {
+  var tokens = [];
+  var current = "";
+  var quote = null;
+  var escaped = false;
+  for (var i = 0; i < str.length; i++) {
+    var ch = str.charAt(i);
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && canOpenSurgeQuote(current)) {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ",") {
+      var trimmed = current.trim();
+      if (trimmed) {
+        tokens.push(trimmed);
+      }
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  var last = current.trim();
+  if (last) {
+    tokens.push(last);
+  }
+  return tokens;
+}
+
+function findUnquotedChar(str, target) {
+  var quote = null;
+  var escaped = false;
+  for (var i = 0; i < str.length; i++) {
+    var ch = str.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote) {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === target) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function hasSurgeDynamicSelectorOption(options) {
+  for (var i = 0; i < options.length; i++) {
+    var opt = options[i];
+    var eqIdx = findUnquotedChar(opt, "=");
+    if (eqIdx <= 0) continue;
+    var key = opt.slice(0, eqIdx).trim().toLowerCase();
+    var val = opt.slice(eqIdx + 1).trim();
+    if (
+      val.length >= 2 &&
+      ((val.charAt(0) === '"' && val.charAt(val.length - 1) === '"') ||
+        (val.charAt(0) === "'" && val.charAt(val.length - 1) === "'"))
+    ) {
+      val = val.slice(1, -1).trim();
+    }
+    if (
+      key === "policy-path" ||
+      key === "policy-regex-filter" ||
+      key === "include-other-group"
+    ) {
+      if (val) return true;
+    } else if (key === "include-all-proxies") {
+      var lv = val.toLowerCase();
+      if (lv === "1" || lv === "true") return true;
+    }
+  }
+  return false;
+}
+
+function parseSurgeGroupLineMeta(line) {
+  if (typeof line !== "string") return null;
+  var trimmed = line.trim();
+  if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") {
+    return null;
+  }
+  var eqIdx = trimmed.indexOf("=");
+  if (eqIdx <= 0) return null;
+  var name = trimmed.slice(0, eqIdx).trim();
+  if (!name) return null;
+  var parts = splitSurgeCommaTokens(trimmed.slice(eqIdx + 1));
+  if (parts.length === 0) return null;
+  var groupType = parts[0];
+  var gType = groupType.toLowerCase();
+  var isSubnet = gType === "subnet";
+  var members = [];
+  var options = [];
+  parts.slice(1).forEach(function (token) {
+    var optEq = findUnquotedChar(token, "=");
+    if (optEq > 0 && token.slice(0, optEq).trim()) {
+      options.push(token);
+    } else {
+      members.push(token);
+    }
+  });
+  return {
+    id: name,
+    groupType: groupType,
+    isSubnet: isSubnet,
+    hasDynamicSelector: !isSubnet && hasSurgeDynamicSelectorOption(options),
+    children: members,
+    options: options,
+  };
+}
+
+function prunePolicyGroups(candidateGroups, baseKnown) {
+  function cloneGroupEntry(g, children) {
+    return {
+      id: g.id,
+      kind: g.kind,
+      isSubnet: !!g.isSubnet,
+      hasDynamicSelector: !!g.hasDynamicSelector,
+      groupType: g.groupType,
+      options: Array.isArray(g.options) ? g.options.slice() : undefined,
+      children: children,
+      raw: g.raw,
+    };
+  }
+
+  var current = [];
+  (Array.isArray(candidateGroups) ? candidateGroups : []).forEach(function (g) {
+    if (!g || !g.id) return;
+    if (g.isSubnet) {
+      current.push(cloneGroupEntry(g, []));
+      return;
+    }
+    var children = Array.isArray(g.children) ? g.children.slice() : [];
+    if (children.length > 0 || g.hasDynamicSelector) {
+      current.push(cloneGroupEntry(g, children));
+    }
+  });
+
+  // 1. Fixed-point membership pruning: keep only children present in baseKnown or surviving groups
+  while (true) {
+    var trialKnown = deepMerge({}, baseKnown);
+    current.forEach(function (g) {
+      trialKnown[g.id] = true;
+    });
+    var changed = false;
+    var next = [];
+    current.forEach(function (g) {
+      if (g.isSubnet) {
+        next.push(g);
+        return;
+      }
+      var kept = g.children.filter(function (c) {
+        return (
+          c !== g.id &&
+          Object.prototype.hasOwnProperty.call(trialKnown, c) &&
+          !!trialKnown[c]
+        );
+      });
+      if (kept.length !== g.children.length) {
+        changed = true;
+      }
+      if (kept.length > 0 || g.hasDynamicSelector) {
+        next.push(cloneGroupEntry(g, kept));
+      } else {
+        changed = true;
+      }
+    });
+    current = next;
+    if (!changed) {
+      break;
+    }
+  }
+
+  // 2. Grounding check: drop pure group-only cycles that cannot reach any baseKnown target, subnet, or dynamic-selector group
+  var reachable = deepMerge({}, baseKnown);
+  current.forEach(function (g) {
+    if (g.isSubnet || g.hasDynamicSelector) {
+      reachable[g.id] = true;
+    }
+  });
+  var gChanged = true;
+  while (gChanged) {
+    gChanged = false;
+    current.forEach(function (g) {
+      if (Object.prototype.hasOwnProperty.call(reachable, g.id) && reachable[g.id]) return;
+      for (var i = 0; i < g.children.length; i++) {
+        var child = g.children[i];
+        if (Object.prototype.hasOwnProperty.call(reachable, child) && reachable[child]) {
+          reachable[g.id] = true;
+          gChanged = true;
+          break;
+        }
+      }
+    });
+  }
+
+  var ungroundedDropped = current.some(function (g) {
+    return !(Object.prototype.hasOwnProperty.call(reachable, g.id) && reachable[g.id]);
+  });
+  if (ungroundedDropped) {
+    current = current.filter(function (g) {
+      return Object.prototype.hasOwnProperty.call(reachable, g.id) && !!reachable[g.id];
+    });
+    var finalKnown = deepMerge({}, baseKnown);
+    current.forEach(function (g) {
+      finalKnown[g.id] = true;
+    });
+    current = current
+      .map(function (g) {
+        if (g.isSubnet) return g;
+        return cloneGroupEntry(
+          g,
+          g.children.filter(function (c) {
+            return (
+              c !== g.id &&
+              Object.prototype.hasOwnProperty.call(finalKnown, c) &&
+              !!finalKnown[c]
+            );
+          }),
+        );
+      })
+      .filter(function (g) {
+        return g.isSubnet || g.hasDynamicSelector || g.children.length > 0;
+      });
+  }
+
+  return current;
+}
+
+function buildClientPolicyGraph(target, config, activeNodes, overlay) {
+  var cfg = config && typeof config === "object" ? config : {};
+  var ov = overlay && typeof overlay === "object" ? overlay : {};
+  var regions = Array.isArray(cfg.regions) ? cfg.regions : [];
+  var serviceGroups = Array.isArray(cfg.groups) ? cfg.groups : [];
+  var normalRegions = regions.filter(function (r) {
+    return r && r.id !== "🐸 手动选择" && r.id !== "♻️ 自动选择";
+  });
+
+  var activeProxyNames = activeNodes.map(function (n) {
+    return n.tag;
+  });
+
+  var validTargets = {};
+  var grounded = {
+    DIRECT: true,
+    REJECT: true,
+    "REJECT-DROP": true,
+    "REJECT-TINYGIF": true,
+    "REJECT-NO-DROP": true,
+    "🎯 全球直连": true,
+    COMPATIBLE: true,
+  };
+  var groupMembers = {};
+  var overlayNodeDetours = [];
+
+  activeNodes.forEach(function (n) {
+    if (!n || !n.tag) return;
+    validTargets[n.tag] = true;
+    if (!n.detour) {
+      grounded[n.tag] = true;
+    }
+  });
+
+  normalRegions.forEach(function (region) {
+    var regex;
+    try {
+      regex = new RegExp(region.filter || ".*");
+    } catch (_err) {
+      regex = /.*/;
+    }
+    var matched = activeProxyNames.filter(function (name) {
+      return regex.test(name);
+    });
+    if (matched.length === 0) {
+      return;
+    }
+    validTargets[region.id] = true;
+    groupMembers[region.id] = matched;
+  });
+
+  if (activeProxyNames.length > 0) {
+    validTargets["🐸 手动选择"] = true;
+    groupMembers["🐸 手动选择"] = activeProxyNames.slice();
+    validTargets["♻️ 自动选择"] = true;
+    groupMembers["♻️ 自动选择"] = activeProxyNames.slice();
+    validTargets["GLOBAL"] = true;
+    groupMembers["GLOBAL"] = activeProxyNames.slice();
+  }
+
+  var candidateGroups = [];
+  serviceGroups.forEach(function (group) {
+    if (!group || !group.id) return;
+    candidateGroups.push({
+      id: group.id,
+      kind: "service",
+      isSubnet: false,
+      children: Array.isArray(group.children) ? group.children.slice() : [],
+      raw: group,
+    });
+  });
+
+  if (target === "clash") {
+    var clashOvNodes =
+      ov.nodes && Array.isArray(ov.nodes.clash) ? ov.nodes.clash : [];
+    clashOvNodes.forEach(function (node) {
+      if (!node || !node.name) return;
+      validTargets[node.name] = true;
+      var rawD =
+        node["dialer-proxy"] !== undefined
+          ? node["dialer-proxy"]
+          : node["dialer_proxy"];
+      var d = normalizeDetour(rawD);
+      if (d) {
+        overlayNodeDetours.push({ name: node.name, detour: d });
+      } else {
+        grounded[node.name] = true;
+      }
+    });
+
+    var clashOvGroups = Array.isArray(ov.groups) ? ov.groups : [];
+    clashOvGroups.forEach(function (group) {
+      if (!group || !group.id) return;
+      candidateGroups.push({
+        id: group.id,
+        kind: "overlay",
+        isSubnet: false,
+        children: Array.isArray(group.children) ? group.children.slice() : [],
+        raw: group,
+      });
+    });
+  } else if (target === "surge") {
+    var surgeExtra = ov.surge && typeof ov.surge === "object" ? ov.surge : {};
+    var surgeNodes =
+      ov.nodes && Array.isArray(ov.nodes.surge) ? ov.nodes.surge : [];
+    var extraProxyLines = Array.isArray(surgeExtra.extra_proxies)
+      ? surgeExtra.extra_proxies
+      : [];
+    extraProxyLines
+      .concat(
+        surgeNodes.map(function (n) {
+          return n && n.line ? n.line : "";
+        }),
+      )
+      .forEach(function (line) {
+        var meta = parseSurgeProxyLineMeta(line);
+        if (!meta || meta.name === "COMPATIBLE") return;
+        if (DETOUR_BUILTIN_OMIT[meta.name.toLowerCase()]) return;
+        validTargets[meta.name] = true;
+        if (meta.detour) {
+          overlayNodeDetours.push({ name: meta.name, detour: meta.detour });
+        } else {
+          grounded[meta.name] = true;
+        }
+      });
+
+    var surgeOvGroups = Array.isArray(ov.groups) ? ov.groups : [];
+    var surgeGroupOverrides =
+      ov.group_overrides &&
+      ov.group_overrides.surge &&
+      typeof ov.group_overrides.surge === "object"
+        ? ov.group_overrides.surge
+        : {};
+    surgeOvGroups.forEach(function (group) {
+      if (!group || !group.id) return;
+      var override = surgeGroupOverrides[group.id] || {};
+      var children = Array.isArray(override.children)
+        ? override.children.slice()
+        : Array.isArray(group.children)
+          ? group.children.slice()
+          : [];
+      candidateGroups.push({
+        id: group.id,
+        kind: "overlay",
+        isSubnet: false,
+        children: children,
+        raw: group,
+      });
+    });
+    (Array.isArray(surgeExtra.extra_groups)
+      ? surgeExtra.extra_groups
+      : []
+    ).forEach(function (line) {
+      var meta = parseSurgeGroupLineMeta(line);
+      if (meta) {
+        candidateGroups.push({
+          id: meta.id,
+          kind: "extra",
+          isSubnet: meta.isSubnet,
+          hasDynamicSelector: meta.hasDynamicSelector,
+          groupType: meta.groupType,
+          options: meta.options,
+          children: meta.children,
+          raw: line,
+        });
+      }
+    });
+  }
+
+  var groupBaseKnown = deepMerge({}, validTargets);
+  groupBaseKnown["🎯 全球直连"] = true;
+  groupBaseKnown["🍃 延迟辅助"] = true;
+  if (target === "clash") {
+    groupBaseKnown["DIRECT"] = true;
+    groupBaseKnown["REJECT"] = true;
+    groupBaseKnown["REJECT-DROP"] = true;
+  } else if (target === "surge") {
+    groupBaseKnown["DIRECT"] = true;
+    groupBaseKnown["REJECT"] = true;
+    groupBaseKnown["REJECT-DROP"] = true;
+    groupBaseKnown["REJECT-TINYGIF"] = true;
+    groupBaseKnown["REJECT-NO-DROP"] = true;
+    groupBaseKnown["COMPATIBLE"] = true;
+  }
+
+  var resolvedGroups = prunePolicyGroups(candidateGroups, groupBaseKnown);
+  var hasDefaultProxy = false;
+  resolvedGroups.forEach(function (g) {
+    if (g.id === "🚀 默认代理") {
+      hasDefaultProxy = true;
+    }
+    validTargets[g.id] = true;
+    if (g.isSubnet) {
+      grounded[g.id] = true;
+    } else {
+      groupMembers[g.id] = g.children;
+    }
+  });
+
+  validTargets["🍃 延迟辅助"] = true;
+  groupMembers["🍃 延迟辅助"] =
+    target === "singbox"
+      ? hasDefaultProxy
+        ? ["🚀 默认代理", "🎯 全球直连"]
+        : ["🎯 全球直连"]
+      : hasDefaultProxy
+        ? ["🚀 默认代理", "DIRECT"]
+        : ["DIRECT"];
+
+  // Ensure built-in direct/reject policies are never valid detour targets
+  delete validTargets["DIRECT"];
+  delete validTargets["REJECT"];
+  delete validTargets["REJECT-DROP"];
+  delete validTargets["REJECT-TINYGIF"];
+  delete validTargets["REJECT-NO-DROP"];
+  delete validTargets["BLOCK"];
+  delete validTargets["COMPATIBLE"];
+  delete validTargets["🎯 全球直连"];
+
+  return {
+    validTargets: validTargets,
+    grounded: grounded,
+    groupMembers: groupMembers,
+    overlayNodeDetours: overlayNodeDetours,
+  };
+}
+
+function resolveClientProxies(target, config, candidateNodes, overlay) {
+  var list = Array.isArray(candidateNodes) ? candidateNodes : [];
+  var activeNodes = [];
+  list.forEach(function (raw) {
+    if (!raw || typeof raw !== "object") return;
+    var cloned = deepMerge({}, raw);
+    var cleanDetour = normalizeDetour(cloned.detour);
+    if (cleanDetour) {
+      cloned.detour = cleanDetour;
+    } else {
+      delete cloned.detour;
+    }
+    activeNodes.push(cloned);
+  });
+
+  while (true) {
+    var state = buildClientPolicyGraph(target, config, activeNodes, overlay);
+    var changed = true;
+    while (changed) {
+      changed = false;
+      activeNodes.forEach(function (node) {
+        if (!node || !node.tag || state.grounded[node.tag]) return;
+        var d = node.detour;
+        if (!d) {
+          state.grounded[node.tag] = true;
+          changed = true;
+          return;
+        }
+        if (d !== node.tag && state.validTargets[d] && state.grounded[d]) {
+          state.grounded[node.tag] = true;
+          changed = true;
+        }
+      });
+      state.overlayNodeDetours.forEach(function (entry) {
+        if (state.grounded[entry.name]) return;
+        var d = entry.detour;
+        if (d && d !== entry.name && state.validTargets[d] && state.grounded[d]) {
+          state.grounded[entry.name] = true;
+          changed = true;
+        }
+      });
+      Object.keys(state.groupMembers).forEach(function (gName) {
+        if (state.grounded[gName]) return;
+        var members = state.groupMembers[gName];
+        for (var i = 0; i < members.length; i++) {
+          if (state.grounded[members[i]]) {
+            state.grounded[gName] = true;
+            changed = true;
+            break;
+          }
+        }
+      });
+    }
+
+    var nextActive = activeNodes.filter(function (node) {
+      if (!node.detour) return true;
+      return (
+        node.detour !== node.tag &&
+        !!state.validTargets[node.detour] &&
+        !!state.grounded[node.tag]
+      );
+    });
+    if (nextActive.length === activeNodes.length) {
+      return activeNodes;
+    }
+    activeNodes = nextActive;
+  }
+}
+
 function buildOutbounds(config, proxies) {
   var serviceGroups = Array.isArray(config.groups) ? config.groups : [];
   var regions = Array.isArray(config.regions) ? config.regions : [];
-  var proxyList = Array.isArray(proxies) ? proxies.slice() : [];
+  var proxyList = resolveClientProxies("singbox", config, proxies, null);
 
   var specialRegionMap = {
     "🐸 手动选择": true,
@@ -409,25 +1028,46 @@ function buildOutbounds(config, proxies) {
     regionOutbounds.push(outbound);
   });
 
+  var singboxBaseKnown = {
+    "🐸 手动选择": true,
+    "♻️ 自动选择": true,
+    "🍃 延迟辅助": true,
+    GLOBAL: true,
+    "🎯 全球直连": true,
+  };
+  proxyList.forEach(function (node) {
+    if (node && node.tag) {
+      singboxBaseKnown[node.tag] = true;
+    }
+  });
+  Object.keys(activeRegionIds).forEach(function (id) {
+    singboxBaseKnown[id] = true;
+  });
+
+  var candidateServiceGroups = serviceGroups.map(function (group) {
+    return {
+      id: group && group.id,
+      kind: "service",
+      isSubnet: false,
+      children: Array.isArray(group && group.children)
+        ? group.children.slice()
+        : [],
+      raw: group,
+    };
+  });
+  var resolvedServiceGroups = prunePolicyGroups(
+    candidateServiceGroups,
+    singboxBaseKnown,
+  );
   var activeServiceIds = {};
   var serviceOutbounds = [];
-  serviceGroups.forEach(function (group) {
-    var children = Array.isArray(group.children) ? group.children.slice() : [];
-    children = children.filter(function (child) {
-      return (
-        !normalRegions.some(function (r) {
-          return r.id === child;
-        }) || activeRegionIds[child]
-      );
-    });
-    if (children.length === 0) {
-      return;
-    }
+  resolvedServiceGroups.forEach(function (entry) {
+    var group = entry.raw;
     activeServiceIds[group.id] = true;
     serviceOutbounds.push({
       type: group.type === "urltest" ? "urltest" : "selector",
       tag: group.id,
-      outbounds: children,
+      outbounds: entry.children,
     });
   });
 
@@ -463,7 +1103,9 @@ function buildOutbounds(config, proxies) {
   specialOutbounds.push({
     type: "urltest",
     tag: "🍃 延迟辅助",
-    outbounds: ["🚀 默认代理", "🎯 全球直连"],
+    outbounds: activeServiceIds["🚀 默认代理"]
+      ? ["🚀 默认代理", "🎯 全球直连"]
+      : ["🎯 全球直连"],
     interval: "5m",
     tolerance: 50,
   });
@@ -533,8 +1175,20 @@ function generateSingBox(config, proxies, overlay) {
   var dns = (config && config.dns) || {};
   var dnsServersMap = dns.servers || {};
 
+  var outbounds = buildOutbounds(config, proxies);
+  var validOutboundTags = {};
+  outbounds.forEach(function (ob) {
+    if (ob && ob.tag) {
+      validOutboundTags[ob.tag] = true;
+    }
+  });
+
   var dnsServers = Object.keys(dnsServersMap).map(function (tag) {
-    return deepMerge({ tag: tag }, dnsServersMap[tag]);
+    var entry = deepMerge({ tag: tag }, dnsServersMap[tag]);
+    if (entry.detour && !validOutboundTags[entry.detour]) {
+      delete entry.detour;
+    }
+    return entry;
   });
 
   var dnsRules = Array.isArray(dns.rules)
@@ -558,7 +1212,11 @@ function generateSingBox(config, proxies, overlay) {
       ? overlay.route_prepend_rules
       : [];
   overlayPrepend.forEach(function (rule) {
-    routeRules.push(deepMerge({}, rule));
+    var cloned = deepMerge({}, rule);
+    if (cloned.outbound && !validOutboundTags[cloned.outbound]) {
+      return;
+    }
+    routeRules.push(cloned);
   });
 
   routeRules.push({ ip_is_private: true, outbound: "🎯 全球直连" });
@@ -574,11 +1232,21 @@ function generateSingBox(config, proxies, overlay) {
       });
       return;
     }
+    if (!validOutboundTags[rule.outbound]) {
+      return;
+    }
     routeRules.push({
       rule_set: tag,
       outbound: rule.outbound,
     });
   });
+
+  var rawFinal = config.final || "🐠 漏网之鱼";
+  var resolvedFinal = validOutboundTags[rawFinal]
+    ? rawFinal
+    : validOutboundTags["🚀 默认代理"]
+      ? "🚀 默认代理"
+      : "🎯 全球直连";
 
   var output = {
     log: {
@@ -598,12 +1266,12 @@ function generateSingBox(config, proxies, overlay) {
         typeof dns.cache_capacity === "number" ? dns.cache_capacity : 10240,
     },
     inbounds: [],
-    outbounds: buildOutbounds(config, proxies),
+    outbounds: outbounds,
     route: {
       auto_detect_interface: true,
       rule_set: routeRuleSet,
       rules: routeRules,
-      final: config.final || "🐠 漏网之鱼",
+      final: resolvedFinal,
       default_domain_resolver: dnsServersMap.public
         ? { server: "public" }
         : undefined,
@@ -885,6 +1553,11 @@ function singNodeToClashProxy(node) {
     return null;
   }
 
+  var detour = normalizeDetour(node.detour);
+  if (detour) {
+    proxy["dialer-proxy"] = detour;
+  }
+
   return proxy;
 }
 
@@ -997,7 +1670,7 @@ function buildClashDNS(dnsConfig) {
 function generateClash(config, proxies, clientOverlay) {
   var settings = (config && config.settings) || {};
   var ghProxy = settings.gh_proxy || "";
-  var proxyList = Array.isArray(proxies) ? proxies : [];
+  var rawProxyList = Array.isArray(proxies) ? proxies : [];
   var overlay =
     clientOverlay && typeof clientOverlay === "object" ? clientOverlay : {};
   var overlayGroups = Array.isArray(overlay.groups) ? overlay.groups : [];
@@ -1008,6 +1681,10 @@ function generateClash(config, proxies, clientOverlay) {
     overlay.nodes && Array.isArray(overlay.nodes.clash)
       ? overlay.nodes.clash
       : [];
+  var candidateNodes = rawProxyList.filter(function (n) {
+    return !!singNodeToClashProxy(n);
+  });
+  var proxyList = resolveClientProxies("clash", config, candidateNodes, overlay);
   var clashProxies = [];
   var proxyNames = [];
   proxyList.forEach(function (n) {
@@ -1068,27 +1745,82 @@ function generateClash(config, proxies, clientOverlay) {
   });
 
   var regionProxyGroups = proxyGroups.slice();
+  var clashBaseKnown = {
+    DIRECT: true,
+    REJECT: true,
+    "REJECT-DROP": true,
+    "🐸 手动选择": true,
+    "♻️ 自动选择": true,
+    "🍃 延迟辅助": true,
+    GLOBAL: true,
+    "🎯 全球直连": true,
+  };
+  clashProxies.forEach(function (p) {
+    if (p && p.name) {
+      clashBaseKnown[p.name] = true;
+    }
+  });
+  Object.keys(activeRegionIds).forEach(function (id) {
+    clashBaseKnown[id] = true;
+  });
+
+  var clashCandidateGroups = [];
+  (config.groups || []).forEach(function (group) {
+    if (!group || !group.id) return;
+    clashCandidateGroups.push({
+      id: group.id,
+      kind: "service",
+      isSubnet: false,
+      children: Array.isArray(group.children) ? group.children.slice() : [],
+      raw: group,
+    });
+  });
+  overlayGroups.forEach(function (group) {
+    if (!group || !group.id) return;
+    clashCandidateGroups.push({
+      id: group.id,
+      kind: "overlay",
+      isSubnet: false,
+      children: Array.isArray(group.children) ? group.children.slice() : [],
+      raw: group,
+    });
+  });
+
+  var resolvedClashGroups = prunePolicyGroups(
+    clashCandidateGroups,
+    clashBaseKnown,
+  );
   var activeServiceIds = {};
   var serviceProxyGroups = [];
-
-  (config.groups || []).forEach(function (group) {
-    var children = Array.isArray(group.children) ? group.children.slice() : [];
-    children = children.filter(function (child) {
-      return (
-        !normalRegions.some(function (r) {
-          return r.id === child;
-        }) || activeRegionIds[child]
-      );
-    });
-    if (children.length === 0) {
-      return;
+  var resolvedOverlayGroups = [];
+  resolvedClashGroups.forEach(function (entry) {
+    var group = entry.raw;
+    if (entry.kind === "service") {
+      activeServiceIds[group.id] = true;
+      serviceProxyGroups.push({
+        name: group.id,
+        type: normalizeClashGroupType(group.type),
+        proxies: entry.children,
+      });
+    } else if (entry.kind === "overlay") {
+      var item = {
+        name: group.id,
+        type: normalizeClashGroupType(group.type),
+        proxies: entry.children,
+      };
+      if (group.type === "fallback") {
+        item.type = "fallback";
+        item.url = group.url || "http://www.gstatic.com/generate_204";
+        item.interval = parseDurationSeconds(group.interval || "60s", 60);
+      }
+      if (item.type === "url-test") {
+        item.url = "http://www.gstatic.com/generate_204";
+        item.interval = parseDurationSeconds(group.interval || "10m", 600);
+        item.tolerance =
+          typeof group.tolerance === "number" ? group.tolerance : 100;
+      }
+      resolvedOverlayGroups.push(item);
     }
-    activeServiceIds[group.id] = true;
-    serviceProxyGroups.push({
-      name: group.id,
-      type: normalizeClashGroupType(group.type),
-      proxies: children,
-    });
   });
 
   proxyGroups = regionProxyGroups.concat(serviceProxyGroups);
@@ -1111,7 +1843,9 @@ function generateClash(config, proxies, clientOverlay) {
   proxyGroups.push({
     name: "🍃 延迟辅助",
     type: "url-test",
-    proxies: ["🚀 默认代理", "DIRECT"],
+    proxies: activeServiceIds["🚀 默认代理"]
+      ? ["🚀 默认代理", "DIRECT"]
+      : ["DIRECT"],
     url: "http://www.gstatic.com/generate_204",
     interval: 300,
     tolerance: 50,
@@ -1129,38 +1863,29 @@ function generateClash(config, proxies, clientOverlay) {
     proxies: ["DIRECT"],
   });
 
-  var clashKnown = { DIRECT: true, REJECT: true };
-  clashProxies.forEach(function (p) { clashKnown[p.name] = true; });
-  proxyGroups.forEach(function (g) { clashKnown[g.name] = true; });
-  overlayGroups.forEach(function (g) { if (g && g.id) clashKnown[g.id] = true; });
-  overlayGroups.forEach(function (group) {
-    var children = Array.isArray(group.children) ? group.children.slice() : [];
-    children = children.filter(function (c) { return clashKnown[c]; });
-    if (!group || !group.id || children.length === 0) {
-      return;
-    }
-    var item = {
-      name: group.id,
-      type: normalizeClashGroupType(group.type),
-      proxies: children,
-    };
-    if (group.type === "fallback") {
-      item.type = "fallback";
-      item.url = group.url || "http://www.gstatic.com/generate_204";
-      item.interval = parseDurationSeconds(group.interval || "60s", 60);
-    }
-    if (item.type === "url-test") {
-      item.url = "http://www.gstatic.com/generate_204";
-      item.interval = parseDurationSeconds(group.interval || "10m", 600);
-      item.tolerance =
-        typeof group.tolerance === "number" ? group.tolerance : 100;
-    }
+  resolvedOverlayGroups.forEach(function (item) {
     proxyGroups.push(item);
+  });
+
+  var finalClashKnown = {
+    DIRECT: true,
+    REJECT: true,
+    "REJECT-DROP": true,
+    PASS: true,
+  };
+  clashProxies.forEach(function (p) {
+    if (p && p.name) finalClashKnown[p.name] = true;
+  });
+  proxyGroups.forEach(function (g) {
+    if (g && g.name) finalClashKnown[g.name] = true;
   });
 
   var configRules = Array.isArray(config.rules) ? config.rules : [];
   var ruleProviders = {};
   configRules.forEach(function (rule) {
+    if (!finalClashKnown[rule.outbound]) {
+      return;
+    }
     var tag = getRuleTag(rule);
     var resolved = resolveRulesetURL(rule, "clash", ghProxy);
     if (resolved.kind !== "remote") {
@@ -1184,12 +1909,18 @@ function generateClash(config, proxies, clientOverlay) {
 
   var rules = [];
   overlayRulesPrepend.forEach(function (rule) {
+    if (!rule || !rule.outbound || !finalClashKnown[rule.outbound]) {
+      return;
+    }
     var line = overlayRuleToPolicyLine(rule);
     if (line) {
       rules.push(line);
     }
   });
   configRules.forEach(function (rule) {
+    if (!finalClashKnown[rule.outbound]) {
+      return;
+    }
     var tag = getRuleTag(rule);
     var resolved = resolveRulesetURL(rule, "clash", ghProxy);
     if (resolved.kind === "inline") {
@@ -1207,7 +1938,13 @@ function generateClash(config, proxies, clientOverlay) {
     }
   });
   rules.push("GEOIP,CN,DIRECT,no-resolve");
-  rules.push("MATCH," + (config.final || "🐠 漏网之鱼"));
+  var rawClashFinal = config.final || "🐠 漏网之鱼";
+  var resolvedClashFinal = finalClashKnown[rawClashFinal]
+    ? rawClashFinal
+    : finalClashKnown["🚀 默认代理"]
+      ? "🚀 默认代理"
+      : "DIRECT";
+  rules.push("MATCH," + resolvedClashFinal);
 
   return {
     "mixed-port": 7890,
@@ -1224,12 +1961,34 @@ function generateClash(config, proxies, clientOverlay) {
   };
 }
 
+var SURGE_SUPPORTED_SS2022_METHODS = {
+  "2022-blake3-aes-128-gcm": true,
+  "2022-blake3-aes-256-gcm": true,
+};
+
 function isSurgeCompatible(node) {
-  if (!node || !node.type || !node.server || !node.server_port) {
+  if (!node || typeof node !== "object") {
     return false;
   }
-  var t = String(node.type).toLowerCase();
-  var trType = node.transport && node.transport.type ? String(node.transport.type).toLowerCase() : "";
+  var t = String(node.type || "").trim().toLowerCase();
+  var server = String(node.server || "").trim();
+  var rawPort = node.server_port;
+  var port;
+  if (typeof rawPort === "number") {
+    port = rawPort;
+  } else if (typeof rawPort === "string") {
+    var trimmedPort = rawPort.trim();
+    if (!/^[0-9]+$/.test(trimmedPort)) {
+      return false;
+    }
+    port = Number(trimmedPort);
+  } else {
+    return false;
+  }
+  if (!t || !server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return false;
+  }
+  var trType = node.transport && node.transport.type ? String(node.transport.type).trim().toLowerCase() : "";
   if (t === "trojan") {
     return trType === "" || trType === "ws";
   }
@@ -1237,13 +1996,16 @@ function isSurgeCompatible(node) {
     return trType === "" || trType === "ws";
   }
   if (t === "shadowsocks") {
-    var method = String(node.method || "").toLowerCase();
-    if (method.indexOf("2022-") === 0) return false;
-    var plugin = String(node.plugin || "").toLowerCase();
+    var method = String(node.method || "").trim().toLowerCase();
+    if (method.indexOf("2022-") === 0 && !SURGE_SUPPORTED_SS2022_METHODS[method]) return false;
+    var plugin = String(node.plugin || "").trim().toLowerCase();
     return plugin === "" || plugin === "obfs-local" || plugin === "simple-obfs" || plugin === "obfs";
   }
   if (t === "hysteria2") {
-    return !(node.obfs && node.obfs.type);
+    return !(node.obfs && String(node.obfs.type || "").trim());
+  }
+  if (t === "anytls") {
+    return true;
   }
   return false;
 }
@@ -1262,9 +2024,10 @@ function singNodeToSurgeLine(node) {
   }
   var name = node.tag;
   var type = String(node.type || "").toLowerCase();
+  var portStr = String(Number(node.server_port));
   var parts = [];
   if (type === "shadowsocks") {
-    parts.push("ss", node.server, String(node.server_port));
+    parts.push("ss", node.server, portStr);
     parts.push("encrypt-method=" + (node.method || "aes-256-gcm"));
     parts.push("password=" + (node.password || ""));
     parts.push("udp-relay=true");
@@ -1275,20 +2038,16 @@ function singNodeToSurgeLine(node) {
         if (parsedObfs.opts.host) parts.push("obfs-host=" + parsedObfs.opts.host);
       }
     }
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "trojan") {
-    parts.push("trojan", node.server, String(node.server_port));
+  } else if (type === "trojan") {
+    parts.push("trojan", node.server, portStr);
     parts.push("password=" + (node.password || ""));
     parts.push("skip-cert-verify=" + (node.tls && node.tls.insecure ? "true" : "false"));
     if (node.tls && node.tls.server_name) {
       parts.push("sni=" + node.tls.server_name);
     }
     appendSurgeWsParams(parts, node.transport);
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "vmess") {
-    parts.push("vmess", node.server, String(node.server_port));
+  } else if (type === "vmess") {
+    parts.push("vmess", node.server, portStr);
     parts.push("username=" + (node.uuid || ""));
     parts.push("vmess-aead=true");
     if (node.tls && node.tls.enabled) {
@@ -1297,55 +2056,142 @@ function singNodeToSurgeLine(node) {
       if (node.tls.insecure) parts.push("skip-cert-verify=true");
     }
     appendSurgeWsParams(parts, node.transport);
-    return name + " = " + parts.join(", ");
-  }
-  if (type === "hysteria2") {
-    parts.push("hysteria2", node.server, String(node.server_port));
+  } else if (type === "hysteria2") {
+    parts.push("hysteria2", node.server, portStr);
     parts.push("password=" + (node.password || ""));
     if (node.tls && node.tls.server_name) parts.push("sni=" + node.tls.server_name);
     if (node.tls && node.tls.insecure) parts.push("skip-cert-verify=true");
     if (typeof node.down_mbps === "number" && node.down_mbps > 0) {
       parts.push("download-bandwidth=" + node.down_mbps);
     }
-    return name + " = " + parts.join(", ");
+  } else if (type === "anytls") {
+    parts.push("anytls", node.server, portStr);
+    parts.push("password=" + (node.password || ""));
+    if (node.tls && node.tls.server_name) parts.push("sni=" + node.tls.server_name);
+    if (node.tls && node.tls.insecure) parts.push("skip-cert-verify=true");
+  } else {
+    return null;
   }
-  return null;
+  var detour = normalizeDetour(node.detour);
+  if (detour) {
+    parts.push("underlying-proxy=" + detour);
+  }
+  return name + " = " + parts.join(", ");
 }
 
-// Surge refuses the whole profile if a rule points at an undefined policy (e.g. a region group that
-// has no Surge-compatible nodes). Comment such rules out instead of emitting them.
+// Surge refuses the whole profile if a rule or underlying-proxy points at an undefined policy
+// (e.g. a region group that has no Surge-compatible nodes). Prune invalid chains and groups to a
+// fixed point, then comment out rules pointing at unknown policies.
 function dropSurgeRulesWithUnknownPolicy(lines) {
   var builtin = ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP", "REJECT-NO-DROP"];
-  var known = {};
-  builtin.forEach(function (n) { known[n] = true; });
-  var section = "";
-  lines.forEach(function (line) {
-    var m = /^\[(.+)\]$/.exec(line);
-    if (m) { section = m[1]; return; }
-    if ((section === "Proxy" || section === "Proxy Group") && line.indexOf(" = ") > 0) {
-      known[line.slice(0, line.indexOf(" = ")).trim()] = true;
+  var current = lines.slice();
+
+  while (true) {
+    var knownProxies = {};
+    var knownGroups = {};
+    var known = {};
+    builtin.forEach(function (n) { known[n] = true; });
+    var section = "";
+    current.forEach(function (line) {
+      var trimmed = line.trim();
+      var m = /^\[(.+)\]$/.exec(trimmed);
+      if (m) { section = m[1]; return; }
+      if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") return;
+      var eqIdx = line.indexOf(" = ");
+      if (eqIdx <= 0) eqIdx = line.indexOf("=");
+      if (eqIdx <= 0) return;
+      var entryName = line.slice(0, eqIdx).trim();
+      if (!entryName) return;
+      if (section === "Proxy") {
+        knownProxies[entryName] = true;
+        known[entryName] = true;
+      } else if (section === "Proxy Group") {
+        knownGroups[entryName] = true;
+        known[entryName] = true;
+      }
+    });
+
+    var changed = false;
+    section = "";
+    current = current.map(function (line) {
+      var trimmed = line.trim();
+      var m = /^\[(.+)\]$/.exec(trimmed);
+      if (m) { section = m[1]; return line; }
+      if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") return line;
+      if (section === "Proxy") {
+        var meta = parseSurgeProxyLineMeta(line);
+        if (meta && meta.hasRawDetour) {
+          var target = meta.detour;
+          if (
+            !target ||
+            target === meta.name ||
+            target === "COMPATIBLE" ||
+            (!knownProxies[target] && !knownGroups[target])
+          ) {
+            changed = true;
+            return "# [skipped: underlying-proxy '" + target + "' not available in Surge] " + line;
+          }
+        }
+        return line;
+      }
+      if (section === "Proxy Group") {
+        var gMeta = parseSurgeGroupLineMeta(line);
+        if (!gMeta || gMeta.isSubnet) return line;
+        var keptMembers = gMeta.children.filter(function (x) {
+          return x !== gMeta.id && !!known[x];
+        });
+        if (keptMembers.length === gMeta.children.length) {
+          if (keptMembers.length === 0 && !gMeta.hasDynamicSelector) {
+            changed = true;
+            return "# [skipped: no available members] " + line;
+          }
+          return line;
+        }
+        changed = true;
+        if (keptMembers.length === 0 && !gMeta.hasDynamicSelector) {
+          return "# [skipped: no available members] " + line;
+        }
+        return (
+          gMeta.id +
+          " = " +
+          [gMeta.groupType].concat(keptMembers, gMeta.options).join(", ")
+        );
+      }
+      return line;
+    });
+
+    if (!changed) {
+      break;
+    }
+  }
+
+  var finalKnown = {};
+  builtin.forEach(function (n) { finalKnown[n] = true; });
+  var sec = "";
+  current.forEach(function (line) {
+    var trimmed = line.trim();
+    var m = /^\[(.+)\]$/.exec(trimmed);
+    if (m) { sec = m[1]; return; }
+    if (!trimmed || trimmed.charAt(0) === "#" || trimmed.charAt(0) === ";") return;
+    if (sec === "Proxy" || sec === "Proxy Group") {
+      var eqIdx = line.indexOf(" = ");
+      if (eqIdx <= 0) eqIdx = line.indexOf("=");
+      if (eqIdx > 0) {
+        finalKnown[line.slice(0, eqIdx).trim()] = true;
+      }
     }
   });
-  section = "";
-  return lines.map(function (line) {
-    var m = /^\[(.+)\]$/.exec(line);
-    if (m) { section = m[1]; return line; }
-    if (section === "Proxy Group" && line.indexOf(" = ") > 0) {
-      var name = line.slice(0, line.indexOf(" = "));
-      var parts = line.slice(line.indexOf(" = ") + 3).split(",").map(function (x) { return x.trim(); });
-      var type = parts.shift();
-      if (type === "subnet") return line;
-      var kept = parts.filter(function (x) { return x.indexOf("=") !== -1 || known[x]; });
-      var members = kept.filter(function (x) { return x.indexOf("=") === -1; });
-      if (kept.length === parts.length) return line;
-      if (!members.length) return "# [skipped: no available members] " + line;
-      return name + " = " + type + ", " + kept.join(", ");
-    }
-    if (section !== "Rule" || !line || line.charAt(0) === "#") return line;
+
+  sec = "";
+  return current.map(function (line) {
+    var trimmed = line.trim();
+    var m = /^\[(.+)\]$/.exec(trimmed);
+    if (m) { sec = m[1]; return line; }
+    if (sec !== "Rule" || !trimmed || trimmed.charAt(0) === "#") return line;
     var parts = line.split(",");
     var policy = (parts[0] === "FINAL" ? parts[1] : parts[2]) || "";
     policy = policy.trim();
-    if (policy && !known[policy]) {
+    if (policy && !finalKnown[policy]) {
       return "# [skipped: policy '" + policy + "' not available in Surge] " + line;
     }
     return line;
@@ -1355,9 +2201,10 @@ function dropSurgeRulesWithUnknownPolicy(lines) {
 function generateSurge(config, proxies, clientOverlay) {
   var settings = (config && config.settings) || {};
   var ghProxy = settings.gh_proxy || "";
-  var proxyList = (Array.isArray(proxies) ? proxies : []).filter(isSurgeCompatible);
   var overlay =
     clientOverlay && typeof clientOverlay === "object" ? clientOverlay : {};
+  var candidateNodes = (Array.isArray(proxies) ? proxies : []).filter(isSurgeCompatible);
+  var proxyList = resolveClientProxies("surge", config, candidateNodes, overlay);
   var surgeExtra =
     overlay.surge && typeof overlay.surge === "object" ? overlay.surge : {};
   var overlayGroups = Array.isArray(overlay.groups) ? overlay.groups : [];
@@ -1463,22 +2310,101 @@ function generateSurge(config, proxies, clientOverlay) {
     }
   });
 
-  var activeServiceIds = {};
-  lines.push("[Proxy Group]");
-  (config.groups || []).forEach(function (group) {
-    var children = Array.isArray(group.children) ? group.children.slice() : [];
-    children = children.filter(function (child) {
-      return (
-        !normalRegions.some(function (r) {
-          return r.id === child;
-        }) || activeRegionIds[child]
-      );
+  var surgeBaseKnown = {
+    DIRECT: true,
+    REJECT: true,
+    "REJECT-DROP": true,
+    "REJECT-TINYGIF": true,
+    "REJECT-NO-DROP": true,
+    COMPATIBLE: true,
+    "🐸 手动选择": true,
+    "♻️ 自动选择": true,
+    "🍃 延迟辅助": true,
+    GLOBAL: true,
+    "🎯 全球直连": true,
+  };
+  proxyNames.forEach(function (name) {
+    if (name) surgeBaseKnown[name] = true;
+  });
+  (Array.isArray(surgeExtra.extra_proxies) ? surgeExtra.extra_proxies : [])
+    .concat(
+      surgeNodes.map(function (n) {
+        return n && n.line ? n.line : "";
+      }),
+    )
+    .forEach(function (line) {
+      var meta = parseSurgeProxyLineMeta(line);
+      if (meta && meta.name) {
+        surgeBaseKnown[meta.name] = true;
+      }
     });
-    if (children.length === 0) {
-      return;
+  Object.keys(activeRegionIds).forEach(function (id) {
+    surgeBaseKnown[id] = true;
+  });
+
+  var surgeCandidateGroups = [];
+  (config.groups || []).forEach(function (group) {
+    if (!group || !group.id) return;
+    surgeCandidateGroups.push({
+      id: group.id,
+      kind: "service",
+      isSubnet: false,
+      children: Array.isArray(group.children) ? group.children.slice() : [],
+      raw: group,
+    });
+  });
+  overlayGroups.forEach(function (group) {
+    if (!group || !group.id) return;
+    var override = surgeGroupOverrides[group.id] || {};
+    var children = Array.isArray(override.children)
+      ? override.children.slice()
+      : Array.isArray(group.children)
+        ? group.children.slice()
+        : [];
+    surgeCandidateGroups.push({
+      id: group.id,
+      kind: "overlay",
+      isSubnet: false,
+      children: children,
+      raw: group,
+    });
+  });
+  (Array.isArray(surgeExtra.extra_groups)
+    ? surgeExtra.extra_groups
+    : []
+  ).forEach(function (line) {
+    var meta = parseSurgeGroupLineMeta(line);
+    if (meta) {
+      surgeCandidateGroups.push({
+        id: meta.id,
+        kind: "extra",
+        isSubnet: meta.isSubnet,
+        hasDynamicSelector: meta.hasDynamicSelector,
+        groupType: meta.groupType,
+        options: meta.options,
+        children: meta.children,
+        raw: line,
+      });
     }
-    activeServiceIds[group.id] = true;
-    lines.push(group.id + " = select, " + children.join(", "));
+  });
+
+  var resolvedSurgeGroups = prunePolicyGroups(
+    surgeCandidateGroups,
+    surgeBaseKnown,
+  );
+  var activeServiceIds = {};
+  var finalSurgeKnown = deepMerge({}, surgeBaseKnown);
+  resolvedSurgeGroups.forEach(function (entry) {
+    finalSurgeKnown[entry.id] = true;
+    if (entry.kind === "service") {
+      activeServiceIds[entry.id] = true;
+    }
+  });
+
+  lines.push("[Proxy Group]");
+  resolvedSurgeGroups.forEach(function (entry) {
+    if (entry.kind !== "service") return;
+    lines.push(entry.id + " = select, " + entry.children.join(", "));
   });
 
   regionLines.forEach(function (line) {
@@ -1495,7 +2421,9 @@ function generateSurge(config, proxies, clientOverlay) {
       ", url = http://www.gstatic.com/generate_204, interval = 600, tolerance = 100",
   );
   lines.push(
-    "🍃 延迟辅助 = url-test, 🚀 默认代理, DIRECT, url = http://www.gstatic.com/generate_204, interval = 300, tolerance = 50",
+    "🍃 延迟辅助 = url-test, " +
+      (activeServiceIds["🚀 默认代理"] ? "🚀 默认代理, DIRECT" : "DIRECT") +
+      ", url = http://www.gstatic.com/generate_204, interval = 300, tolerance = 50",
   );
 
   lines.push(
@@ -1503,16 +2431,10 @@ function generateSurge(config, proxies, clientOverlay) {
       (proxyNames.length ? proxyNames.join(", ") : "COMPATIBLE"),
   );
   lines.push("🎯 全球直连 = select, DIRECT");
-  overlayGroups.forEach(function (group) {
-    var override = surgeGroupOverrides[group.id] || {};
-    var children = Array.isArray(override.children)
-      ? override.children.slice()
-      : Array.isArray(group.children)
-        ? group.children.slice()
-        : [];
-    if (!group || !group.id || children.length === 0) {
-      return;
-    }
+  resolvedSurgeGroups.forEach(function (entry) {
+    if (entry.kind !== "overlay") return;
+    var group = entry.raw;
+    var children = entry.children;
     if (group.type === "fallback") {
       lines.push(
         group.id + " = fallback, " + children.join(", ") +
@@ -1535,11 +2457,19 @@ function generateSurge(config, proxies, clientOverlay) {
     }
     lines.push(group.id + " = select, " + children.join(", "));
   });
-  (Array.isArray(surgeExtra.extra_groups)
-    ? surgeExtra.extra_groups
-    : []
-  ).forEach(function (line) {
-    lines.push(line);
+  resolvedSurgeGroups.forEach(function (entry) {
+    if (entry.kind !== "extra") return;
+    if (entry.isSubnet) {
+      lines.push(entry.raw);
+      return;
+    }
+    var children = Array.isArray(entry.children) ? entry.children : [];
+    var options = Array.isArray(entry.options) ? entry.options : [];
+    if (children.length === 0 && !entry.hasDynamicSelector) {
+      return;
+    }
+    var parts = [entry.groupType || "select"].concat(children, options);
+    lines.push(entry.id + " = " + parts.join(", "));
   });
   lines.push("");
 
@@ -1590,7 +2520,13 @@ function generateSurge(config, proxies, clientOverlay) {
     }
   });
   lines.push("GEOIP,CN,DIRECT");
-  lines.push("FINAL," + (config.final || "🐠 漏网之鱼"));
+  var rawSurgeFinal = config.final || "🐠 漏网之鱼";
+  var resolvedSurgeFinal = finalSurgeKnown[rawSurgeFinal]
+    ? rawSurgeFinal
+    : activeServiceIds["🚀 默认代理"]
+      ? "🚀 默认代理"
+      : "DIRECT";
+  lines.push("FINAL," + resolvedSurgeFinal);
 
   if (surgeExtra.host && typeof surgeExtra.host === "object") {
     lines.push("");
