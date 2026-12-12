@@ -50,7 +50,7 @@ flowchart TB
 | 容器 | 镜像 | 网络模式 | Capabilities / 权限 | 持久化与运行时卷 | 安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`gateway`** | `policygate-gateway:singbox-<ver>`（`gateway/Dockerfile` 构建） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；仅挂载单一控制令牌文件 |
-| **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE]` | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
+| **`dns`** | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW` |
 | **`panel`** | `policygate-panel:<ver>`（根目录 `Dockerfile`） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 零网络特权、无 `host` 网络、无 Docker Socket |
 | **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
 
@@ -72,7 +72,7 @@ flowchart TB
 | **物理 Linux / VM（Debian / Ubuntu）** | 内核 ≥ 5.10；加载 `nf_tables`、`nft_tproxy`、`nf_tproxy_ipv4`、`nf_conntrack`；宿主机开启 `net.ipv4.ip_forward=1` 与 `rp_filter=0`（旁路由模式额外设置 `send_redirects=0`）；释放宿主机 `:53`（关闭 `systemd-resolved` stub listener）。 | `lsmod \| grep -E 'nf_tables\|nft_tproxy\|nf_conntrack'`<br>`ss -lunpt \| grep ':53 '` |
 | **Proxmox 非特权 LXC（推荐）** | 宿主机（PVE）已加载上述内核模块；LXC 开启 `features: nesting=1,keyctl=1`；默认 TProxy 模式**无需**透传 `/dev/net/tun`。仅启用 `TUN` 备选模式时，在 PVE `/etc/pve/lxc/<id>.conf` 追加：<br>`lxc.cgroup2.devices.allow: c 10:200 rwm`<br>`lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file` | LXC 内运行：<br>`nft list tables && ip rule show` |
 
-> 由于 `gateway` 采用 `network_mode: host` 且禁止 `privileged: true`，容器内 `/proc/sys` 为只读，请在宿主机或 LXC 的 `/etc/sysctl.d/99-policygate.conf` 持久化内核参数：
+> 由于 `gateway` 采用 `network_mode: host` 且禁止 `privileged: true`，容器内 `/proc/sys` 为只读，请在宿主机或 LXC 的 `/etc/sysctl.d/99-policygate-gateway.conf` 持久化内核参数：
 > ```ini
 > net.ipv4.ip_forward = 1
 > net.ipv4.conf.all.rp_filter = 0
@@ -80,7 +80,32 @@ flowchart TB
 > net.ipv4.conf.all.send_redirects = 0
 > net.ipv4.conf.default.send_redirects = 0
 > ```
-> 执行 `sysctl --system` 使其立即生效。
+> - **物理机 / VM**：执行 `sysctl --system` 使其立即生效。
+> - **Proxmox 非特权 LXC**：**切勿**直接执行 `sysctl --system`（遍历宿主机只读参数 `kernel.pid_max`、`fs.protected_*` 会返回权限报错），应仅加载本配置文件：
+>   ```bash
+>   sysctl -p /etc/sysctl.d/99-policygate-gateway.conf
+>   ```
+
+#### Proxmox 非特权 LXC 兼容与排障要点
+
+- **Docker 29 / `runc 1.3+` 非特权 LXC 桥接网络兼容**：在较新的内核（如 6.14+）与 Docker 29 环境下，非特权 LXC 内启用桥接网络的容器可能因 AppArmor 拦截 `open sysctl net.ipv4.ip_unprivileged_port_start: permission denied` 而无法启动。若遇到此报错，可新建未追踪的 `docker-compose.lxc-override.yml` 将 `panel` 切换为 `network_mode: host`，同时**完整保留 `cap_drop: [ALL]` 与 `no-new-privileges:true` 零网络特权**：
+  ```yaml
+  # docker-compose.lxc-override.yml
+  services:
+    panel:
+      network_mode: host
+      networks: !reset []
+      ports: !reset []
+      extra_hosts: !reset []
+      environment:
+        GATEWAY_API_URL: http://127.0.0.1:9095
+        AGH_URL: http://127.0.0.1:3000
+  ```
+  使用覆盖文件校验并启动（`panel` 将直接监听宿主 `:8080`）：
+  ```bash
+  docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack config -q
+  docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
+  ```
 
 ### 2.2 一键初始化并启动
 

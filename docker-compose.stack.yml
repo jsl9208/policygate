@@ -10,7 +10,7 @@
 #        `no-new-privileges:true` (zero network capabilities).
 #      - `gateway` drops all capabilities except NET_ADMIN, NET_RAW, NET_BIND_SERVICE
 #        (NEVER `privileged: true`).
-#      - `dns` (AdGuard Home) holds only NET_BIND_SERVICE.
+#      - `dns` (AdGuard Home) holds only NET_BIND_SERVICE and DAC_OVERRIDE.
 #   3. Zero SSH: `panel` controls `gateway` via shared Unix Domain Socket
 #      (`/run/policygate/gateway-ctl.sock`) with Bearer token authentication.
 #
@@ -88,6 +88,9 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
+      # Official adguard/adguardhome volume dirs are owned by nobody:nogroup while the process runs as root;
+      # without DAC_OVERRIDE, creating /opt/adguardhome/work/data on first start fails with permission denied.
+      - DAC_OVERRIDE
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
     volumes:
