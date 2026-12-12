@@ -1,4 +1,42 @@
-import type { DeploymentMode, OverlayPreset, SettingSource } from "../types";
+import type {
+  DeploymentMode,
+  GatewayAccessType,
+  GatewayDriverKind,
+  OverlayPreset,
+  SettingSource,
+} from "../types";
+
+export const DEFAULT_GATEWAY_CTL_SOCKET = "/run/policygate/gateway-ctl.sock";
+
+export const GATEWAY_ACCESS_OPTIONS: {
+  id: GatewayAccessType;
+  driver: GatewayDriverKind;
+  title: string;
+  badge: string;
+  summary: string;
+}[] = [
+  {
+    id: "native_gateway",
+    driver: "native_agent",
+    title: "内置原生 sing-box 网关",
+    badge: "推荐 · 免 SSH",
+    summary: "直连内置 gateway-ctl 控制口（默认同机 Unix Socket 零配置），支持原子下发、自动回滚与内核能力协商。",
+  },
+  {
+    id: "openwrt_momo",
+    driver: "legacy_ssh",
+    title: "外部 OpenWrt momo",
+    badge: "SSH 兼容",
+    summary: "兼容外部 OpenWrt / ImmortalWrt momo，保留单 IP 极简映射、Dropbear 授权与一键重载。",
+  },
+  {
+    id: "linux_singbox",
+    driver: "legacy_ssh",
+    title: "外部通用 Linux sing-box",
+    badge: "SSH 兼容",
+    summary: "兼容独立 Linux / Docker sing-box 服务，保留 OpenSSH 授权与服务重载预设。",
+  },
+];
 
 export const DEPLOYMENT_MODE_OPTIONS: {
   id: DeploymentMode;
@@ -11,15 +49,15 @@ export const DEPLOYMENT_MODE_OPTIONS: {
     id: "pbr_router",
     title: "主路由 PBR + sing-box 网关",
     badge: "推荐架构",
-    summary: "主路由策略路由（Exclude NAT）配合 OpenWrt / Linux sing-box 透明代理网关，完整保留终端真实源 IP。",
+    summary: "主路由策略路由（Exclude NAT）配合内置原生或外部 OpenWrt / Linux sing-box 透明代理网关，完整保留终端真实源 IP。",
     highlights: ["支持实时总览、流量归因与容器探针", "默认开启对称回程（PBR Return）体检"],
   },
   {
     id: "side_router",
     title: "传统旁路由 + sing-box 网关",
     badge: "经典兼容",
-    summary: "局域网 DHCP 网关直接指向 OpenWrt / Linux sing-box 透明代理网关，无需主路由 PBR 与回程配置。",
-    highlights: ["支持实时总览、远程校验与一键重载", "默认跳过对称回程探测（可随时手动开启）"],
+    summary: "局域网 DHCP 网关直接指向内置原生或外部 OpenWrt / Linux sing-box 透明代理网关，无需主路由 PBR 与回程配置。",
+    highlights: ["支持实时总览、远程校验与一键生效", "默认跳过对称回程探测（可随时手动开启）"],
   },
   {
     id: "client_only",
@@ -40,8 +78,19 @@ export const OVERLAY_PRESET_DEFAULTS: Record<
     mixed_port: number;
     clash_api_listen: string;
     cache_file_path: string;
+    default_mark?: number;
   }
 > = {
+  native_gateway: {
+    label: "内置原生 sing-box 网关",
+    desc: "适配 PolicyGate 3+1 原生网关栈（免 SSH），缓存路径 /var/lib/policygate-gateway/cache.db，防环标记 default_mark=512",
+    tproxy_port: 7895,
+    dns_port: 1053,
+    mixed_port: 7890,
+    clash_api_listen: "0.0.0.0:9095",
+    cache_file_path: "/var/lib/policygate-gateway/cache.db",
+    default_mark: 512,
+  },
   openwrt_momo: {
     label: "OpenWrt momo",
     desc: "适配 OpenWrt / ImmortalWrt momo（sing-box 1.12.x），缓存路径 /etc/momo/run/cache.db",

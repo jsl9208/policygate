@@ -33,6 +33,11 @@ def build_features_flags(request: Request) -> dict[str, Any]:
     vps_count = len(vps_monitor.list_monitors()) if vps_monitor is not None else 0
 
     deployment_mode = rt.deployment_mode() if rt is not None else "pbr_router"
+    gateway_driver_name = (
+        rt.effective_gateway_driver()
+        if rt is not None
+        else (getattr(getattr(request.app.state, "gateway_driver", None), "driver_name", None) or "legacy_ssh")
+    )
     conn_agents_map = rt.conn_agents_dict() if rt is not None else settings.conn_agents_dict()
     gateway_url = rt.gateway_api_url() if rt is not None else settings.effective_gateway_api_url()
     router_ssh = rt.router_ssh() if rt is not None else settings.router_ssh
@@ -46,6 +51,7 @@ def build_features_flags(request: Request) -> dict[str, Any]:
 
     return {
         "deployment_mode": deployment_mode,
+        "gateway_driver": gateway_driver_name,
         "iptv_enabled": bool(iptv_svc and iptv_svc.is_enabled),
         "unifi_configured": bool(device_registry and device_registry.is_unifi_configured()),
         "conn_agents_configured": bool(conn_agents_map),

@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useToast } from "./ToastProvider";
-import type { GatewayOverlayDetectResponse, OverlayPreset } from "../types";
+import type { GatewayDriverKind, GatewayOverlayDetectResponse, OverlayPreset } from "../types";
 
 export interface GatewayOverlayFieldsPatch {
   preset?: OverlayPreset;
@@ -22,6 +22,11 @@ export interface GatewayOverlayFieldsPatch {
 
 interface GatewayOverlayPanelProps {
   title?: string;
+  gatewayDriver?: GatewayDriverKind;
+  gatewayCtlSocket?: string;
+  gatewayCtlUrl?: string;
+  gatewayCtlToken?: string;
+  clearGatewayCtlToken?: boolean;
   overlayPreset: OverlayPreset;
   tproxyPort: number;
   dnsPort: number;
@@ -34,6 +39,7 @@ interface GatewayOverlayPanelProps {
   showSecretBadge?: boolean;
   onSelectPreset: (preset: Exclude<OverlayPreset, "custom">) => void;
   onFieldsChange: (patch: GatewayOverlayFieldsPatch) => void;
+  onNativeDetected?: (res: GatewayOverlayDetectResponse) => void;
   onSaveOverlay: () => void | Promise<void>;
 }
 
@@ -43,19 +49,29 @@ const PRESET_CARDS: {
   subtitle: string;
 }[] = [
   {
+    id: "native_gateway",
+    title: "内置原生 sing-box 网关",
+    subtitle: "推荐 · 免 SSH · default_mark 512",
+  },
+  {
     id: "openwrt_momo",
     title: "OpenWrt momo",
-    subtitle: "适配 OpenWrt momo 透明网关",
+    subtitle: "适配外部 OpenWrt momo 透明网关",
   },
   {
     id: "linux_singbox",
     title: "通用 Linux sing-box",
-    subtitle: "适配标准 Linux / Docker sing-box 网关",
+    subtitle: "适配外部标准 Linux / Docker 网关",
   },
 ];
 
 export function GatewayOverlayPanel({
   title = "sing-box 网关模板",
+  gatewayDriver = "legacy_ssh",
+  gatewayCtlSocket = "",
+  gatewayCtlUrl = "",
+  gatewayCtlToken = "",
+  clearGatewayCtlToken = false,
   overlayPreset,
   tproxyPort,
   dnsPort,
@@ -68,6 +84,7 @@ export function GatewayOverlayPanel({
   showSecretBadge = false,
   onSelectPreset,
   onFieldsChange,
+  onNativeDetected,
   onSaveOverlay,
 }: GatewayOverlayPanelProps) {
   const { flash } = useToast();
@@ -75,7 +92,9 @@ export function GatewayOverlayPanel({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [detectedPath, setDetectedPath] = useState<string | null>(null);
 
+  const isNative = gatewayDriver === "native_agent";
   const hasSshTarget = Boolean(routerSsh.trim());
+  const canDetect = isNative || hasSshTarget;
 
   const handlePresetClick = (preset: Exclude<OverlayPreset, "custom">) => {
     setDetectedPath(null);
@@ -83,23 +102,31 @@ export function GatewayOverlayPanel({
   };
 
   const handleDetect = async () => {
-    const sshTarget = routerSsh.trim();
-    if (!sshTarget) {
+    if (!isNative && !routerSsh.trim()) {
       flash("warn", "请先配置网关 SSH 地址，即可一键自动读取真实端口");
       return;
     }
     setDetecting(true);
     try {
-      const res: GatewayOverlayDetectResponse = await api.detectGatewayOverlay({
-        router_ssh: sshTarget,
-      });
+      const res: GatewayOverlayDetectResponse = isNative
+        ? await api.detectGatewayOverlay({
+            gateway_driver: "native_agent",
+            gateway_ctl_socket: gatewayCtlSocket.trim() || undefined,
+            gateway_ctl_url: gatewayCtlUrl.trim() || undefined,
+            gateway_ctl_token: gatewayCtlToken || undefined,
+            use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
+          })
+        : await api.detectGatewayOverlay({
+            gateway_driver: "legacy_ssh",
+            router_ssh: routerSsh.trim(),
+          });
       if (!res.ok) {
         flash("error", res.error || "从网关自动探测失败");
         return;
       }
 
       const patch: GatewayOverlayFieldsPatch = {
-        preset: res.preset || "custom",
+        preset: res.preset || (isNative ? "native_gateway" : "custom"),
       };
       if (typeof res.tproxy_port === "number") patch.tproxyPort = res.tproxy_port;
       if (typeof res.dns_port === "number") patch.dnsPort = res.dns_port;
@@ -108,6 +135,7 @@ export function GatewayOverlayPanel({
       if (res.cache_file_path) patch.cacheFilePath = res.cache_file_path;
 
       onFieldsChange(patch);
+      onNativeDetected?.(res);
       setDetectedPath(res.config_path || "gateway");
 
       const portSummary = [
@@ -117,11 +145,12 @@ export function GatewayOverlayPanel({
       ]
         .filter(Boolean)
         .join(" / ");
+      const verHint = res.singbox_version ? `sing-box ${res.singbox_version} · ` : "";
       const pathText = res.config_path || "网关配置";
       flash(
         "ok",
         portSummary
-          ? `已从 ${pathText} 读取端口（${portSummary}），请点击「保存网关模板」生效`
+          ? `已从 ${pathText} 自动探测（${verHint}${portSummary}），请点击「保存网关模板」生效`
           : `已从 ${pathText} 读取网关参数，请点击「保存网关模板」生效`
       );
     } catch (ex) {
@@ -159,15 +188,17 @@ export function GatewayOverlayPanel({
             className="pp-btn text-xs"
             disabled={detecting}
             title={
-              hasSshTarget
+              isNative
+                ? "通过内置原生控制口（/v1/info）免 SSH 自动读取运行中的端口、内核版本与能力标签"
+                : hasSshTarget
                 ? "通过 SSH 只读探测网关当前运行的 sing-box 端口与缓存路径"
                 : "请先配置网关 SSH 地址，即可一键自动读取真实端口"
             }
-            style={!hasSshTarget ? { opacity: 0.65 } : undefined}
+            style={!canDetect ? { opacity: 0.65 } : undefined}
             onClick={() => void handleDetect()}
           >
             {detecting ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
-            从网关自动探测
+            {isNative ? "从原生网关自动探测" : "从网关自动探测"}
           </button>
           <button
             type="button"
@@ -181,8 +212,8 @@ export function GatewayOverlayPanel({
         </div>
       </div>
 
-      {/* 2 Clean Gateway Type Preset Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+      {/* 3 Clean Gateway Type Preset Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         {PRESET_CARDS.map((card) => {
           const active = overlayPreset === card.id;
           return (

@@ -1169,7 +1169,124 @@ function buildSingBoxRuleSet(rule, ghProxy) {
   return null;
 }
 
-function generateSingBox(config, proxies, overlay) {
+function resolveSingBoxCompat(compat) {
+  var defaults = {
+    semver: "1.12.0",
+    major: 1,
+    minor: 12,
+    profile: "v1.12",
+    rule_actions: true,
+    typed_dns_servers: true,
+    default_domain_resolver: true,
+    tun_address_array: true,
+    legacy_outbound_fields_removed: false,
+  };
+  if (!compat) {
+    return defaults;
+  }
+
+  var parsed = deepMerge({}, defaults);
+  if (typeof compat === "string") {
+    var trimmed = compat.trim().toLowerCase();
+    var m = trimmed.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+    if (m) {
+      var maj = parseInt(m[1], 10);
+      var min = parseInt(m[2], 10);
+      parsed.semver = m[0];
+      parsed.major = maj;
+      parsed.minor = min;
+      var ge111 = maj > 1 || (maj === 1 && min >= 11);
+      var ge112 = maj > 1 || (maj === 1 && min >= 12);
+      var ge113 = maj > 1 || (maj === 1 && min >= 13);
+      parsed.profile = ge113 ? "v1.13+" : ge112 ? "v1.12" : ge111 ? "v1.11" : "legacy";
+      parsed.rule_actions = ge111;
+      parsed.typed_dns_servers = ge112;
+      parsed.default_domain_resolver = ge112;
+      parsed.tun_address_array = ge111;
+      parsed.legacy_outbound_fields_removed = ge113;
+    }
+    return parsed;
+  }
+
+  if (typeof compat === "object") {
+    var src = compat.features && typeof compat.features === "object" ? compat.features : compat;
+    if (typeof compat.semver === "string" && compat.semver.trim()) {
+      parsed.semver = compat.semver.trim();
+    }
+    if (typeof compat.major === "number" && Number.isFinite(compat.major)) {
+      parsed.major = Math.floor(compat.major);
+    }
+    if (typeof compat.minor === "number" && Number.isFinite(compat.minor)) {
+      parsed.minor = Math.floor(compat.minor);
+    }
+    if (typeof compat.profile === "string" && compat.profile.trim()) {
+      parsed.profile = compat.profile.trim();
+    } else if (typeof compat.major === "number" && typeof compat.minor === "number") {
+      var objGe113 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 13);
+      var objGe112 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 12);
+      var objGe111 = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 11);
+      parsed.profile = objGe113 ? "v1.13+" : objGe112 ? "v1.12" : objGe111 ? "v1.11" : "legacy";
+    }
+    if (typeof src.rule_actions === "boolean") {
+      parsed.rule_actions = src.rule_actions;
+    }
+    if (typeof src.typed_dns_servers === "boolean") {
+      parsed.typed_dns_servers = src.typed_dns_servers;
+    } else if (typeof src.typed_dns === "boolean") {
+      parsed.typed_dns_servers = src.typed_dns;
+    }
+    if (typeof src.default_domain_resolver === "boolean") {
+      parsed.default_domain_resolver = src.default_domain_resolver;
+    }
+    if (typeof src.tun_address_array === "boolean") {
+      parsed.tun_address_array = src.tun_address_array;
+    }
+    if (typeof src.legacy_outbound_fields_removed === "boolean") {
+      parsed.legacy_outbound_fields_removed = src.legacy_outbound_fields_removed;
+    } else if (parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 13)) {
+      parsed.legacy_outbound_fields_removed = true;
+    }
+  }
+  return parsed;
+}
+
+function applySingBoxCompatAdapters(output, compat) {
+  if (!output || typeof output !== "object" || !compat) {
+    return output;
+  }
+  if (!compat.default_domain_resolver && output.route && output.route.default_domain_resolver) {
+    delete output.route.default_domain_resolver;
+  }
+  if (!compat.tun_address_array && Array.isArray(output.inbounds)) {
+    output.inbounds = output.inbounds.map(function (ib) {
+      if (!ib || ib.type !== "tun" || !Array.isArray(ib.address)) return ib;
+      var cloned = deepMerge({}, ib);
+      var v4 = cloned.address.filter(function (a) {
+        return typeof a === "string" && a.indexOf(":") === -1;
+      });
+      var v6 = cloned.address.filter(function (a) {
+        return typeof a === "string" && a.indexOf(":") !== -1;
+      });
+      if (v4.length > 0) cloned.inet4_address = v4.length === 1 ? v4[0] : v4;
+      if (v6.length > 0) cloned.inet6_address = v6.length === 1 ? v6[0] : v6;
+      delete cloned.address;
+      return cloned;
+    });
+  }
+  if (compat.legacy_outbound_fields_removed && Array.isArray(output.outbounds)) {
+    // Isolate sing-box 1.13+ schema evolution: strip deprecated legacy outbound/rule fields cleanly
+    output.outbounds.forEach(function (ob) {
+      if (!ob || typeof ob !== "object") return;
+      if (ob.type === "direct" || ob.type === "block" || ob.type === "dns") {
+        delete ob.domain_strategy;
+      }
+    });
+  }
+  return output;
+}
+
+function generateSingBox(config, proxies, overlay, compat) {
+  var resolvedCompat = resolveSingBoxCompat(compat);
   var settings = (config && config.settings) || {};
   var ghProxy = settings.gh_proxy || "";
   var dns = (config && config.dns) || {};
@@ -1368,7 +1485,7 @@ function generateSingBox(config, proxies, overlay) {
     delete output.route.default_domain_resolver;
   }
 
-  return output;
+  return applySingBoxCompatAdapters(output, resolvedCompat);
 }
 
 function parseSingSSPluginOpts(pluginName, optsStr) {
@@ -2768,6 +2885,7 @@ async function operator(input) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     generateSingBox: generateSingBox,
+    resolveSingBoxCompat: resolveSingBoxCompat,
     generateClash: generateClash,
     generateSurge: generateSurge,
     resolveRulesetURL: resolveRulesetURL,

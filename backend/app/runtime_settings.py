@@ -22,6 +22,9 @@ from .config import Settings
 
 VALID_DEPLOYMENT_MODES = ("pbr_router", "side_router", "client_only")
 DEFAULT_DEPLOYMENT_MODE = "pbr_router"
+VALID_GATEWAY_DRIVERS = ("native_agent", "legacy_ssh")
+DEFAULT_GATEWAY_CTL_SOCKET = "/run/policygate/gateway-ctl.sock"
+DEFAULT_GATEWAY_CTL_TOKEN_FILE = "/run/secrets/gateway-ctl/token"
 DEFAULT_GATEWAY_RELOAD_CMD = "/etc/init.d/momo restart"
 DEFAULT_GATEWAY_LOCAL_CHECK_URL = "http://127.0.0.1:9095/version"
 DEFAULT_DIAG_DOMESTIC_DOMAIN = "www.baidu.com"
@@ -53,6 +56,27 @@ def validate_deployment_mode(value: str) -> str:
     if text not in VALID_DEPLOYMENT_MODES:
         raise ValueError(f"运行模式无效：{text!r}（仅支持 pbr_router / side_router / client_only）")
     return text
+
+
+def validate_gateway_driver(value: str) -> str:
+    text = reject_control_chars(str(value or ""), "网关驱动类型").strip().lower()
+    if text == "":
+        return ""
+    if text not in VALID_GATEWAY_DRIVERS:
+        raise ValueError(f"网关驱动类型无效：{text!r}（仅支持 native_agent / legacy_ssh 或留空自动推断）")
+    return text
+
+
+def validate_unix_socket_path(value: str, field_label: str = "原生网关 Unix Socket 路径") -> str:
+    raw = reject_control_chars(str(value or ""), field_label)
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned) or any(ch in _DANGEROUS_SHELL_CHARS for ch in cleaned):
+        raise ValueError(f"{field_label}包含空白或非法字符")
+    if not cleaned.startswith("/"):
+        raise ValueError(f"{field_label}必须为绝对路径（例如 {DEFAULT_GATEWAY_CTL_SOCKET}）")
+    return cleaned
 
 
 def validate_url_field(
@@ -284,6 +308,87 @@ class RuntimeSettingsStore:
                 return val
         return DEFAULT_DEPLOYMENT_MODE
 
+    def gateway_ctl_socket(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_ctl_socket" in panel:
+            return str(panel["gateway_ctl_socket"] or "").strip()
+        env_val = (self.base_settings.gateway_ctl_socket or "").strip()
+        if env_val:
+            return env_val
+        return DEFAULT_GATEWAY_CTL_SOCKET
+
+    def _has_explicit_ctl_socket(self, panel: dict[str, Any]) -> bool:
+        if "gateway_ctl_socket" in panel:
+            return bool(str(panel["gateway_ctl_socket"] or "").strip())
+        return bool((self.base_settings.gateway_ctl_socket or "").strip())
+
+    def gateway_ctl_url(self) -> str:
+        panel = self.load_panel_data()
+        if "gateway_ctl_url" in panel:
+            return str(panel["gateway_ctl_url"] or "").strip().rstrip("/")
+        return (self.base_settings.gateway_ctl_url or "").strip().rstrip("/")
+
+    def gateway_ctl_token(self) -> str:
+        """Return explicitly configured gateway-ctl token (panel > env, respecting explicit clear '')."""
+        panel = self.load_panel_data()
+        if "gateway_ctl_token" in panel:
+            return str(panel["gateway_ctl_token"] or "")
+        return (self.base_settings.gateway_ctl_token or "").strip()
+
+    def gateway_ctl_token_from_file(self) -> str:
+        """Read mounted same-host token file fallback (`/run/secrets/gateway-ctl/token` or `SECRETS_DIR/gateway-ctl.token`)."""
+        candidates: list[Path] = []
+        tok_file = (self.base_settings.gateway_ctl_token_file or DEFAULT_GATEWAY_CTL_TOKEN_FILE).strip()
+        if tok_file:
+            candidates.append(Path(tok_file))
+        candidates.append(self.secrets_dir / "gateway-ctl.token")
+        for path in candidates:
+            try:
+                if path.is_file():
+                    tok = path.read_text(encoding="utf-8").strip()
+                    if tok:
+                        return tok
+            except OSError:
+                continue
+        return ""
+
+    def effective_gateway_ctl_token(self) -> str:
+        tok = self.gateway_ctl_token()
+        if tok:
+            return tok
+        return self.gateway_ctl_token_from_file()
+
+    def gateway_driver_setting(self) -> str:
+        """Raw configured driver setting (`native_agent`, `legacy_ssh`, or `''` for auto-infer)."""
+        panel = self.load_panel_data()
+        if "gateway_driver" in panel:
+            val = str(panel["gateway_driver"] or "").strip().lower()
+            if val in VALID_GATEWAY_DRIVERS or val == "":
+                return val
+        return (self.base_settings.gateway_driver or "").strip().lower()
+
+    def _default_ctl_socket_exists(self) -> bool:
+        try:
+            return Path(DEFAULT_GATEWAY_CTL_SOCKET).exists()
+        except OSError:
+            return False
+
+    def effective_gateway_driver(self) -> str:
+        """Resolve effective gateway driver (`native_agent` or `legacy_ssh`) with auto-inference."""
+        raw = self.gateway_driver_setting()
+        if raw in VALID_GATEWAY_DRIVERS:
+            return raw
+        if raw != "":
+            # Preserve invalid explicit env value so create_gateway_driver can fail fast
+            return raw
+        panel = self.load_panel_data()
+        if self.gateway_ctl_url() or self._has_explicit_ctl_socket(panel) or self._default_ctl_socket_exists():
+            return "native_agent"
+        return "legacy_ssh"
+
+    def gateway_driver(self) -> str:
+        return self.effective_gateway_driver()
+
     def sub_base_url(self) -> str:
         panel = self.load_panel_data()
         if "sub_base_url" in panel:
@@ -433,9 +538,10 @@ class RuntimeSettingsStore:
             "auto_detected_existing": auto_detected_existing,
             "needs_setup": needs_setup,
             "deployment_mode": self.deployment_mode(),
+            "gateway_driver": self.effective_gateway_driver(),
             "has_live_policy": has_live_policy,
             "has_nodes_or_subs": has_nodes_or_subs,
-            "gateway_configured": bool(self.gateway_api_url()),
+            "gateway_configured": bool(self.gateway_api_url()) or self.effective_gateway_driver() == "native_agent",
             "agh_configured": bool(agh_client and agh_client.is_configured()),
             "ssh_configured": bool(self.router_ssh()),
         }
@@ -456,6 +562,25 @@ class RuntimeSettingsStore:
         else:
             secret_source = "default"
 
+        ctl_token_val = self.gateway_ctl_token()
+        ctl_token_file_val = self.gateway_ctl_token_from_file()
+        if "gateway_ctl_token" in panel:
+            ctl_token_source = "panel"
+        elif self.base_settings.gateway_ctl_token:
+            ctl_token_source = "env"
+        else:
+            ctl_token_source = "default"
+
+        driver_raw = self.gateway_driver_setting()
+        if "gateway_driver" in panel and str(panel.get("gateway_driver") or "").strip():
+            driver_source = "panel"
+        elif "gateway_driver" not in panel and (
+            self._has_env_override("GATEWAY_DRIVER") or bool((self.base_settings.gateway_driver or "").strip())
+        ):
+            driver_source = "env"
+        else:
+            driver_source = "default"
+
         tri_pbr = self.diag_pbr_probe_setting()
         if tri_pbr is not None:
             pbr_source = "panel"
@@ -466,6 +591,10 @@ class RuntimeSettingsStore:
 
         sources = {
             "deployment_mode": "panel" if "deployment_mode" in panel else "default",
+            "gateway_driver": driver_source,
+            "gateway_ctl_socket": _src("gateway_ctl_socket", bool(self.base_settings.gateway_ctl_socket)),
+            "gateway_ctl_url": _src("gateway_ctl_url", bool(self.base_settings.gateway_ctl_url)),
+            "gateway_ctl_token": ctl_token_source,
             "sub_base_url": _src("sub_base_url", bool(self.base_settings.sub_base_url)),
             "gateway_api_url": _src("gateway_api_url", bool(self.base_settings.effective_gateway_api_url())),
             "gateway_api_secret": secret_source,
@@ -502,11 +631,19 @@ class RuntimeSettingsStore:
             "diag_pbr_probe_enabled": pbr_source,
         }
 
+        gw_api_url = self.gateway_api_url()
         return {
             "setup_completed": bool(self.setup_completed_raw() is True),
             "deployment_mode": self.deployment_mode(),
+            "gateway_driver": self.effective_gateway_driver(),
+            "gateway_driver_setting": driver_raw,
+            "gateway_ctl_socket": self.gateway_ctl_socket(),
+            "gateway_ctl_url": self.gateway_ctl_url(),
+            "gateway_ctl_token_set": bool(ctl_token_val),
+            "gateway_ctl_token_file_available": bool(ctl_token_file_val),
             "sub_base_url": self.sub_base_url(),
-            "gateway_api_url": self.gateway_api_url(),
+            "gateway_api_url": gw_api_url,
+            "momo_api_url": gw_api_url,
             "gateway_api_secret_set": bool(secret_val),
             "router_ssh": self.router_ssh(),
             "gateway_reload_cmd": self.gateway_reload_cmd(),
@@ -531,11 +668,35 @@ class RuntimeSettingsStore:
         if "deployment_mode" in patch and patch["deployment_mode"] is not None:
             panel["deployment_mode"] = validate_deployment_mode(patch["deployment_mode"])
 
+        if "gateway_driver" in patch and patch["gateway_driver"] is not None:
+            panel["gateway_driver"] = validate_gateway_driver(patch["gateway_driver"])
+
+        if "gateway_ctl_socket" in patch and patch["gateway_ctl_socket"] is not None:
+            panel["gateway_ctl_socket"] = validate_unix_socket_path(patch["gateway_ctl_socket"])
+
+        if "gateway_ctl_url" in patch and patch["gateway_ctl_url"] is not None:
+            panel["gateway_ctl_url"] = validate_url_field(
+                patch["gateway_ctl_url"],
+                "原生网关控制口地址 (GATEWAY_CTL_URL)",
+            )
+
+        if patch.get("clear_gateway_ctl_token"):
+            panel["gateway_ctl_token"] = ""
+        elif "gateway_ctl_token" in patch and patch["gateway_ctl_token"] is not None:
+            ctl_tok = reject_control_chars(str(patch["gateway_ctl_token"]), "原生网关控制口密钥")
+            if ctl_tok != "":
+                panel["gateway_ctl_token"] = ctl_tok
+
         if "sub_base_url" in patch and patch["sub_base_url"] is not None:
             panel["sub_base_url"] = validate_url_field(patch["sub_base_url"], "面板对外访问地址 (SUB_BASE_URL)")
 
-        if "gateway_api_url" in patch and patch["gateway_api_url"] is not None:
-            panel["gateway_api_url"] = validate_url_field(patch["gateway_api_url"], "网关 Clash API 地址")
+        raw_gw_api = (
+            patch["gateway_api_url"]
+            if ("gateway_api_url" in patch and patch["gateway_api_url"] is not None)
+            else patch.get("momo_api_url")
+        )
+        if raw_gw_api is not None:
+            panel["gateway_api_url"] = validate_url_field(raw_gw_api, "网关 Clash API 地址")
 
         if patch.get("clear_gateway_api_secret"):
             panel["gateway_api_secret"] = ""

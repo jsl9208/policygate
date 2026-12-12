@@ -256,30 +256,132 @@ def _generate_ephemeral_tls_pair(td: Path, singbox_bin: str) -> tuple[Path, Path
     return cert_path, key_path
 
 
-def _validate_singbox(
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _parse_semver_major_minor(raw: str) -> tuple[int, int] | None:
+    m = _SEMVER_RE.search(str(raw or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _get_local_singbox_version(settings: Settings) -> str:
+    if not settings.has_singbox():
+        return ""
+    try:
+        proc = subprocess.run([settings.singbox_bin, "version"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0 and proc.stdout:
+            first_line = proc.stdout.splitlines()[0].strip()
+            m = _SEMVER_RE.search(first_line)
+            return m.group(0) if m else first_line
+    except Exception:
+        pass
+    return ""
+
+
+def _check_singbox_build_tags(outbounds: list[dict[str, Any]], tags: list[str]) -> list[str]:
+    """Detect enabled nodes whose protocol/TLS features require build tags missing from target sing-box."""
+    normalized_tags = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+    if not normalized_tags:
+        return []
+
+    quic_nodes: list[str] = []
+    utls_nodes: list[str] = []
+    wg_nodes: list[str] = []
+
+    for ob in outbounds or []:
+        if not isinstance(ob, dict):
+            continue
+        otype = str(ob.get("type") or "").strip().lower()
+        otag = str(ob.get("tag") or otype or "unnamed").strip()
+        if otype in {"hysteria2", "hysteria", "tuic"}:
+            quic_nodes.append(f"{otag} ({otype})")
+        elif otype == "wireguard":
+            wg_nodes.append(f"{otag} ({otype})")
+
+        tls = ob.get("tls")
+        if isinstance(tls, dict) and tls.get("enabled"):
+            utls = tls.get("utls")
+            reality = tls.get("reality")
+            if (isinstance(utls, dict) and utls.get("enabled")) or (isinstance(reality, dict) and reality.get("enabled")):
+                utls_nodes.append(f"{otag} ({otype})")
+
+    warnings: list[str] = []
+    if quic_nodes and "with_quic" not in normalized_tags:
+        sample = "、".join(quic_nodes[:5]) + (f" 等 {len(quic_nodes)} 个节点" if len(quic_nodes) > 5 else "")
+        warnings.append(
+            f"目标网关 sing-box 缺少编译标签 with_quic，以下启用节点可能无法正常启动：{sample}"
+        )
+    if utls_nodes and "with_utls" not in normalized_tags:
+        sample = "、".join(utls_nodes[:5]) + (f" 等 {len(utls_nodes)} 个节点" if len(utls_nodes) > 5 else "")
+        warnings.append(
+            f"目标网关 sing-box 缺少编译标签 with_utls，以下启用 uTLS/Reality 的节点可能无法正常启动：{sample}"
+        )
+    if wg_nodes and "with_wireguard" not in normalized_tags:
+        sample = "、".join(wg_nodes[:5]) + (f" 等 {len(wg_nodes)} 个节点" if len(wg_nodes) > 5 else "")
+        warnings.append(
+            f"目标网关 sing-box 缺少编译标签 with_wireguard，以下 WireGuard 节点可能无法正常启动：{sample}"
+        )
+    return warnings
+
+
+def _validate_singbox_detailed(
     content: str,
     settings: Settings,
     check_router: bool,
     gateway_driver: GatewayDriver | None = None,
-) -> tuple[str, str]:
-    """Validate sing-box JSON. Returns (status: ok|skipped|error, detail)."""
+    *,
+    gateway_info: dict[str, Any] | None = None,
+    proxies: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, list[str]]:
+    """Target-first sing-box JSON validation. Returns (status: ok|skipped|error, detail, warnings)."""
+    warnings: list[str] = []
     try:
         parsed = json.loads(content)
         if not isinstance(parsed, dict) or "outbounds" not in parsed or "route" not in parsed:
-            return "error", "sing-box JSON 缺少 outbounds 或 route 字段"
+            return "error", "sing-box JSON 缺少 outbounds 或 route 字段", warnings
     except Exception as exc:
-        return "error", f"sing-box JSON 解析失败: {exc}"
+        return "error", f"sing-box JSON 解析失败: {exc}", warnings
 
     driver = gateway_driver or create_gateway_driver(settings) if check_router else None
     if check_router and driver is not None and driver.driver_name == "native_agent" and driver.control_available:
+        info = gateway_info
+        if info is None and hasattr(driver, "get_gateway_info"):
+            try:
+                info = driver.get_gateway_info()
+            except Exception:
+                info = None
+
+        target_ver = ""
+        target_tags: list[str] = []
+        if isinstance(info, dict) and info.get("ok"):
+            sb_info = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
+            target_ver = str(sb_info.get("version") or "").strip()
+            raw_tags = sb_info.get("tags")
+            if isinstance(raw_tags, list):
+                target_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+
+        if target_tags:
+            check_outbounds = proxies if proxies is not None else (parsed.get("outbounds") or [])
+            warnings.extend(_check_singbox_build_tags(check_outbounds, target_tags))
+
+        local_ver = _get_local_singbox_version(settings)
+        target_mm = _parse_semver_major_minor(target_ver)
+        local_mm = _parse_semver_major_minor(local_ver)
+        if target_mm and local_mm and target_mm != local_mm:
+            warnings.append(
+                f"内核版本差异提示：控制面本地 sing-box ({local_ver}) 与目标网关 sing-box ({target_ver}) 主次版本不同，已优先以目标网关实跑校验结果为准"
+            )
+
         try:
             r_status, r_detail = driver.validate_remote_config(content)
             if r_status == "ok":
-                return "ok", r_detail
+                return "ok", r_detail, warnings
             if r_status == "error":
-                return "error", r_detail
+                return "error", r_detail, warnings
         except Exception as exc:
-            return "error", f"原生网关远端校验失败（{exc}）"
+            return "error", f"原生网关远端校验失败（{exc}）", warnings
 
     local_msg: str | None = None
     if settings.has_singbox():
@@ -316,7 +418,7 @@ def _validate_singbox(
                 timeout=20,
             )
             if proc.returncode != 0:
-                return "error", f"sing-box check 失败: {(proc.stderr or proc.stdout).strip()}"
+                return "error", f"sing-box check 失败: {(proc.stderr or proc.stdout).strip()}", warnings
             ver_proc = subprocess.run([settings.singbox_bin, "version"], capture_output=True, text=True, timeout=5)
             ver = ver_proc.stdout.splitlines()[0].strip() if ver_proc.returncode == 0 and ver_proc.stdout else "sing-box"
             suffix = f"（{substituted_certs} 个路由器证书路径已用临时自签证书替代校验）" if substituted_certs else ""
@@ -328,22 +430,38 @@ def _validate_singbox(
             try:
                 r_status, r_detail = driver.validate_remote_config(content)
                 if r_status == "ok":
-                    return "ok", (f"{local_msg} + {r_detail}" if local_msg else r_detail)
+                    return "ok", (f"{local_msg} + {r_detail}" if local_msg else r_detail), warnings
                 if r_status == "error":
-                    return "error", r_detail
+                    return "error", r_detail, warnings
             except NotImplementedError as exc:
                 if local_msg:
-                    return "ok", f"{local_msg}（远端校验暂未启用：{exc}）"
-                return "skipped", f"远端校验暂未启用：{exc}"
+                    return "ok", f"{local_msg}（远端校验暂未启用：{exc}）", warnings
+                return "skipped", f"远端校验暂未启用：{exc}", warnings
             except Exception as exc:
                 if local_msg:
-                    return "error", f"网关远端校验失败（{exc}）"
-                return "skipped", f"网关远端不可达（{exc}），已降级为 JSON 结构校验"
+                    return "error", f"网关远端校验失败（{exc}）", warnings
+                return "skipped", f"网关远端不可达（{exc}），已降级为 JSON 结构校验", warnings
 
     if local_msg:
-        return "ok", local_msg
+        return "ok", local_msg, warnings
 
-    return "skipped", "离线/开发模式：未配置 sing-box 二进制或网关控制通道，已完成 JSON 结构校验"
+    return "skipped", "离线/开发模式：未配置 sing-box 二进制或网关控制通道，已完成 JSON 结构校验", warnings
+
+
+def _validate_singbox(
+    content: str,
+    settings: Settings,
+    check_router: bool,
+    gateway_driver: GatewayDriver | None = None,
+) -> tuple[str, str]:
+    """Backward-compatible wrapper returning (status, detail)."""
+    status, detail, _warnings = _validate_singbox_detailed(
+        content,
+        settings,
+        check_router,
+        gateway_driver,
+    )
+    return status, detail
 
 
 def _validate_clash(content: str, settings: Settings, expect_wg_ip: str | None = None) -> tuple[str, str]:
@@ -603,7 +721,25 @@ async def run_validation_pipeline(
     home_wg = store.load_home_wg()
     devices = draft_policy.get("devices") or {}
 
+    driver = gateway_driver or create_gateway_driver(settings, store=store)
+    gateway_info: dict[str, Any] | None = None
+    singbox_compat: dict[str, Any] | None = None
+    if check_router and driver.driver_name == "native_agent" and driver.control_available and hasattr(driver, "get_gateway_info"):
+        try:
+            info_res = await asyncio.to_thread(driver.get_gateway_info)
+            if isinstance(info_res, dict) and info_res.get("ok"):
+                gateway_info = info_res
+                sb_meta = info_res.get("singbox") if isinstance(info_res.get("singbox"), dict) else {}
+                caps = sb_meta.get("capabilities")
+                if isinstance(caps, dict) and caps:
+                    singbox_compat = caps
+        except Exception:
+            gateway_info = None
+
     try:
+        render_kwargs: dict[str, Any] = {}
+        if singbox_compat is not None:
+            render_kwargs["singbox_compat"] = singbox_compat
         rendered = await asyncio.to_thread(
             renderer.render_all,
             compiled.rules_json,
@@ -612,6 +748,7 @@ async def run_validation_pipeline(
             client_overlay,
             home_wg,
             devices,
+            **render_kwargs,
         )
     except Exception as exc:
         all_errors.append(f"渲染失败: {exc}")
@@ -646,11 +783,19 @@ async def run_validation_pipeline(
     yield _emit_step(2, "running", "正在校验 sing-box / Clash / Surge 及设备配置 ...")
     val_failed = False
 
-    driver = gateway_driver or create_gateway_driver(settings, store=store)
-    sb_status, sb_detail = await asyncio.to_thread(
-        _validate_singbox, rendered["singbox"], settings, check_router, driver
+    sb_status, sb_detail, sb_warns = await asyncio.to_thread(
+        _validate_singbox_detailed,
+        rendered["singbox"],
+        settings,
+        check_router,
+        driver,
+        gateway_info=gateway_info,
+        proxies=proxies,
     )
     yield ("log", {"step": 3, "level": "ok" if sb_status == "ok" else ("warn" if sb_status == "skipped" else "error"), "message": f"[sing-box] {sb_detail}"})
+    for sbw in sb_warns:
+        all_warnings.append(sbw)
+        yield ("log", {"step": 3, "level": "warn", "message": f"⚠️ {sbw}"})
     if sb_status == "error":
         val_failed = True
         all_errors.append(sb_detail)

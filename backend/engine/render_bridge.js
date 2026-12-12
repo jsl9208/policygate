@@ -59,7 +59,8 @@ function renderOne(gen, job) {
   if (target === "surge") {
     return gen.generateSurge(config, proxies, overlay);
   }
-  return JSON.stringify(gen.generateSingBox(config, proxies, overlay), null, 2);
+  const compat = job.compat !== undefined ? job.compat : undefined;
+  return JSON.stringify(gen.generateSingBox(config, proxies, overlay, compat), null, 2);
 }
 
 function main() {

@@ -17,6 +17,7 @@ import type {
   DomainTestResponse,
   EnrichConnectionsResponse,
   FeatureFlags,
+  GatewayDriverKind,
   GatewayOverlayDetectResponse,
   GatewayOverlayResponse,
   GatewayTestResponse,
@@ -387,7 +388,11 @@ export const api = {
 
   // Setup Wizard & Hot-Reloadable System Settings
   getSetupStatus: () => req<SetupStatusResponse>("/api/setup/status"),
-  completeSetup: (payload?: { deployment_mode?: DeploymentMode; sub_base_url?: string }) =>
+  completeSetup: (payload?: {
+    deployment_mode?: DeploymentMode;
+    gateway_driver?: "" | GatewayDriverKind;
+    sub_base_url?: string;
+  }) =>
     req<SetupStatusResponse>("/api/setup/complete", {
       method: "POST",
       body: JSON.stringify(payload || {}),
@@ -396,8 +401,14 @@ export const api = {
   updateRuntimeSettings: (payload: {
     setup_completed?: boolean;
     deployment_mode?: DeploymentMode;
+    gateway_driver?: "" | GatewayDriverKind;
+    gateway_ctl_socket?: string;
+    gateway_ctl_url?: string;
+    gateway_ctl_token?: string;
+    clear_gateway_ctl_token?: boolean;
     sub_base_url?: string;
     gateway_api_url?: string;
+    momo_api_url?: string;
     gateway_api_secret?: string;
     clear_gateway_api_secret?: boolean;
     router_ssh?: string;
@@ -414,13 +425,29 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  testGatewayConnection: (payload: { url?: string; secret?: string; use_saved_secret?: boolean }) =>
+  testGatewayConnection: (payload: {
+    url?: string;
+    secret?: string;
+    use_saved_secret?: boolean;
+    gateway_driver?: "" | GatewayDriverKind;
+    gateway_ctl_socket?: string;
+    gateway_ctl_url?: string;
+    gateway_ctl_token?: string;
+    use_saved_ctl_token?: boolean;
+  }) =>
     req<GatewayTestResponse>("/api/settings/gateway/test", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   getGatewayOverlay: () => req<GatewayOverlayResponse>("/api/settings/gateway/overlay"),
-  detectGatewayOverlay: (payload?: { router_ssh?: string }) =>
+  detectGatewayOverlay: (payload?: {
+    router_ssh?: string;
+    gateway_driver?: "" | GatewayDriverKind;
+    gateway_ctl_socket?: string;
+    gateway_ctl_url?: string;
+    gateway_ctl_token?: string;
+    use_saved_ctl_token?: boolean;
+  }) =>
     req<GatewayOverlayDetectResponse>("/api/settings/gateway/overlay/detect", {
       method: "POST",
       body: JSON.stringify(payload || {}),
@@ -432,6 +459,7 @@ export const api = {
     mixed_port: number;
     clash_api_listen: string;
     cache_file_path: string;
+    default_mark?: number | null;
     clash_api_secret?: string;
     clear_clash_api_secret?: boolean;
     sync_gateway_secret?: boolean;

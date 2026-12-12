@@ -42,15 +42,19 @@ class Renderer:
         overlay: dict[str, Any] | None = None,
         home_wg: dict[str, Any] | None = None,
         device: str = "",
+        compat: dict[str, Any] | str | None = None,
     ) -> str:
-        res = self._invoke({
+        payload: dict[str, Any] = {
             "target": target.lower(),
             "config": rules_json,
             "proxies": proxies,
             "overlay": overlay or {},
             "home_wg": home_wg,
             "device": device.lower() if device else "",
-        })
+        }
+        if compat is not None:
+            payload["compat"] = compat
+        res = self._invoke(payload)
         return str(res["content"])
 
     def render_all(
@@ -61,16 +65,20 @@ class Renderer:
         client_overlay: dict[str, Any] | None,
         home_wg: dict[str, Any] | None,
         devices: dict[str, Any] | None = None,
+        singbox_compat: dict[str, Any] | str | None = None,
     ) -> dict[str, str]:
         """Render base singbox/clash/surge plus all per-device variants in one fast Node.js call."""
+        singbox_job: dict[str, Any] = {
+            "id": "singbox",
+            "target": "singbox",
+            "config": rules_json,
+            "proxies": proxies,
+            "overlay": singbox_overlay or {},
+        }
+        if singbox_compat is not None:
+            singbox_job["compat"] = singbox_compat
         batch: list[dict[str, Any]] = [
-            {
-                "id": "singbox",
-                "target": "singbox",
-                "config": rules_json,
-                "proxies": proxies,
-                "overlay": singbox_overlay or {},
-            },
+            singbox_job,
             {
                 "id": "clash",
                 "target": "clash",

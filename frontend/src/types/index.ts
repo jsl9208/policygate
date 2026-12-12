@@ -352,6 +352,8 @@ export interface HistoryCommit {
 }
 
 export type DeploymentMode = "pbr_router" | "side_router" | "client_only";
+export type GatewayDriverKind = "native_agent" | "legacy_ssh";
+export type GatewayAccessType = "native_gateway" | "openwrt_momo" | "linux_singbox";
 
 export interface GatewayMetadata {
   driver_name: string;
@@ -359,13 +361,16 @@ export interface GatewayMetadata {
   base_url: string;
   ws_base_url: string;
   ssh_available: boolean;
+  control_available?: boolean;
   pbr_probe_enabled?: boolean;
   control_endpoint?: string;
+  control_token_configured?: boolean;
   phase2_stub?: boolean;
 }
 
 export interface FeatureFlags {
   deployment_mode?: DeploymentMode;
+  gateway_driver?: GatewayDriverKind;
   iptv_enabled: boolean;
   unifi_configured: boolean;
   conn_agents_configured: boolean;
@@ -395,6 +400,7 @@ export interface SystemStatus {
     mihomo: boolean;
     singbox: boolean;
     router_ssh_configured: boolean;
+    gateway_control_available?: boolean;
   };
   gateway?: GatewayMetadata | null;
   features?: FeatureFlags;
@@ -1044,6 +1050,7 @@ export interface SetupStatusResponse {
   auto_detected_existing: boolean;
   needs_setup: boolean;
   deployment_mode: DeploymentMode;
+  gateway_driver?: GatewayDriverKind;
   has_live_policy: boolean;
   has_nodes_or_subs: boolean;
   gateway_configured: boolean;
@@ -1059,8 +1066,15 @@ export interface ConnAgentEntry {
 export interface RuntimeSettingsResponse {
   setup_completed: boolean;
   deployment_mode: DeploymentMode;
+  gateway_driver: GatewayDriverKind;
+  gateway_driver_setting?: "" | GatewayDriverKind;
+  gateway_ctl_socket: string;
+  gateway_ctl_url: string;
+  gateway_ctl_token_set: boolean;
+  gateway_ctl_token_file_available?: boolean;
   sub_base_url: string;
   gateway_api_url: string;
+  momo_api_url?: string;
   gateway_api_secret_set: boolean;
   router_ssh: string;
   gateway_reload_cmd: string;
@@ -1075,15 +1089,43 @@ export interface RuntimeSettingsResponse {
   sources: Record<string, SettingSource>;
 }
 
+export interface NativeGatewayHealthSummary {
+  ok?: boolean;
+  status?: string;
+  singbox?: {
+    running?: boolean;
+    pid?: number;
+    uptime_sec?: number;
+    restarts?: number;
+    clash_api_ready?: boolean;
+  };
+  last_apply?: {
+    at?: string;
+    ok?: boolean;
+    commit_sha?: string;
+    rolled_back?: boolean;
+  } | null;
+  error?: string;
+}
+
 export interface GatewayTestResponse {
   ok: boolean;
+  driver?: GatewayDriverKind;
   version: string | null;
   latency_ms: number;
   status_code: number | null;
+  singbox_version?: string | null;
+  singbox_tags?: string[];
+  capabilities?: Record<string, unknown> | null;
+  network_mode?: string | null;
+  proxy_engine?: string | null;
+  lkg_available?: boolean;
+  health?: NativeGatewayHealthSummary | null;
+  clash_api_ok?: boolean | null;
   error: string | null;
 }
 
-export type OverlayPreset = "openwrt_momo" | "linux_singbox" | "custom";
+export type OverlayPreset = "native_gateway" | "openwrt_momo" | "linux_singbox" | "custom";
 
 export interface GatewayOverlayResponse {
   exists: boolean;
@@ -1095,11 +1137,13 @@ export interface GatewayOverlayResponse {
   clash_api_listen: string;
   clash_api_secret_set: boolean;
   cache_file_path: string;
+  default_mark?: number | null;
   client_overlay_exists: boolean;
 }
 
 export interface GatewayOverlayDetectResponse {
   ok: boolean;
+  driver?: GatewayDriverKind;
   config_path: string | null;
   preset: OverlayPreset | null;
   tproxy_port: number | null;
@@ -1108,6 +1152,16 @@ export interface GatewayOverlayDetectResponse {
   clash_api_listen: string | null;
   clash_api_secret_set: boolean;
   cache_file_path: string | null;
+  singbox_version?: string | null;
+  singbox_tags?: string[];
+  capabilities?: Record<string, unknown> | null;
+  network_mode?: string | null;
+  proxy_engine?: string | null;
+  agent_version?: string | null;
+  arch?: string | null;
+  lkg_available?: boolean;
+  commit_sha?: string;
+  health?: NativeGatewayHealthSummary | null;
   error: string | null;
 }
 

@@ -37,7 +37,7 @@ class Settings:
     conn_agents: tuple[tuple[str, str], ...] = ()
     traffic_collector_enabled: bool = True
     unifi_env_path: Path | None = None
-    gateway_driver: str = "legacy_ssh"
+    gateway_driver: str = ""
     gateway_api_url: str = ""
     gateway_reload_cmd: str = "/etc/init.d/momo restart"
     gateway_local_check_url: str = "http://127.0.0.1:9095/version"
@@ -114,8 +114,13 @@ def load_settings() -> Settings:
         k
         for k in (
             "SUB_BASE_URL",
+            "GATEWAY_DRIVER",
             "GATEWAY_API_URL",
             "MOMO_API_URL",
+            "GATEWAY_CTL_SOCKET",
+            "GATEWAY_CTL_URL",
+            "GATEWAY_CTL_TOKEN",
+            "GATEWAY_CTL_TOKEN_FILE",
             "ROUTER_SSH",
             "GATEWAY_RELOAD_CMD",
             "GATEWAY_LOCAL_CHECK_URL",
@@ -157,7 +162,7 @@ def load_settings() -> Settings:
         traffic_collector_enabled=os.environ.get("TRAFFIC_COLLECTOR_ENABLED", "1").strip().lower()
         not in {"0", "false", "no"},
         unifi_env_path=unifi_env_path,
-        gateway_driver=(os.environ.get("GATEWAY_DRIVER", "legacy_ssh").strip().lower() or "legacy_ssh"),
+        gateway_driver=os.environ.get("GATEWAY_DRIVER", "").strip().lower(),
         gateway_api_url=gateway_api_url,
         gateway_reload_cmd=os.environ.get("GATEWAY_RELOAD_CMD", "/etc/init.d/momo restart").strip()
         or "/etc/init.d/momo restart",

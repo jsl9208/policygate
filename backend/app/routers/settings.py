@@ -30,18 +30,36 @@ from ..device_registry import (
     parse_unifi_env_full,
     save_unifi_env,
 )
-from ..gateway_driver import LegacySSHDriver, overlay_detect_error, sanitize_secret
+from ..gateway_driver import (
+    LegacySSHDriver,
+    NativeAgentDriver,
+    overlay_detect_error,
+    refresh_gateway_driver,
+    sanitize_secret,
+)
 from ..runtime_settings import (
+    DEFAULT_GATEWAY_CTL_SOCKET,
     RuntimeSettingsStore,
     extract_ssh_host_and_port,
     reject_control_chars,
+    validate_gateway_driver,
     validate_router_ssh,
+    validate_unix_socket_path,
     validate_url_field,
 )
 
 router = APIRouter(tags=["settings"])
 
 OVERLAY_PRESETS: dict[str, dict[str, Any]] = {
+    "native_gateway": {
+        "tproxy_port": 7895,
+        "dns_port": 1053,
+        "mixed_port": 7890,
+        "clash_api_listen": "0.0.0.0:9095",
+        "cache_file_path": "/var/lib/policygate-gateway/cache.db",
+        "default_mark": 512,
+        "native_gateway": True,
+    },
     "openwrt_momo": {
         "tproxy_port": 7895,
         "dns_port": 1053,
@@ -88,6 +106,7 @@ _LEGACY_SSH_KEY_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
 
 class SetupCompleteRequest(BaseModel):
     deployment_mode: Literal["pbr_router", "side_router", "client_only"] | None = None
+    gateway_driver: Literal["", "native_agent", "legacy_ssh"] | None = None
     sub_base_url: str | None = None
 
 
@@ -99,8 +118,14 @@ class ConnAgentItem(BaseModel):
 class RuntimeSettingsUpdateRequest(BaseModel):
     setup_completed: bool | None = None
     deployment_mode: Literal["pbr_router", "side_router", "client_only"] | None = None
+    gateway_driver: Literal["", "native_agent", "legacy_ssh"] | None = None
+    gateway_ctl_socket: str | None = None
+    gateway_ctl_url: str | None = None
+    gateway_ctl_token: str | None = None
+    clear_gateway_ctl_token: bool = False
     sub_base_url: str | None = None
     gateway_api_url: str | None = None
+    momo_api_url: str | None = None
     gateway_api_secret: str | None = None
     clear_gateway_api_secret: bool = False
     router_ssh: str | None = None
@@ -118,15 +143,21 @@ class GatewayTestRequest(BaseModel):
     url: str | None = None
     secret: str | None = None
     use_saved_secret: bool = True
+    gateway_driver: Literal["", "native_agent", "legacy_ssh"] | None = None
+    gateway_ctl_socket: str | None = None
+    gateway_ctl_url: str | None = None
+    gateway_ctl_token: str | None = None
+    use_saved_ctl_token: bool = True
 
 
 class GatewayOverlayUpdateRequest(BaseModel):
-    preset: Literal["openwrt_momo", "linux_singbox", "custom"] = "openwrt_momo"
+    preset: Literal["native_gateway", "openwrt_momo", "linux_singbox", "custom"] = "native_gateway"
     tproxy_port: int = Field(default=7895, ge=1, le=65535)
     dns_port: int = Field(default=1053, ge=1, le=65535)
     mixed_port: int = Field(default=7890, ge=1, le=65535)
     clash_api_listen: str = "0.0.0.0:9095"
-    cache_file_path: str = "/etc/momo/run/cache.db"
+    cache_file_path: str = "/var/lib/policygate-gateway/cache.db"
+    default_mark: int | None = Field(default=None, ge=0, le=2147483647)
     clash_api_secret: str | None = None
     clear_clash_api_secret: bool = False
     sync_gateway_secret: bool = True
@@ -134,6 +165,11 @@ class GatewayOverlayUpdateRequest(BaseModel):
 
 class GatewayOverlayDetectRequest(BaseModel):
     router_ssh: str | None = None
+    gateway_driver: Literal["", "native_agent", "legacy_ssh"] | None = None
+    gateway_ctl_socket: str | None = None
+    gateway_ctl_url: str | None = None
+    gateway_ctl_token: str | None = None
+    use_saved_ctl_token: bool = True
 
 
 class SSHGenerateRequest(BaseModel):
@@ -183,14 +219,20 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     _atomic_write_file(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
 
 
-def _inspect_overlay(store: Any) -> dict[str, Any]:
+def _inspect_overlay(store: Any, rt: RuntimeSettingsStore | None = None) -> dict[str, Any]:
     raw_overlay = store.load_singbox_overlay() or {}
     has_content = isinstance(raw_overlay, dict) and bool(raw_overlay)
     inbounds = raw_overlay.get("inbounds") if isinstance(raw_overlay.get("inbounds"), list) else []
 
-    tproxy_port = OVERLAY_PRESETS["openwrt_momo"]["tproxy_port"]
-    dns_port = OVERLAY_PRESETS["openwrt_momo"]["dns_port"]
-    mixed_port = OVERLAY_PRESETS["openwrt_momo"]["mixed_port"]
+    default_preset_key = (
+        "native_gateway"
+        if (rt is not None and rt.effective_gateway_driver() == "native_agent")
+        else "native_gateway"
+    )
+    default_preset = OVERLAY_PRESETS[default_preset_key]
+    tproxy_port = default_preset["tproxy_port"]
+    dns_port = default_preset["dns_port"]
+    mixed_port = default_preset["mixed_port"]
 
     for ib in inbounds:
         if not isinstance(ib, dict):
@@ -211,9 +253,17 @@ def _inspect_overlay(store: Any) -> dict[str, Any]:
     capi = exp.get("clash_api") if isinstance(exp.get("clash_api"), dict) else {}
     cfile = exp.get("cache_file") if isinstance(exp.get("cache_file"), dict) else {}
 
-    clash_api_listen = str(capi.get("external_controller") or "0.0.0.0:9095").strip()
+    clash_api_listen = str(capi.get("external_controller") or default_preset["clash_api_listen"]).strip()
     clash_api_secret_set = bool(str(capi.get("secret") or "").strip())
-    cache_file_path = str(cfile.get("path") or "/etc/momo/run/cache.db").strip()
+    cache_file_path = str(cfile.get("path") or default_preset["cache_file_path"]).strip()
+
+    raw_route = raw_overlay.get("route") if isinstance(raw_overlay.get("route"), dict) else {}
+    raw_mark = raw_overlay.get("default_mark")
+    if raw_mark is None:
+        raw_mark = raw_route.get("default_mark")
+    default_mark = int(raw_mark) if isinstance(raw_mark, int) and not isinstance(raw_mark, bool) else (
+        512 if (not has_content or raw_overlay.get("native_gateway") is True) else None
+    )
 
     preset = "custom"
     for p_name, p_vals in OVERLAY_PRESETS.items():
@@ -238,8 +288,47 @@ def _inspect_overlay(store: Any) -> dict[str, Any]:
         "clash_api_listen": clash_api_listen,
         "clash_api_secret_set": clash_api_secret_set,
         "cache_file_path": cache_file_path,
+        "default_mark": default_mark,
         "client_overlay_exists": isinstance(client_overlay, dict) and bool(client_overlay),
     }
+
+
+def _build_native_probe_driver(
+    request: Request,
+    rt: RuntimeSettingsStore,
+    *,
+    ctl_socket: str | None = None,
+    ctl_url: str | None = None,
+    ctl_token: str | None = None,
+    use_saved_ctl_token: bool = True,
+) -> NativeAgentDriver:
+    """Construct a NativeAgentDriver honoring request-scoped overrides without mutating saved settings."""
+    if ctl_socket is not None:
+        eff_socket = validate_unix_socket_path(ctl_socket)
+    else:
+        eff_socket = rt.gateway_ctl_socket()
+
+    if ctl_url is not None:
+        eff_url = validate_url_field(ctl_url, "原生网关控制口地址 (GATEWAY_CTL_URL)", allow_empty=True)
+    else:
+        eff_url = rt.gateway_ctl_url()
+
+    if ctl_token is not None and ctl_token != "":
+        eff_token = reject_control_chars(ctl_token, "原生网关控制口密钥")
+    elif use_saved_ctl_token:
+        eff_token = rt.gateway_ctl_token()
+    else:
+        eff_token = ""
+
+    return NativeAgentDriver(
+        base_url=rt.gateway_api_url(),
+        control_socket=eff_socket,
+        control_url=eff_url,
+        control_token=eff_token,
+        control_token_file=request.app.state.settings.gateway_ctl_token_file,
+        store=request.app.state.store,
+        runtime_settings=None,
+    )
 
 
 def _validate_listen_addr(value: str) -> str:
@@ -415,6 +504,8 @@ def post_setup_complete(payload: SetupCompleteRequest, request: Request) -> dict
     patch: dict[str, Any] = {"setup_completed": True}
     if payload.deployment_mode is not None:
         patch["deployment_mode"] = payload.deployment_mode
+    if payload.gateway_driver is not None:
+        patch["gateway_driver"] = payload.gateway_driver
     if payload.sub_base_url is not None:
         patch["sub_base_url"] = payload.sub_base_url
     try:
@@ -422,6 +513,7 @@ def post_setup_complete(payload: SetupCompleteRequest, request: Request) -> dict
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    refresh_gateway_driver(request.app.state)
     collector = getattr(request.app.state, "traffic_collector", None)
     if collector is not None and hasattr(collector, "trigger_reconnect"):
         collector.trigger_reconnect()
@@ -455,9 +547,22 @@ def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    refresh_gateway_driver(request.app.state)
+
     if any(
         k in raw_patch
-        for k in ("deployment_mode", "gateway_api_url", "gateway_api_secret", "clear_gateway_api_secret")
+        for k in (
+            "deployment_mode",
+            "gateway_driver",
+            "gateway_ctl_socket",
+            "gateway_ctl_url",
+            "gateway_ctl_token",
+            "clear_gateway_ctl_token",
+            "gateway_api_url",
+            "momo_api_url",
+            "gateway_api_secret",
+            "clear_gateway_api_secret",
+        )
     ):
         collector = getattr(request.app.state, "traffic_collector", None)
         if collector is not None and hasattr(collector, "trigger_reconnect"):
@@ -472,7 +577,97 @@ def put_runtime_settings(payload: RuntimeSettingsUpdateRequest, request: Request
 @router.post("/api/settings/gateway/test")
 async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> dict[str, Any]:
     rt = _get_rt(request)
-    raw_url = payload.url if (payload.url is not None and payload.url.strip() != "") else rt.gateway_api_url()
+    try:
+        req_driver = (
+            validate_gateway_driver(payload.gateway_driver)
+            if payload.gateway_driver is not None
+            else ""
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    explicit_url = payload.url.strip() if (payload.url is not None and payload.url.strip() != "") else ""
+    active_driver = req_driver or (
+        rt.effective_gateway_driver() if not explicit_url else "legacy_ssh"
+    )
+
+    if active_driver == "native_agent":
+        try:
+            native_drv = _build_native_probe_driver(
+                request,
+                rt,
+                ctl_socket=payload.gateway_ctl_socket,
+                ctl_url=payload.gateway_ctl_url,
+                ctl_token=payload.gateway_ctl_token,
+                use_saved_ctl_token=payload.use_saved_ctl_token,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        t0 = time.monotonic()
+        info = await asyncio.to_thread(native_drv.get_gateway_info)
+        health = await asyncio.to_thread(native_drv.get_gateway_health)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+
+        if not info.get("ok"):
+            return {
+                "ok": False,
+                "driver": "native_agent",
+                "version": None,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "singbox_version": None,
+                "singbox_tags": [],
+                "capabilities": {},
+                "network_mode": None,
+                "proxy_engine": None,
+                "lkg_available": False,
+                "health": health if isinstance(health, dict) else None,
+                "clash_api_ok": None,
+                "error": str(info.get("error") or "无法连接原生网关控制口"),
+            }
+
+        sb = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
+        active_cfg = info.get("active_config") if isinstance(info.get("active_config"), dict) else {}
+        sb_ver = str(sb.get("version") or "").strip() or None
+        raw_tags = sb.get("tags")
+        sb_tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+
+        clash_api_ok: bool | None = None
+        clash_url = explicit_url or rt.gateway_api_url()
+        if clash_url:
+            try:
+                validated_clash = validate_url_field(clash_url, "网关 Clash API 地址", allow_empty=False)
+                sec = (
+                    reject_control_chars(payload.secret, "网关 Clash API 密钥")
+                    if (payload.secret is not None and payload.secret != "")
+                    else (rt.gateway_api_secret() if payload.use_saved_secret else "")
+                )
+                c_headers = {"Authorization": f"Bearer {sec}"} if sec else {}
+                async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
+                    c_resp = await client.get(f"{validated_clash}/version", headers=c_headers)
+                clash_api_ok = c_resp.status_code == 200
+            except Exception:
+                clash_api_ok = False
+
+        return {
+            "ok": True,
+            "driver": "native_agent",
+            "version": f"sing-box {sb_ver}" if sb_ver else "sing-box 在线",
+            "latency_ms": latency_ms,
+            "status_code": 200,
+            "singbox_version": sb_ver,
+            "singbox_tags": sb_tags,
+            "capabilities": sb.get("capabilities") if isinstance(sb.get("capabilities"), dict) else {},
+            "network_mode": info.get("network_mode"),
+            "proxy_engine": info.get("proxy_engine"),
+            "lkg_available": bool(active_cfg.get("lkg_available", False)),
+            "health": health if isinstance(health, dict) else None,
+            "clash_api_ok": clash_api_ok,
+            "error": None,
+        }
+
+    raw_url = explicit_url or rt.gateway_api_url()
     try:
         url = validate_url_field(raw_url, "网关 Clash API 地址", allow_empty=False)
     except ValueError as exc:
@@ -500,6 +695,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
             version = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
             return {
                 "ok": True,
+                "driver": "legacy_ssh",
                 "version": version or "在线",
                 "latency_ms": latency_ms,
                 "status_code": 200,
@@ -508,6 +704,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         if resp.status_code in {401, 403}:
             return {
                 "ok": False,
+                "driver": "legacy_ssh",
                 "version": None,
                 "latency_ms": latency_ms,
                 "status_code": resp.status_code,
@@ -515,6 +712,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
             }
         return {
             "ok": False,
+            "driver": "legacy_ssh",
             "version": None,
             "latency_ms": latency_ms,
             "status_code": resp.status_code,
@@ -524,6 +722,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         latency_ms = int((time.monotonic() - t0) * 1000)
         return {
             "ok": False,
+            "driver": "legacy_ssh",
             "version": None,
             "latency_ms": latency_ms,
             "status_code": None,
@@ -533,6 +732,7 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
         latency_ms = int((time.monotonic() - t0) * 1000)
         return {
             "ok": False,
+            "driver": "legacy_ssh",
             "version": None,
             "latency_ms": latency_ms,
             "status_code": None,
@@ -542,7 +742,8 @@ async def post_test_gateway(payload: GatewayTestRequest, request: Request) -> di
 
 @router.get("/api/settings/gateway/overlay")
 def get_gateway_overlay(request: Request) -> dict[str, Any]:
-    return _inspect_overlay(request.app.state.store)
+    rt = _get_rt(request)
+    return _inspect_overlay(request.app.state.store, rt=rt)
 
 
 @router.put("/api/settings/gateway/overlay")
@@ -588,6 +789,20 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
     if not isinstance(overlay.get("route_prepend_rules"), list) or not overlay["route_prepend_rules"]:
         overlay["route_prepend_rules"] = copy.deepcopy(DEFAULT_ROUTE_PREPEND_RULES)
 
+    # Native gateway anti-loop default_mark handling (512 == 0x0200)
+    if payload.preset == "native_gateway":
+        overlay["native_gateway"] = True
+        overlay["default_mark"] = payload.default_mark if payload.default_mark is not None else 512
+    elif payload.default_mark is not None:
+        if payload.default_mark > 0:
+            overlay["default_mark"] = payload.default_mark
+        else:
+            overlay.pop("default_mark", None)
+            overlay.pop("native_gateway", None)
+    elif payload.preset in ("openwrt_momo", "linux_singbox"):
+        overlay.pop("native_gateway", None)
+        overlay.pop("default_mark", None)
+
     exp = overlay.get("experimental") if isinstance(overlay.get("experimental"), dict) else {}
     cfile = exp.get("cache_file") if isinstance(exp.get("cache_file"), dict) else {}
     cfile["enabled"] = True
@@ -626,7 +841,7 @@ def put_gateway_overlay(payload: GatewayOverlayUpdateRequest, request: Request) 
         if collector is not None and hasattr(collector, "trigger_reconnect"):
             collector.trigger_reconnect()
 
-    return _inspect_overlay(store)
+    return _inspect_overlay(store, rt=rt)
 
 
 @router.post("/api/settings/gateway/overlay/detect")
@@ -635,6 +850,36 @@ async def post_detect_gateway_overlay(
     payload: GatewayOverlayDetectRequest = Body(default_factory=GatewayOverlayDetectRequest),
 ) -> dict[str, Any]:
     rt = _get_rt(request)
+    try:
+        req_driver = (
+            validate_gateway_driver(payload.gateway_driver)
+            if payload.gateway_driver is not None
+            else ""
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if req_driver:
+        detect_driver = req_driver
+    elif payload.router_ssh is not None and payload.router_ssh.strip() != "":
+        detect_driver = "legacy_ssh"
+    else:
+        detect_driver = rt.effective_gateway_driver()
+
+    if detect_driver == "native_agent":
+        try:
+            native_drv = _build_native_probe_driver(
+                request,
+                rt,
+                ctl_socket=payload.gateway_ctl_socket,
+                ctl_url=payload.gateway_ctl_url,
+                ctl_token=payload.gateway_ctl_token,
+                use_saved_ctl_token=payload.use_saved_ctl_token,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await asyncio.to_thread(native_drv.probe_singbox_overlay)
+
     raw_target = (
         payload.router_ssh
         if (payload.router_ssh is not None and payload.router_ssh.strip() != "")

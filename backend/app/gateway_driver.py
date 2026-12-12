@@ -23,7 +23,12 @@ import httpx
 import websockets
 
 from .config import Settings
-from .runtime_settings import DEFAULT_GATEWAY_LOCAL_CHECK_URL, DEFAULT_GATEWAY_RELOAD_CMD, parse_router_ssh
+from .runtime_settings import (
+    DEFAULT_GATEWAY_CTL_SOCKET,
+    DEFAULT_GATEWAY_LOCAL_CHECK_URL,
+    DEFAULT_GATEWAY_RELOAD_CMD,
+    parse_router_ssh,
+)
 
 logger = logging.getLogger("policy-panel.gateway")
 
@@ -176,7 +181,9 @@ def parse_singbox_config_overlay(raw_json: str, config_path: str = "") -> dict[s
 
     cfg_lower = (cleaned_path or "").lower()
     cache_lower = (cache_file_path or "").lower()
-    if "/momo/" in cfg_lower or "/momo/" in cache_lower:
+    if "/policygate-gateway" in cfg_lower or "/policygate-gateway" in cache_lower:
+        preset = "native_gateway"
+    elif "/momo/" in cfg_lower or "/momo/" in cache_lower:
         preset = "openwrt_momo"
     elif (
         "/var/lib/sing-box" in cfg_lower
@@ -862,11 +869,54 @@ class NativeAgentDriver(GatewayDriver):
         request_timeout: float = 20.0,
     ) -> None:
         super().__init__(base_url=base_url, store=store, runtime_settings=runtime_settings)
-        self.control_socket = (control_socket or "").strip()
-        self.control_url = (control_url or "").strip().rstrip("/")
-        self.control_token = (control_token or "").strip()
+        self._control_socket = (control_socket or "").strip()
+        self._control_url = (control_url or "").strip().rstrip("/")
+        self._control_token = (control_token or "").strip()
         self.control_token_file = (control_token_file or "").strip()
         self.request_timeout = float(request_timeout)
+
+    @property
+    def control_socket(self) -> str:
+        if self.runtime_settings is not None:
+            return self.runtime_settings.gateway_ctl_socket()
+        return self._control_socket
+
+    @control_socket.setter
+    def control_socket(self, value: str) -> None:
+        self._control_socket = (value or "").strip()
+
+    @property
+    def control_url(self) -> str:
+        if self.runtime_settings is not None:
+            return self.runtime_settings.gateway_ctl_url()
+        return self._control_url
+
+    @control_url.setter
+    def control_url(self, value: str) -> None:
+        self._control_url = (value or "").strip().rstrip("/")
+
+    @property
+    def control_token(self) -> str:
+        if self.runtime_settings is not None:
+            return self.runtime_settings.gateway_ctl_token()
+        return self._control_token
+
+    @control_token.setter
+    def control_token(self, value: str) -> None:
+        self._control_token = (value or "").strip()
+
+    def _use_http_control(self) -> bool:
+        sock = self.control_socket
+        url = self.control_url
+        if url:
+            if not sock:
+                return True
+            try:
+                if not Path(sock).exists():
+                    return True
+            except OSError:
+                return True
+        return not bool(sock)
 
     @property
     def control_available(self) -> bool:
@@ -874,15 +924,22 @@ class NativeAgentDriver(GatewayDriver):
 
     @property
     def control_endpoint(self) -> str:
+        if self._use_http_control() and self.control_url:
+            return self.control_url
         if self.control_socket:
             return f"unix://{self.control_socket}"
         if self.control_url:
             return self.control_url
-        return "unix:///run/policygate/gateway-ctl.sock"
+        return f"unix://{DEFAULT_GATEWAY_CTL_SOCKET}"
 
     def _resolve_control_token(self) -> str:
-        if self.control_token:
-            return self.control_token
+        tok = self.control_token
+        if tok:
+            return tok
+        if self.runtime_settings is not None:
+            file_tok = self.runtime_settings.gateway_ctl_token_from_file()
+            if file_tok:
+                return file_tok
         candidates: list[Path] = []
         if self.control_token_file:
             candidates.append(Path(self.control_token_file))
@@ -891,15 +948,15 @@ class NativeAgentDriver(GatewayDriver):
         for path in candidates:
             try:
                 if path.is_file():
-                    tok = path.read_text(encoding="utf-8").strip()
-                    if tok:
-                        return tok
+                    file_tok = path.read_text(encoding="utf-8").strip()
+                    if file_tok:
+                        return file_tok
             except OSError:
                 continue
         return ""
 
     def _make_control_client(self, timeout: float) -> httpx.Client:
-        if self.control_socket:
+        if not self._use_http_control() and self.control_socket:
             transport = httpx.HTTPTransport(uds=self.control_socket)
             return httpx.Client(
                 transport=transport,
@@ -994,6 +1051,55 @@ class NativeAgentDriver(GatewayDriver):
         if status in (401, 403):
             return {"ok": False, "error": "gateway-ctl 鉴权失败（请检查 Bearer Token）"}
         return {"ok": False, "error": err or f"获取网关信息失败（HTTP {status}）"}
+
+    def probe_singbox_overlay(self) -> dict[str, Any]:
+        """Zero-SSH native probe via `GET /v1/info` and `GET /v1/healthz`."""
+        info = self.get_gateway_info()
+        if not info.get("ok"):
+            err_res = overlay_detect_error(str(info.get("error") or "无法连接原生网关控制口"))
+            err_res["driver"] = self.driver_name
+            return err_res
+
+        health = self.get_gateway_health()
+        sb = info.get("singbox") if isinstance(info.get("singbox"), dict) else {}
+        active_cfg = info.get("active_config") if isinstance(info.get("active_config"), dict) else {}
+        ov = active_cfg.get("overlay") if isinstance(active_cfg.get("overlay"), dict) else {}
+
+        tproxy_port = _valid_listen_port(ov.get("tproxy_port"))
+        dns_port = _valid_listen_port(ov.get("dns_port"))
+        mixed_port = _valid_listen_port(ov.get("mixed_port"))
+        clash_api_listen = str(ov.get("clash_api_listen") or "").strip() or None
+        clash_api_secret_set = bool(ov.get("clash_api_secret_set", False))
+        cache_file_path = str(ov.get("cache_file_path") or "").strip() or "/var/lib/policygate-gateway/cache.db"
+        cfg_path = str(active_cfg.get("path") or "").strip() or "/var/lib/policygate-gateway/config.json"
+
+        raw_tags = sb.get("tags")
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+        capabilities = sb.get("capabilities") if isinstance(sb.get("capabilities"), dict) else {}
+
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "config_path": cfg_path,
+            "preset": "native_gateway",
+            "tproxy_port": tproxy_port or 7895,
+            "dns_port": dns_port or 1053,
+            "mixed_port": mixed_port or 7890,
+            "clash_api_listen": clash_api_listen or "0.0.0.0:9095",
+            "clash_api_secret_set": clash_api_secret_set,
+            "cache_file_path": cache_file_path,
+            "singbox_version": str(sb.get("version") or "").strip() or None,
+            "singbox_tags": tags,
+            "capabilities": capabilities,
+            "network_mode": str(info.get("network_mode") or "").strip() or None,
+            "proxy_engine": str(info.get("proxy_engine") or "").strip() or None,
+            "agent_version": str(info.get("agent_version") or "").strip() or None,
+            "arch": str(info.get("arch") or "").strip() or None,
+            "lkg_available": bool(active_cfg.get("lkg_available", False)),
+            "commit_sha": str(active_cfg.get("commit_sha") or "").strip(),
+            "health": health if isinstance(health, dict) else None,
+            "error": None,
+        }
 
     def validate_remote_config(self, singbox_json: str) -> tuple[str, str]:
         if self.deployment_mode == "client_only":
@@ -1207,7 +1313,20 @@ def create_gateway_driver(
     runtime_settings: Any = None,
 ) -> GatewayDriver:
     """Instantiate the configured GatewayDriver from Settings (with optional hot-reloadable RuntimeSettingsStore)."""
-    driver_kind = (settings.gateway_driver or "legacy_ssh").strip().lower()
+    if runtime_settings is not None:
+        driver_kind = runtime_settings.effective_gateway_driver()
+    else:
+        raw_kind = (settings.gateway_driver or "").strip().lower()
+        if raw_kind:
+            driver_kind = raw_kind
+        else:
+            has_ctl = bool(
+                (settings.gateway_ctl_url or "").strip()
+                or (settings.gateway_ctl_socket or "").strip()
+                or Path(DEFAULT_GATEWAY_CTL_SOCKET).exists()
+            )
+            driver_kind = "native_agent" if has_ctl else "legacy_ssh"
+
     base_url = runtime_settings.gateway_api_url() if runtime_settings is not None else settings.effective_gateway_api_url()
     if driver_kind == "legacy_ssh":
         return LegacySSHDriver(
@@ -1221,13 +1340,38 @@ def create_gateway_driver(
             secrets_dir=settings.secrets_dir,
         )
     if driver_kind == "native_agent":
+        ctl_socket = (
+            runtime_settings.gateway_ctl_socket()
+            if runtime_settings is not None
+            else (settings.gateway_ctl_socket or "")
+        )
+        ctl_url = (
+            runtime_settings.gateway_ctl_url()
+            if runtime_settings is not None
+            else settings.gateway_ctl_url
+        )
+        ctl_token = (
+            runtime_settings.gateway_ctl_token()
+            if runtime_settings is not None
+            else settings.gateway_ctl_token
+        )
         return NativeAgentDriver(
             base_url=base_url,
-            control_socket=settings.gateway_ctl_socket,
-            control_url=settings.gateway_ctl_url,
-            control_token=settings.gateway_ctl_token,
+            control_socket=ctl_socket,
+            control_url=ctl_url,
+            control_token=ctl_token,
             control_token_file=settings.gateway_ctl_token_file,
             store=store,
             runtime_settings=runtime_settings,
         )
     raise ValueError(f"Unsupported GATEWAY_DRIVER: {driver_kind!r} (expected 'legacy_ssh' or 'native_agent')")
+
+
+def refresh_gateway_driver(app_state: Any) -> GatewayDriver:
+    """Hot-rebuild and atomically swap `app_state.gateway_driver` without restarting the container."""
+    cfg = app_state.settings
+    store = getattr(app_state, "store", None)
+    rt = getattr(app_state, "runtime_settings", None)
+    driver = create_gateway_driver(cfg, store=store, runtime_settings=rt)
+    app_state.gateway_driver = driver
+    return driver

@@ -22,10 +22,12 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "./NativeGatewayStatusCard";
 import { useToast } from "./ToastProvider";
 import type {
   ConnAgentEntry,
   DeploymentMode,
+  GatewayAccessType,
   GatewayTestResponse,
   OverlayPreset,
   SSHSettingsResponse,
@@ -33,7 +35,9 @@ import type {
   UniFiTestResponse,
 } from "../types";
 import {
+  DEFAULT_GATEWAY_CTL_SOCKET,
   DEPLOYMENT_MODE_OPTIONS,
+  GATEWAY_ACCESS_OPTIONS,
   OVERLAY_PRESET_DEFAULTS,
   RELOAD_CMD_PRESETS,
   copyToClipboard,
@@ -41,7 +45,7 @@ import {
   isLoopbackUrl,
 } from "../utils/settingsMeta";
 
-type GatewayType = "openwrt_momo" | "linux_singbox";
+type GatewayType = GatewayAccessType;
 
 interface UnifiedMatchResult {
   kind: "ok" | "needs_secret" | "warn" | "error";
@@ -130,8 +134,17 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>("pbr_router");
   const [subBaseUrl, setSubBaseUrl] = useState("");
 
-  // Step 2: Gateway Type-First Fast Path, Clash API, Overlay & SSH
-  const [gatewayType, setGatewayType] = useState<GatewayType>("openwrt_momo");
+  // Step 2: Gateway Type-First Fast Path, Native Control Plane, Clash API, Overlay & SSH
+  const [gatewayType, setGatewayType] = useState<GatewayType>("native_gateway");
+  const [gatewayCtlSocket, setGatewayCtlSocket] = useState(DEFAULT_GATEWAY_CTL_SOCKET);
+  const [gatewayCtlUrl, setGatewayCtlUrl] = useState("");
+  const [gatewayCtlToken, setGatewayCtlToken] = useState("");
+  const [gatewayCtlTokenSet, setGatewayCtlTokenSet] = useState(false);
+  const [gatewayCtlTokenFileAvail, setGatewayCtlTokenFileAvail] = useState(false);
+  const [clearGatewayCtlToken, setClearGatewayCtlToken] = useState(false);
+  const [nativeProbing, setNativeProbing] = useState(false);
+  const [nativeProbe, setNativeProbe] = useState<NativeProbeSnapshot | null>(null);
+
   const [gatewayIp, setGatewayIp] = useState("");
   const [clashPort, setClashPort] = useState(9095);
   const [customApiUrlOverride, setCustomApiUrlOverride] = useState(false);
@@ -148,12 +161,12 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
   const [testingGateway, setTestingGateway] = useState(false);
   const [gatewayTestRes, setGatewayTestRes] = useState<GatewayTestResponse | null>(null);
 
-  const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>("openwrt_momo");
+  const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>("native_gateway");
   const [tproxyPort, setTproxyPort] = useState(7895);
   const [dnsPort, setDnsPort] = useState(1053);
   const [mixedPort, setMixedPort] = useState(7890);
   const [clashApiListen, setClashApiListen] = useState("0.0.0.0:9095");
-  const [cacheFilePath, setCacheFilePath] = useState("/etc/momo/run/cache.db");
+  const [cacheFilePath, setCacheFilePath] = useState("/var/lib/policygate-gateway/cache.db");
   const [overlayDirty, setOverlayDirty] = useState(false);
 
   const [routerSsh, setRouterSsh] = useState("");
@@ -213,14 +226,19 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       setSubFetchProxy(settings.sub_fetch_proxy || "");
       setConnAgents(settings.conn_agents || []);
 
+      setGatewayCtlSocket(settings.gateway_ctl_socket || DEFAULT_GATEWAY_CTL_SOCKET);
+      setGatewayCtlUrl(settings.gateway_ctl_url || "");
+      setGatewayCtlTokenSet(Boolean(settings.gateway_ctl_token_set));
+      setGatewayCtlTokenFileAvail(Boolean(settings.gateway_ctl_token_file_available));
+
       const reloadLower = (settings.gateway_reload_cmd || "").toLowerCase();
       const cacheLower = (overlay.cache_file_path || "").toLowerCase();
-      const isFreshInstall = !settings.gateway_api_url && !settings.router_ssh && !overlay.exists;
       const inferredType: GatewayType =
-        isFreshInstall ||
-        reloadLower.includes("momo") ||
-        overlay.preset === "openwrt_momo" ||
-        cacheLower.includes("/momo/")
+        settings.gateway_driver === "native_agent" || overlay.preset === "native_gateway"
+          ? "native_gateway"
+          : reloadLower.includes("momo") ||
+            overlay.preset === "openwrt_momo" ||
+            cacheLower.includes("/momo/")
           ? "openwrt_momo"
           : "linux_singbox";
       setGatewayType(inferredType);
@@ -262,9 +280,9 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       setGatewaySecretSet(settings.gateway_api_secret_set);
       setSecretPromptRequired(false);
 
-      if (!overlay.exists && inferredType === "linux_singbox") {
-        const def = OVERLAY_PRESET_DEFAULTS.linux_singbox;
-        setOverlayPreset("linux_singbox");
+      if (!overlay.exists) {
+        const def = OVERLAY_PRESET_DEFAULTS[inferredType];
+        setOverlayPreset(inferredType);
         setTproxyPort(def.tproxy_port);
         setDnsPort(def.dns_port);
         setMixedPort(def.mixed_port);
@@ -341,6 +359,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
     setGatewayType(nextType);
     setUnifiedResult(null);
     setGatewayTestRes(null);
+    setNativeProbe(null);
     setSecretPromptRequired(false);
 
     const def = OVERLAY_PRESET_DEFAULTS[nextType];
@@ -352,11 +371,96 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
     setCacheFilePath(def.cache_file_path);
     setOverlayDirty(true);
 
-    if (!customReloadOverride) {
+    if (nextType !== "native_gateway" && !customReloadOverride) {
       const nextReload =
         nextType === "openwrt_momo" ? "/etc/init.d/momo restart" : "/etc/init.d/sing-box restart";
       setReloadCmd(nextReload);
       setCustomReloadMode(false);
+    }
+  };
+
+  const handleNativeDetectAndTest = async () => {
+    setNativeProbing(true);
+    setNativeProbe(null);
+    setGatewayTestRes(null);
+    try {
+      const t0 = Date.now();
+      const detectRes = await api.detectGatewayOverlay({
+        gateway_driver: "native_agent",
+        gateway_ctl_socket: gatewayCtlSocket.trim() || undefined,
+        gateway_ctl_url: gatewayCtlUrl.trim() || undefined,
+        gateway_ctl_token: gatewayCtlToken || undefined,
+        use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
+      });
+      const elapsed = Date.now() - t0;
+
+      if (!detectRes.ok) {
+        setNativeProbe({ ok: false, error: detectRes.error || "无法连接内置原生网关控制口" });
+        flash("error", detectRes.error || "原生网关探测失败");
+        return;
+      }
+
+      if (detectRes.preset) setOverlayPreset(detectRes.preset);
+      if (typeof detectRes.tproxy_port === "number") setTproxyPort(detectRes.tproxy_port);
+      if (typeof detectRes.dns_port === "number") setDnsPort(detectRes.dns_port);
+      if (typeof detectRes.mixed_port === "number") setMixedPort(detectRes.mixed_port);
+      if (detectRes.clash_api_listen) setClashApiListen(detectRes.clash_api_listen);
+      if (detectRes.cache_file_path) setCacheFilePath(detectRes.cache_file_path);
+      setOverlayDirty(true);
+
+      const detectedPort = extractPortFromListen(detectRes.clash_api_listen);
+      if (detectedPort) {
+        setClashPort(detectedPort);
+      }
+      if (detectRes.clash_api_secret_set) {
+        setSecretPromptRequired(true);
+      }
+
+      let clashApiOk: boolean | null = null;
+      const testApiUrl = gatewayApiUrl.trim();
+      if (testApiUrl) {
+        try {
+          const gwRes = await api.testGatewayConnection({
+            url: testApiUrl,
+            secret: gatewaySecret || undefined,
+            use_saved_secret: !clearGatewaySecret && !gatewaySecret,
+          });
+          clashApiOk = gwRes.ok;
+          if (!gwRes.ok && (gwRes.status_code === 401 || gwRes.status_code === 403)) {
+            setSecretPromptRequired(true);
+          }
+        } catch {
+          clashApiOk = false;
+        }
+      }
+
+      setNativeProbe({
+        ok: true,
+        singboxVersion: detectRes.singbox_version,
+        singboxTags: detectRes.singbox_tags || [],
+        capabilities: detectRes.capabilities || {},
+        networkMode: detectRes.network_mode,
+        proxyEngine: detectRes.proxy_engine,
+        lkgAvailable: detectRes.lkg_available,
+        health: detectRes.health,
+        tproxyPort: detectRes.tproxy_port,
+        dnsPort: detectRes.dns_port,
+        mixedPort: detectRes.mixed_port,
+        clashApiOk,
+        latencyMs: elapsed,
+      });
+      flash(
+        "ok",
+        `原生网关探测成功：sing-box ${detectRes.singbox_version || "在线"}（TProxy ${
+          detectRes.tproxy_port ?? 7895
+        } / DNS ${detectRes.dns_port ?? 1053}）`
+      );
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setNativeProbe({ ok: false, error: msg });
+      flash("error", msg);
+    } finally {
+      setNativeProbing(false);
     }
   };
 
@@ -582,6 +686,62 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
       setStep(3);
       return;
     }
+
+    if (gatewayType === "native_gateway") {
+      setSaving(true);
+      try {
+        const payload: Record<string, unknown> = {
+          gateway_driver: "native_agent",
+          gateway_ctl_socket: gatewayCtlSocket.trim(),
+          gateway_ctl_url: gatewayCtlUrl.trim(),
+          gateway_api_url: gatewayApiUrl.trim(),
+        };
+        if (clearGatewayCtlToken) {
+          payload.clear_gateway_ctl_token = true;
+        } else if (gatewayCtlToken) {
+          payload.gateway_ctl_token = gatewayCtlToken;
+        }
+        if (clearGatewaySecret) {
+          payload.clear_gateway_api_secret = true;
+        } else if (gatewaySecret) {
+          payload.gateway_api_secret = gatewaySecret;
+        }
+        const updated = await api.updateRuntimeSettings(payload);
+        setGatewaySecretSet(updated.gateway_api_secret_set);
+        setGatewayCtlTokenSet(Boolean(updated.gateway_ctl_token_set));
+
+        const defaultOverlay = OVERLAY_PRESET_DEFAULTS.native_gateway;
+        const ovRes = await api.updateGatewayOverlay({
+          preset: overlayPreset,
+          tproxy_port: Number(tproxyPort) || defaultOverlay.tproxy_port,
+          dns_port: Number(dnsPort) || defaultOverlay.dns_port,
+          mixed_port: Number(mixedPort) || defaultOverlay.mixed_port,
+          clash_api_listen: clashApiListen.trim() || defaultOverlay.clash_api_listen,
+          cache_file_path: cacheFilePath.trim() || defaultOverlay.cache_file_path,
+          default_mark: overlayPreset === "native_gateway" ? 512 : undefined,
+          clash_api_secret: gatewaySecret || undefined,
+          clear_clash_api_secret: clearGatewaySecret,
+          sync_gateway_secret: true,
+        });
+        setOverlayPreset(ovRes.preset);
+        setOverlayDirty(false);
+        setGatewaySecretSet(ovRes.clash_api_secret_set);
+
+        setGatewaySecret("");
+        setClearGatewaySecret(false);
+        setGatewayCtlToken("");
+        setClearGatewayCtlToken(false);
+        setSecretPromptRequired(false);
+        flash("ok", "内置原生网关驱动与模板已保存并热生效（免重启）");
+        setStep(3);
+      } catch (ex) {
+        flash("error", ex instanceof Error ? ex.message : String(ex));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     const finalApiUrl = effectiveApiUrl;
     const finalSsh = effectiveSsh;
     const defaultReload =
@@ -598,6 +758,7 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
+        gateway_driver: "legacy_ssh",
         gateway_api_url: finalApiUrl,
         router_ssh: finalSsh,
         gateway_reload_cmd: finalReloadCmd,
@@ -1018,7 +1179,9 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                 <div>
                   <h2 className="text-base font-semibold m-0">2. 代理网关对接（sing-box）</h2>
                   <p className="text-xs mt-1 mb-0" style={{ color: "var(--text-secondary)" }}>
-                    选择网关类型并填写局域网 IP 即可完成对接；支持一键通过 SSH 自动匹配真实端口。
+                    {gatewayType === "native_gateway"
+                      ? "推荐使用内置原生 sing-box 网关，免 SSH 零配置直连并自动探测内核版本、端口与 LKG 回滚状态。"
+                      : "选择外部兼容网关并填写局域网 IP 即可完成对接；支持一键通过 SSH 自动匹配真实端口。"}
                   </p>
                 </div>
 
@@ -1032,78 +1195,323 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                       当前为「仅多端订阅与外部订阅整合」模式，已自动跳过代理网关配置
                     </div>
                     <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                      你可以直接进入下一步，开始添加外部订阅与自建节点。如果将来部署了 OpenWrt 或 Linux sing-box 代理网关，随时可在「系统设置」中切换运行模式并补充网关配置，无需重新安装或重启容器。
+                      你可以直接进入下一步，开始添加外部订阅与自建节点。如果将来部署了内置原生或外部 OpenWrt / Linux sing-box 代理网关，随时可在「系统设置」中切换运行模式并补充网关配置，无需重新安装或重启容器。
                     </p>
                   </div>
                 ) : (
                   <>
-                    {/* Top: 2-of-1 Gateway Type Selector Cards */}
+                    {/* Top: 3-of-1 Gateway Access Cards */}
                     <div className="space-y-2">
-                      <div className="text-xs font-semibold">选择代理网关类型</div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <button
-                          type="button"
-                          onClick={() => handleSelectGatewayType("openwrt_momo")}
-                          className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
-                          style={{
-                            background: gatewayType === "openwrt_momo" ? "var(--accent-soft)" : "var(--surface-2)",
-                            border: `1.5px solid ${gatewayType === "openwrt_momo" ? "var(--accent)" : "var(--border)"}`,
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className="text-sm font-semibold"
-                              style={{ color: gatewayType === "openwrt_momo" ? "var(--accent)" : "var(--text-primary)" }}
-                            >
-                              OpenWrt momo
-                            </span>
-                            <span
-                              className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                      <div className="text-xs font-semibold">选择代理网关接入方式</div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {GATEWAY_ACCESS_OPTIONS.map((opt) => {
+                          const active = gatewayType === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => handleSelectGatewayType(opt.id)}
+                              className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
                               style={{
-                                background: gatewayType === "openwrt_momo" ? "var(--accent)" : "var(--chip)",
-                                color: gatewayType === "openwrt_momo" ? "#ffffff" : "var(--text-secondary)",
+                                background: active ? "var(--accent-soft)" : "var(--surface-2)",
+                                border: `1.5px solid ${active ? "var(--accent)" : "var(--border)"}`,
                               }}
                             >
-                              推荐，极简接入
-                            </span>
-                          </div>
-                          <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                            自动映射 Clash API（:{clashPort}）、Dropbear 授权与 /etc/init.d/momo restart
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleSelectGatewayType("linux_singbox")}
-                          className="rounded-xl p-3.5 text-left cursor-pointer transition space-y-1.5"
-                          style={{
-                            background: gatewayType === "linux_singbox" ? "var(--accent-soft)" : "var(--surface-2)",
-                            border: `1.5px solid ${gatewayType === "linux_singbox" ? "var(--accent)" : "var(--border)"}`,
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className="text-sm font-semibold"
-                              style={{ color: gatewayType === "linux_singbox" ? "var(--accent)" : "var(--text-primary)" }}
-                            >
-                              通用 Linux / Docker sing-box
-                            </span>
-                            <span
-                              className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
-                              style={{
-                                background: gatewayType === "linux_singbox" ? "var(--accent)" : "var(--chip)",
-                                color: gatewayType === "linux_singbox" ? "#ffffff" : "var(--text-secondary)",
-                              }}
-                            >
-                              通用兼容
-                            </span>
-                          </div>
-                          <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                            自动映射 Clash API（:{clashPort}）、OpenSSH 授权与 /etc/init.d/sing-box restart
-                          </div>
-                        </button>
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className="text-sm font-semibold"
+                                  style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                                >
+                                  {opt.title}
+                                </span>
+                                <span
+                                  className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                                  style={{
+                                    background: active ? "var(--accent)" : "var(--chip)",
+                                    color: active ? "#ffffff" : "var(--text-secondary)",
+                                  }}
+                                >
+                                  {opt.badge}
+                                </span>
+                              </div>
+                              <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                                {opt.summary}
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
+
+                    {gatewayType === "native_gateway" ? (
+                      <>
+                        {/* Native Gateway Zero-SSH Fast Track */}
+                        <div
+                          className="rounded-xl p-4 space-y-3"
+                          style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="font-semibold text-sm flex items-center gap-1.5">
+                              <Radar size={15} style={{ color: "var(--accent)" }} />
+                              1. 内置原生控制口免 SSH 自动探测（同机部署零配置）
+                            </div>
+                            <span
+                              className="pp-chip text-[11px]"
+                              style={{ background: "var(--good-soft)", color: "var(--good-ink)" }}
+                            >
+                              {gatewayCtlUrl.trim()
+                                ? `跨机控制口：${gatewayCtlUrl.trim()}`
+                                : `同机 UDS：${gatewayCtlSocket || DEFAULT_GATEWAY_CTL_SOCKET}`}
+                            </span>
+                          </div>
+                          <p className="text-xs m-0 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                            同机 3+1 容器栈默认通过共享 Unix Socket 与只读密钥文件自动鉴权，无需填写任何 SSH 参数；点击下方按钮即可探测 sing-box 版本、网络模式、引擎类型、能力标签及 LKG 回滚保护状态。
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              className="pp-btn pp-btn-primary text-xs"
+                              disabled={nativeProbing}
+                              onClick={() => void handleNativeDetectAndTest()}
+                            >
+                              {nativeProbing ? <Loader2 size={13} className="animate-spin" /> : <Radar size={13} />}
+                              一键探测原生网关
+                            </button>
+                            {gatewayCtlTokenFileAvail && !gatewayCtlTokenSet && (
+                              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                已检测到同机控制口密钥文件，自动启用 Bearer 鉴权
+                              </span>
+                            )}
+                          </div>
+
+                          {nativeProbe && <NativeGatewayStatusCard snapshot={nativeProbe} />}
+                        </div>
+
+                        {/* Collapsible Native Advanced Drawer (Zero SSH inputs!) */}
+                        <div className="rounded-xl overflow-hidden" style={{ border: "1px solid var(--border)" }}>
+                          <button
+                            type="button"
+                            className="w-full px-4 py-3 flex items-center justify-between text-xs font-semibold cursor-pointer"
+                            style={{ background: "var(--surface-2)", color: "var(--text-primary)" }}
+                            aria-expanded={showAdvancedStep2}
+                            onClick={() => setShowAdvancedStep2((v) => !v)}
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              {showAdvancedStep2 ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              高级控制口、Clash API 与模板参数（同机 UDS 部署一般无需修改）
+                            </span>
+                            <span className="mono font-normal text-[11px]" style={{ color: "var(--text-muted)" }}>
+                              {showAdvancedStep2 ? "收起" : `TProxy ${tproxyPort} · DNS ${dnsPort} · Mixed ${mixedPort}`}
+                            </span>
+                          </button>
+
+                          {showAdvancedStep2 && (
+                            <div className="p-4 space-y-4" style={{ background: "var(--surface-1)" }}>
+                              {/* Control Plane Socket / Remote URL / Bearer Token */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                  <label className="block text-xs font-medium">
+                                    自定义 Unix Socket 路径（同机默认）
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="pp-input w-full mono"
+                                    placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
+                                    value={gatewayCtlSocket}
+                                    onChange={(e) => setGatewayCtlSocket(e.target.value)}
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="block text-xs font-medium">
+                                    跨机独立网关控制口 URL（可选）
+                                  </label>
+                                  <input
+                                    type="text"
+                                    className="pp-input w-full mono"
+                                    placeholder="留空优先使用同机 UDS；例如 http://192.168.1.2:9099"
+                                    value={gatewayCtlUrl}
+                                    onChange={(e) => setGatewayCtlUrl(e.target.value)}
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2">
+                                  <label className="block text-xs font-medium">
+                                    控制口 Bearer Token（同机挂载密钥文件时可留空）
+                                  </label>
+                                  {gatewayCtlTokenSet && !clearGatewayCtlToken && (
+                                    <span className="text-[11px]" style={{ color: "var(--good-ink)" }}>
+                                      已保存面板密钥
+                                    </span>
+                                  )}
+                                </div>
+                                <input
+                                  type="password"
+                                  className="pp-input w-full mono"
+                                  placeholder={
+                                    gatewayCtlTokenSet
+                                      ? "已保存（输入新密钥可覆盖）"
+                                      : gatewayCtlTokenFileAvail
+                                      ? "留空自动使用同机 /run/secrets/gateway-ctl/token"
+                                      : "跨机部署时请填写 gateway-ctl Bearer Token"
+                                  }
+                                  value={gatewayCtlToken}
+                                  onChange={(e) => {
+                                    setGatewayCtlToken(e.target.value);
+                                    if (e.target.value) setClearGatewayCtlToken(false);
+                                  }}
+                                />
+                                {gatewayCtlTokenSet && (
+                                  <label
+                                    className="inline-flex items-center gap-1.5 text-xs cursor-pointer pt-1"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={clearGatewayCtlToken}
+                                      onChange={(e) => {
+                                        setClearGatewayCtlToken(e.target.checked);
+                                        if (e.target.checked) setGatewayCtlToken("");
+                                      }}
+                                    />
+                                    清空控制口密钥
+                                  </label>
+                                )}
+                              </div>
+
+                              {/* Clash API URL & Secret */}
+                              <div
+                                className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3"
+                                style={{ borderTop: "1px solid var(--grid)" }}
+                              >
+                                <div className="space-y-1">
+                                  <label className="block text-xs font-medium">网关 Clash API 地址</label>
+                                  <input
+                                    type="text"
+                                    className="pp-input w-full mono"
+                                    placeholder="http://host.docker.internal:9095"
+                                    value={gatewayApiUrl}
+                                    onChange={(e) => {
+                                      setCustomApiUrlOverride(true);
+                                      setGatewayApiUrl(e.target.value);
+                                    }}
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <label className="block text-xs font-medium">
+                                    Clash API 密钥（留空表示无鉴权或保留已存密钥）
+                                  </label>
+                                  <input
+                                    type="password"
+                                    className="pp-input w-full mono"
+                                    placeholder={gatewaySecretSet ? "已保存（输入新密钥可覆盖）" : "留空表示无鉴权"}
+                                    value={gatewaySecret}
+                                    onChange={(e) => {
+                                      setGatewaySecret(e.target.value);
+                                      if (e.target.value) setClearGatewaySecret(false);
+                                    }}
+                                  />
+                                  {gatewaySecretSet && (
+                                    <label
+                                      className="inline-flex items-center gap-1.5 text-xs cursor-pointer pt-1"
+                                      style={{ color: "var(--text-secondary)" }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={clearGatewaySecret}
+                                        onChange={(e) => {
+                                          setClearGatewaySecret(e.target.checked);
+                                          if (e.target.checked) setGatewaySecret("");
+                                        }}
+                                      />
+                                      清空已存密钥
+                                    </label>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* 5 sing-box Overlay Template Fields */}
+                              <div className="space-y-3 pt-3" style={{ borderTop: "1px solid var(--grid)" }}>
+                                <div className="text-xs font-semibold">sing-box 网关模板参数</div>
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                  <div className="space-y-1">
+                                    <label className="block text-xs font-medium">TProxy 端口</label>
+                                    <input
+                                      type="number"
+                                      className="pp-input w-full mono"
+                                      value={tproxyPort}
+                                      onChange={(e) => {
+                                        setTproxyPort(Number(e.target.value));
+                                        setOverlayPreset("custom");
+                                        setOverlayDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="block text-xs font-medium">DNS 端口</label>
+                                    <input
+                                      type="number"
+                                      className="pp-input w-full mono"
+                                      value={dnsPort}
+                                      onChange={(e) => {
+                                        setDnsPort(Number(e.target.value));
+                                        setOverlayPreset("custom");
+                                        setOverlayDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="block text-xs font-medium">Mixed 端口</label>
+                                    <input
+                                      type="number"
+                                      className="pp-input w-full mono"
+                                      value={mixedPort}
+                                      onChange={(e) => {
+                                        setMixedPort(Number(e.target.value));
+                                        setOverlayPreset("custom");
+                                        setOverlayDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div className="space-y-1">
+                                    <label className="block text-xs font-medium">Clash API 监听地址</label>
+                                    <input
+                                      type="text"
+                                      className="pp-input w-full mono"
+                                      value={clashApiListen}
+                                      onChange={(e) => {
+                                        setClashApiListen(e.target.value);
+                                        setOverlayPreset("custom");
+                                        setOverlayDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="block text-xs font-medium">缓存文件路径</label>
+                                    <input
+                                      type="text"
+                                      className="pp-input w-full mono"
+                                      value={cacheFilePath}
+                                      onChange={(e) => {
+                                        setCacheFilePath(e.target.value);
+                                        setOverlayPreset("custom");
+                                        setOverlayDirty(true);
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        {/* Legacy SSH Modes (OpenWrt momo & Generic Linux sing-box) */}
 
                     {/* Block 1: Single Gateway IP Input + Inline Test + Conditional Secret */}
                     <div
@@ -1565,6 +1973,8 @@ export function SetupWizard({ reopenMode = false, onCompleted, onCancel }: Setup
                         </div>
                       )}
                     </div>
+                      </>
+                    )}
                   </>
                 )}
 
