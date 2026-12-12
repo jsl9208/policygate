@@ -1,0 +1,85 @@
+services:
+  sandbox-gateway:
+    build:
+      context: ..
+      dockerfile: gateway/Dockerfile
+      args:
+        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.12.25}"
+        AGENT_VERSION: "${POLICYGATE_VERSION:-0.2.0}"
+    image: policygate-sandbox-gateway-native:local
+    container_name: sandbox-gateway
+    restart: unless-stopped
+    # Strictly independent of sandbox-policygate so panel stop/restart never disrupts dataplane.
+    depends_on: !override
+      - sandbox-mock-services
+      - sandbox-mock-proxy
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - NET_RAW
+    stop_grace_period: 15s
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      SANDBOX_MODE: ""
+      POLICYGATE_SUB_URL: ""
+      SSL_CERT_FILE: "/sandbox-tls/ca.crt"
+      GATEWAY_CTL_SOCKET: "/run/policygate/gateway-ctl.sock"
+      GATEWAY_CTL_TOKEN_FILE: "/run/secrets/gateway-ctl/token"
+      GATEWAY_CONFIG_PATH: "/var/lib/policygate-gateway/config.json"
+      GATEWAY_BOOTSTRAP_CONFIG: "/etc/policygate-gateway/sandbox-bootstrap.json"
+      GATEWAY_DATAPLANE_SCRIPT: "/usr/local/libexec/policygate-dataplane.sh"
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-none}"
+      GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
+      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-eth0}"
+      GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
+      GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-172.28.90.254}"
+      GATEWAY_LAN_SUBNET: "172.28.10.0/24"
+      GATEWAY_LAN_IP: "172.28.10.2"
+      GATEWAY_DNS_PORT: "1053"
+      GATEWAY_TPROXY_PORT: "7895"
+      GATEWAY_DNS_BYPASS_IPS: "172.28.10.3"
+      GATEWAY_INTERCEPT_EXT_DNS: "1"
+      GATEWAY_BYPASS_CIDRS: "127.0.0.0/8,172.28.0.0/16,224.0.0.0/4,255.255.255.255"
+    volumes: !override
+      - sandbox-gateway-state:/var/lib/policygate-gateway
+      - sandbox-gateway-ctl-run:/run/policygate
+      - ./.runtime/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro
+      - ./.runtime/gateway/bootstrap-config.json:/etc/policygate-gateway/sandbox-bootstrap.json:ro
+      - ./.runtime/tls/ca.crt:/sandbox-tls/ca.crt:ro
+
+  sandbox-agh:
+    # Explicitly independent of sandbox-policygate; depends only on dataplane gateway & mock DNS.
+    depends_on: !override
+      - sandbox-gateway
+      - sandbox-mock-services
+
+  sandbox-policygate:
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GATEWAY_DRIVER: "native_agent"
+      GATEWAY_CTL_SOCKET: "/run/policygate/gateway-ctl.sock"
+      GATEWAY_CTL_TOKEN_FILE: "/run/secrets/gateway-ctl/token"
+      GATEWAY_API_URL: "http://172.28.10.2:9095"
+      ROUTER_SSH: ""
+      GATEWAY_RELOAD_CMD: ""
+      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-1}"
+    volumes: !override
+      - ./.runtime/policygate/data:/data
+      - ./.runtime/policygate/secrets:/secrets
+      - sandbox-gateway-ctl-run:/run/policygate
+      - ./.runtime/policygate/secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro
+    command: !override
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+
+volumes:
+  sandbox-gateway-state:
+  sandbox-gateway-ctl-run:
