@@ -552,24 +552,157 @@ async def _check_gateway_proxy(
     }
 
 
+def _eval_send_redirects_disabled(dataplane: dict[str, Any], sysctls: dict[str, Any]) -> bool | None:
+    explicit = dataplane.get("send_redirects_disabled")
+    if isinstance(explicit, bool):
+        return explicit
+    sr_all = sysctls.get("send_redirects_all")
+    sr_lan = sysctls.get("send_redirects_lan")
+    if sr_all is None and sr_lan is None:
+        return None
+    return (sr_all is None or sr_all == 0) and (sr_lan is None or sr_lan == 0)
+
+
+def _describe_native_dataplane(
+    proxy_engine: str,
+    dataplane: dict[str, Any],
+    send_redirects_disabled: bool | None,
+) -> str:
+    parts: list[str] = []
+    if proxy_engine == "tun":
+        tun_ok = bool(dataplane.get("tun_iface_up"))
+        parts.append("TUN 接口已就绪" if tun_ok else "TUN 接口未就绪")
+        if dataplane.get("tun_table_present") and dataplane.get("tun_rule_present"):
+            parts.append("policygate_tun/table 101 规则正常")
+    else:
+        tp_tbl = bool(dataplane.get("tproxy_table_present"))
+        tp_rule = bool(dataplane.get("tproxy_rule_present"))
+        if tp_tbl and tp_rule:
+            pkts = dataplane.get("tproxy_packets")
+            pkt_note = f"（命中 {pkts} 包）" if isinstance(pkts, int) and pkts > 0 else ""
+            parts.append(f"TProxy 规则正常{pkt_note}")
+        else:
+            parts.append(f"TProxy 规则缺失（table={tp_tbl}, rule={tp_rule}）")
+    if send_redirects_disabled is True:
+        parts.append("send_redirects=0")
+    elif send_redirects_disabled is False:
+        parts.append("send_redirects 未关闭")
+    return "，".join(parts)
+
+
+def _normalize_native_pbr_result(res: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    raw_status = str(res.get("status") or "warn").lower()
+    raw_summary = str(res.get("summary") or "")
+    details = dict(res.get("details") or {})
+
+    if raw_status == "error":
+        return "error", raw_summary or "原生网关数据面诊断探测失败", details
+
+    network_mode = str(details.get("network_mode") or "").strip().lower()
+    proxy_engine = str(details.get("proxy_engine") or "tproxy").strip().lower()
+    dataplane = details.get("dataplane") if isinstance(details.get("dataplane"), dict) else {}
+    sysctls = details.get("sysctls") if isinstance(details.get("sysctls"), dict) else {}
+
+    # Unconfigured / client_only skip without dataplane payload
+    if not network_mode and not dataplane:
+        return raw_status, raw_summary, details
+
+    dp_status = str(dataplane.get("status") or "").strip().lower()
+    dp_summary = str(dataplane.get("summary") or "").strip()
+    pbr_status = str(details.get("pbr_return_status") or raw_status).strip().lower()
+    send_redir_disabled = _eval_send_redirects_disabled(dataplane, sysctls)
+    details["send_redirects_disabled"] = send_redir_disabled
+    details["pbr_return_status"] = pbr_status
+    dp_desc = _describe_native_dataplane(proxy_engine, dataplane, send_redir_disabled)
+
+    if network_mode == "none":
+        return (
+            "skipped",
+            "原生网关处于 none 模式，已跳过 PBR 对称回程与透明代理数据面检查",
+            details,
+        )
+
+    if network_mode == "side_router":
+        if dp_status == "error":
+            return (
+                "error",
+                f"当前为旁路由模式（side_router），已跳过 PBR 对称回程；但数据面异常（{dp_summary or dp_desc}）",
+                details,
+            )
+        if dp_status == "warn" or send_redir_disabled is False:
+            reason = dp_summary or dp_desc
+            return (
+                "warn",
+                f"当前为旁路由模式（side_router），已跳过 PBR 对称回程；但数据面告警：{dp_desc}"
+                + (f"（{reason}）" if reason and reason != dp_desc else ""),
+                details,
+            )
+        return (
+            "skipped",
+            f"当前为旁路由模式（side_router），已跳过 PBR 对称回程检查；数据面状态：{dp_desc}",
+            details,
+        )
+
+    # Default: pbr_return mode (evaluates both PBR symmetric return and dataplane TProxy/TUN)
+    if pbr_status == "error" or dp_status == "error":
+        return (
+            "error",
+            f"原生网关 PBR/数据面异常：{raw_summary or dp_summary or dp_desc}",
+            details,
+        )
+    if pbr_status == "warn" and dp_status == "warn":
+        return (
+            "warn",
+            f"PBR 回程与数据面均存在告警：{raw_summary}；{dp_desc}",
+            details,
+        )
+    if pbr_status == "warn":
+        return (
+            "warn",
+            f"PBR 对称回程告警（{raw_summary}）；数据面：{dp_desc}",
+            details,
+        )
+    if dp_status == "warn":
+        return (
+            "warn",
+            f"PBR 对称回程正常，但透明代理数据面告警：{dp_desc}" + (f"（{dp_summary}）" if dp_summary else ""),
+            details,
+        )
+    if pbr_status == "ok":
+        return (
+            "ok",
+            f"原生网关 PBR 对称回程与数据面正常（{dp_desc}）",
+            details,
+        )
+    return pbr_status or raw_status, raw_summary, details
+
+
 async def _check_pbr_return(driver: GatewayDriver) -> dict[str, Any]:
     t0 = time.monotonic()
+    is_native = driver.driver_name == "native_agent"
+    title = "网关数据面与对称回程 (PBR / TProxy)" if is_native else "对称回程 (PBR Return) 状态"
     try:
         res = await asyncio.wait_for(asyncio.to_thread(driver.probe_pbr_return), timeout=7.0)
         latency_ms = int((time.monotonic() - t0) * 1000)
+        if is_native:
+            status, summary, details = _normalize_native_pbr_result(res)
+        else:
+            status = res.get("status", "warn")
+            summary = res.get("summary", "")
+            details = res.get("details") or {}
         return {
             "id": "pbr_return",
-            "title": "对称回程 (PBR Return) 状态",
-            "status": res.get("status", "warn"),
+            "title": title,
+            "status": status,
             "latency_ms": latency_ms,
-            "summary": res.get("summary", ""),
-            "details": res.get("details") or {},
+            "summary": summary,
+            "details": details,
         }
     except asyncio.TimeoutError:
         latency_ms = int((time.monotonic() - t0) * 1000)
         return {
             "id": "pbr_return",
-            "title": "对称回程 (PBR Return) 状态",
+            "title": title,
             "status": "error",
             "latency_ms": latency_ms,
             "summary": "对称回程状态探测超时",
@@ -579,7 +712,7 @@ async def _check_pbr_return(driver: GatewayDriver) -> dict[str, Any]:
         latency_ms = int((time.monotonic() - t0) * 1000)
         return {
             "id": "pbr_return",
-            "title": "对称回程 (PBR Return) 状态",
+            "title": title,
             "status": "error",
             "latency_ms": latency_ms,
             "summary": f"对称回程探测异常：{exc}",

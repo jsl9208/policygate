@@ -1295,6 +1295,71 @@ function generateSingBox(config, proxies, overlay) {
     output.inbounds = overlay.inbounds.slice();
   }
 
+  var proxyEngine =
+    overlay && typeof overlay.proxy_engine === "string"
+      ? overlay.proxy_engine.trim().toLowerCase()
+      : "";
+
+  if (proxyEngine === "tun") {
+    var hasTunInbound = output.inbounds.some(function (ib) {
+      return ib && ib.type === "tun";
+    });
+    if (!hasTunInbound) {
+      var tunAddress =
+        overlay && Array.isArray(overlay.tun_address) && overlay.tun_address.length > 0
+          ? overlay.tun_address.slice()
+          : typeof (overlay && overlay.tun_address) === "string" && overlay.tun_address.trim()
+            ? [overlay.tun_address.trim()]
+            : ["172.19.0.1/30"];
+      var tunInbound = {
+        type: "tun",
+        tag: (overlay && overlay.tun_tag) || "tun-in",
+        interface_name: (overlay && overlay.tun_interface_name) || "tun0",
+        address: tunAddress,
+        auto_route: false,
+        stack: (overlay && overlay.tun_stack) || "mixed",
+      };
+      if (overlay && typeof overlay.tun_mtu === "number" && overlay.tun_mtu > 0) {
+        tunInbound.mtu = Math.floor(overlay.tun_mtu);
+      }
+      output.inbounds = [tunInbound].concat(
+        output.inbounds.filter(function (ib) {
+          return !ib || ib.type !== "tproxy";
+        }),
+      );
+    }
+  }
+
+  // Native gateway outbound anti-loop mark (default 512 == 0x0200).
+  // Only injected when declared via overlay so legacy overlays remain 100% unchanged.
+  var resolvedDefaultMark = null;
+  if (overlay && typeof overlay === "object") {
+    var rawMark =
+      overlay.default_mark !== undefined
+        ? overlay.default_mark
+        : overlay.route_default_mark !== undefined
+          ? overlay.route_default_mark
+          : overlay.route && overlay.route.default_mark !== undefined
+            ? overlay.route.default_mark
+            : undefined;
+    if (typeof rawMark === "number" && Number.isFinite(rawMark) && rawMark > 0) {
+      resolvedDefaultMark = Math.floor(rawMark);
+    } else if (typeof rawMark === "string" && rawMark.trim() !== "") {
+      var parsedMark = Number(rawMark.trim());
+      if (Number.isFinite(parsedMark) && parsedMark > 0) {
+        resolvedDefaultMark = Math.floor(parsedMark);
+      }
+    } else if (
+      rawMark === undefined &&
+      (overlay.native_gateway === true || proxyEngine === "tun")
+    ) {
+      resolvedDefaultMark = 512;
+    }
+  }
+  if (resolvedDefaultMark !== null) {
+    output.route.default_mark = resolvedDefaultMark;
+  }
+
   if (overlay && overlay.experimental) {
     output.experimental = deepMerge(output.experimental, overlay.experimental);
   }

@@ -1,0 +1,411 @@
+#!/bin/sh
+# /usr/local/libexec/policygate-dataplane.sh
+# Idempotent dual-mode transparent proxy dataplane setup & atomic cleanup
+# for PolicyGate Native Gateway (TProxy + nftables primary engine, TUN side-router fallback).
+#
+# Subcommands: apply | clear | status
+#
+# Orthogonal fwmark & routing table allocation (zero bit overlap):
+#   0x0001 / table 100 / pref 1000 : TProxy local delivery to sing-box
+#   0x0002 / table 101 / pref 1100 : TUN fallback policy routing (side_router only)
+#   0x0200 (dec 512)               : sing-box outbound anti-loop mark (route.default_mark)
+#   0x1000 / table 90  / pref 2000 : PBR symmetric return routing (pbr_return only)
+set -eu
+
+MODE="${GATEWAY_NETWORK_MODE:-pbr_return}"         # pbr_return | side_router | none
+ENGINE="${GATEWAY_PROXY_ENGINE:-tproxy}"           # tproxy | tun
+LAN_IFACE="${GATEWAY_LAN_IFACE:-}"
+TRANSIT_IFACE="${GATEWAY_TRANSIT_IFACE:-}"
+PBR_GW="${GATEWAY_PBR_GW:-}"
+LAN_SUBNET="${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
+LAN_IP="${GATEWAY_LAN_IP:-}"
+DNS_PORT="${GATEWAY_DNS_PORT:-1053}"
+TPROXY_PORT="${GATEWAY_TPROXY_PORT:-7895}"
+DNS_BYPASS_IPS="${GATEWAY_DNS_BYPASS_IPS:-}"
+INTERCEPT_EXT_DNS="${GATEWAY_INTERCEPT_EXT_DNS:-1}"
+BYPASS_CIDRS="${GATEWAY_BYPASS_CIDRS:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,224.0.0.0/4,255.255.255.255}"
+TUN_IFACE="${GATEWAY_TUN_IFACE:-tun0}"
+ENABLE_IPV6="${GATEWAY_ENABLE_IPV6:-0}"
+
+TPROXY_TABLE="${TPROXY_TABLE:-100}"
+TPROXY_MARK="0x0001"
+TPROXY_PREF="${TPROXY_PREF:-1000}"
+
+TUN_TABLE="${TUN_TABLE:-101}"
+TUN_MARK="0x0002"
+TUN_PREF="${TUN_PREF:-1100}"
+
+BYPASS_MARK="0x0200"
+
+PBR_TABLE="${PBR_TABLE:-90}"
+PBR_MARK="0x1000"
+PBR_PREF="${PBR_PREF:-2000}"
+
+is_truthy() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+log_info() {
+  printf '[policygate-dataplane] %s\n' "$*"
+}
+
+log_err() {
+  printf '[policygate-dataplane] ERROR: %s\n' "$*" >&2
+}
+
+# Write sysctl via /proc/sys directly (works in minimal debian:bookworm-slim without procps
+# and handles VLAN interface names containing dots cleanly).
+set_proc_sysctl() {
+  proc_path="$1"
+  val="$2"
+  [ -e "$proc_path" ] || return 0
+  cur="$(cat "$proc_path" 2>/dev/null || true)"
+  if [ "$cur" = "$val" ]; then
+    return 0
+  fi
+  if ! (printf '%s\n' "$val" > "$proc_path") 2>/dev/null; then
+    log_info "WARN: unable to write ${proc_path}=${val} (current=${cur}; /proc/sys may be read-only in unprivileged container — set on host or via container --sysctl)"
+  fi
+}
+
+apply_sysctls() {
+  set_proc_sysctl /proc/sys/net/ipv4/ip_forward 1
+  set_proc_sysctl /proc/sys/net/ipv4/conf/all/rp_filter 0
+  set_proc_sysctl /proc/sys/net/ipv4/conf/default/rp_filter 0
+  set_proc_sysctl /proc/sys/net/ipv4/conf/all/send_redirects 0
+  set_proc_sysctl /proc/sys/net/ipv4/conf/default/send_redirects 0
+
+  if [ -n "$LAN_IFACE" ]; then
+    set_proc_sysctl "/proc/sys/net/ipv4/conf/${LAN_IFACE}/rp_filter" 0
+    set_proc_sysctl "/proc/sys/net/ipv4/conf/${LAN_IFACE}/send_redirects" 0
+  fi
+  if [ -n "$TRANSIT_IFACE" ]; then
+    set_proc_sysctl "/proc/sys/net/ipv4/conf/${TRANSIT_IFACE}/rp_filter" 0
+    set_proc_sysctl "/proc/sys/net/ipv4/conf/${TRANSIT_IFACE}/send_redirects" 0
+  fi
+  if is_truthy "$ENABLE_IPV6"; then
+    set_proc_sysctl /proc/sys/net/ipv6/conf/all/forwarding 1
+  fi
+}
+
+infer_default_iface() {
+  ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev" && i < NF) { print $(i+1); exit }}'
+}
+
+format_bypass_cidrs() {
+  raw="$1"
+  out=""
+  old_ifs="$IFS"
+  IFS=", "
+  for cidr in $raw; do
+    [ -n "$cidr" ] || continue
+    if [ -z "$out" ]; then
+      out="$cidr"
+    else
+      out="${out}, ${cidr}"
+    fi
+  done
+  IFS="$old_ifs"
+  printf '%s' "$out"
+}
+
+build_dns_bypass_rules() {
+  iface="$1"
+  if [ -z "$DNS_BYPASS_IPS" ]; then
+    return 0
+  fi
+  old_ifs="$IFS"
+  IFS=", "
+  for ip_addr in $DNS_BYPASS_IPS; do
+    [ -n "$ip_addr" ] || continue
+    if [ -n "$iface" ]; then
+      printf '        iifname "%s" ip saddr %s meta l4proto { udp, tcp } th dport 53 return\n' "$iface" "$ip_addr"
+    else
+      printf '        ip saddr %s meta l4proto { udp, tcp } th dport 53 return\n' "$ip_addr"
+    fi
+  done
+  IFS="$old_ifs"
+}
+
+replace_ip_rule() {
+  family="$1"
+  pref="$2"
+  mark="$3"
+  table="$4"
+  while ip "$family" rule del pref "$pref" fwmark "${mark}/${mark}" table "$table" 2>/dev/null; do
+    :
+  done
+  ip "$family" rule add pref "$pref" fwmark "${mark}/${mark}" lookup "$table"
+}
+
+clear_ip_rule() {
+  family="$1"
+  pref="$2"
+  mark="$3"
+  table="$4"
+  while ip "$family" rule del pref "$pref" fwmark "${mark}/${mark}" table "$table" 2>/dev/null; do
+    :
+  done
+  ip "$family" route flush table "$table" 2>/dev/null || true
+}
+
+# Atomic, scoped cleanup: only deletes PolicyGate-owned nftables tables and ip rules/tables.
+# Never modifies unrelated host nftables tables or main routing tables.
+clear_rules() {
+  nft delete table inet policygate_tproxy 2>/dev/null || true
+  nft delete table inet policygate_pbr 2>/dev/null || true
+  nft delete table inet policygate_tun 2>/dev/null || true
+
+  clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+  clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+  clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+  clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+}
+
+validate_inputs() {
+  case "$MODE" in
+    pbr_return|side_router|none) ;;
+    *)
+      log_err "unsupported GATEWAY_NETWORK_MODE='${MODE}' (expected pbr_return | side_router | none)"
+      exit 1
+      ;;
+  esac
+
+  case "$ENGINE" in
+    tproxy|tun) ;;
+    *)
+      log_err "unsupported GATEWAY_PROXY_ENGINE='${ENGINE}' (expected tproxy | tun)"
+      exit 1
+      ;;
+  esac
+
+  if [ "$MODE" = "none" ]; then
+    return 0
+  fi
+
+  # Fail-Closed: TUN fallback is only permitted in side_router mode to avoid
+  # symmetric PBR return conntrack mismatch on multi-NIC transit topologies.
+  if [ "$ENGINE" = "tun" ] && [ "$MODE" = "pbr_return" ]; then
+    log_err "GATEWAY_PROXY_ENGINE=tun is not supported with GATEWAY_NETWORK_MODE=pbr_return; use tproxy for pbr_return or switch to side_router"
+    exit 1
+  fi
+
+  if [ "$MODE" = "pbr_return" ]; then
+    if [ -z "$TRANSIT_IFACE" ]; then
+      log_err "GATEWAY_TRANSIT_IFACE is required in pbr_return mode"
+      exit 1
+    fi
+    if [ -z "$PBR_GW" ]; then
+      log_err "GATEWAY_PBR_GW is required in pbr_return mode"
+      exit 1
+    fi
+    if ! ip link show "$TRANSIT_IFACE" >/dev/null 2>&1; then
+      log_err "transit interface '${TRANSIT_IFACE}' not found"
+      exit 1
+    fi
+  else
+    if [ -z "$LAN_IFACE" ]; then
+      LAN_IFACE="$(infer_default_iface)"
+    fi
+    if [ -z "$LAN_IFACE" ]; then
+      log_err "GATEWAY_LAN_IFACE is required in side_router mode (and could not be inferred)"
+      exit 1
+    fi
+    if ! ip link show "$LAN_IFACE" >/dev/null 2>&1; then
+      log_err "LAN interface '${LAN_IFACE}' not found"
+      exit 1
+    fi
+  fi
+}
+
+apply_pbr_return_table() {
+  ip route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
+  replace_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+
+  dns_bypass_rules="$(build_dns_bypass_rules "$TRANSIT_IFACE")"
+  dstnat_block=""
+  if is_truthy "$INTERCEPT_EXT_DNS" && [ -n "$LAN_IP" ]; then
+    dstnat_block="$(cat <<EOF
+    chain dstnat {
+        type nat hook prerouting priority dstnat; policy accept;
+        meta mark & $BYPASS_MARK == $BYPASS_MARK return
+${dns_bypass_rules}
+        iifname "$TRANSIT_IFACE" fib daddr type { local, broadcast, anycast, multicast } return
+        iifname "$TRANSIT_IFACE" ip saddr $LAN_SUBNET meta l4proto udp th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
+    }
+EOF
+)"
+  fi
+
+  nft -f - <<EOF
+table inet policygate_pbr
+delete table inet policygate_pbr
+table inet policygate_pbr {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "$TRANSIT_IFACE" ct direction original ct mark set ct mark | $PBR_MARK counter
+        iifname != "$TRANSIT_IFACE" ct direction reply ct mark & $PBR_MARK == $PBR_MARK meta mark set meta mark | $PBR_MARK counter
+    }
+${dstnat_block}
+    chain output {
+        type route hook output priority mangle; policy accept;
+        ct direction reply ct mark & $PBR_MARK == $PBR_MARK meta mark set meta mark | $PBR_MARK counter
+    }
+}
+EOF
+}
+
+apply_tproxy() {
+  # Remove any stale TUN table before installing TProxy tables.
+  nft delete table inet policygate_tun 2>/dev/null || true
+  clear_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+
+  if [ "$MODE" = "pbr_return" ]; then
+    IN_IFACE="$TRANSIT_IFACE"
+    apply_pbr_return_table
+  else
+    IN_IFACE="$LAN_IFACE"
+    # side_router must NOT keep policygate_pbr or table 90 loaded.
+    nft delete table inet policygate_pbr 2>/dev/null || true
+    clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+  fi
+
+  ip -4 route replace local default dev lo table "$TPROXY_TABLE"
+  replace_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+
+  ipv6_rules=""
+  if is_truthy "$ENABLE_IPV6"; then
+    ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+    replace_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
+    ipv6_rules="$(cat <<EOF
+        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
+        meta l4proto tcp tproxy ip6 to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
+        meta l4proto udp tproxy ip6 to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
+EOF
+)"
+  fi
+
+  bypass_cidrs_nft="$(format_bypass_cidrs "$BYPASS_CIDRS")"
+  dns_bypass_tproxy="$(build_dns_bypass_rules "")"
+
+  # In side_router mode, optionally hijack hardcoded external UDP/53 to LAN_IP:DNS_PORT
+  # while strictly bypassing 0x0200 anti-loop mark and GATEWAY_DNS_BYPASS_IPS (e.g. AdGuard Home).
+  side_dstnat_block=""
+  if [ "$MODE" = "side_router" ] && is_truthy "$INTERCEPT_EXT_DNS" && [ -n "$LAN_IP" ]; then
+    dns_bypass_side="$(build_dns_bypass_rules "$LAN_IFACE")"
+    side_dstnat_block="$(cat <<EOF
+    chain dstnat {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname != "$LAN_IFACE" return
+        meta mark & $BYPASS_MARK == $BYPASS_MARK return
+${dns_bypass_side}
+        fib daddr type { local, broadcast, anycast, multicast } return
+        ip saddr $LAN_SUBNET meta l4proto udp th dport 53 counter dnat ip to $LAN_IP:$DNS_PORT
+    }
+EOF
+)"
+  fi
+
+  # Priority -90 executes strictly after dstnat (-100), so DNATed UDP/53 enters local delivery cleanly.
+  nft -f - <<EOF
+table inet policygate_tproxy
+delete table inet policygate_tproxy
+table inet policygate_tproxy {
+${side_dstnat_block}
+    chain prerouting {
+        type filter hook prerouting priority -90; policy accept;
+        iifname != "$IN_IFACE" return
+        meta mark & $BYPASS_MARK == $BYPASS_MARK return
+${dns_bypass_tproxy}
+        fib daddr type { local, broadcast, anycast, multicast } return
+        ip daddr { ${bypass_cidrs_nft} } return
+        meta l4proto tcp tproxy ip to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
+        meta l4proto udp tproxy ip to :$TPROXY_PORT meta mark set meta mark | $TPROXY_MARK counter accept
+${ipv6_rules}
+    }
+}
+EOF
+
+  log_info "applied engine=tproxy mode=${MODE} in_iface=${IN_IFACE} tproxy_port=${TPROXY_PORT} ipv6=${ENABLE_IPV6}"
+}
+
+apply_tun_routes() {
+  # Remove any stale TProxy or PBR tables; TUN fallback is strictly side_router only.
+  nft delete table inet policygate_tproxy 2>/dev/null || true
+  nft delete table inet policygate_pbr 2>/dev/null || true
+  clear_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+  clear_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+  clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+
+  bypass_cidrs_nft="$(format_bypass_cidrs "$BYPASS_CIDRS")"
+  dns_bypass_tun="$(build_dns_bypass_rules "")"
+
+  replace_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+  if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+    ip -4 route replace default dev "$TUN_IFACE" table "$TUN_TABLE"
+  else
+    log_info "TUN interface '${TUN_IFACE}' is not up yet; policy rule pref ${TUN_PREF} (table ${TUN_TABLE}) prepared"
+  fi
+
+  nft -f - <<EOF
+table inet policygate_tun
+delete table inet policygate_tun
+table inet policygate_tun {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname != "$LAN_IFACE" return
+        meta mark & $BYPASS_MARK == $BYPASS_MARK return
+${dns_bypass_tun}
+        fib daddr type { local, broadcast, anycast, multicast } return
+        ip daddr { ${bypass_cidrs_nft} } return
+        meta mark set meta mark | $TUN_MARK counter
+    }
+}
+EOF
+
+  log_info "applied engine=tun mode=${MODE} lan_iface=${LAN_IFACE} tun_iface=${TUN_IFACE} table=${TUN_TABLE}"
+}
+
+show_status() {
+  printf 'mode=%s engine=%s\n' "$MODE" "$ENGINE"
+  printf '--- ip rules ---\n'
+  ip -4 rule show | grep -E "lookup (${TPROXY_TABLE}|${PBR_TABLE}|${TUN_TABLE})|fwmark" || true
+  printf '--- policy routes ---\n'
+  ip -4 route show table "$TPROXY_TABLE" 2>/dev/null || true
+  ip -4 route show table "$PBR_TABLE" 2>/dev/null || true
+  ip -4 route show table "$TUN_TABLE" 2>/dev/null || true
+  printf '--- nftables ---\n'
+  nft list table inet policygate_pbr 2>/dev/null || true
+  nft list table inet policygate_tproxy 2>/dev/null || true
+  nft list table inet policygate_tun 2>/dev/null || true
+}
+
+case "${1:-apply}" in
+  apply)
+    validate_inputs
+    if [ "$MODE" = "none" ]; then
+      log_info "mode=none: skipping dataplane setup"
+      exit 0
+    fi
+    apply_sysctls
+    if [ "$ENGINE" = "tproxy" ]; then
+      apply_tproxy
+    else
+      apply_tun_routes
+    fi
+    ;;
+  clear)
+    clear_rules
+    log_info "cleared PolicyGate dataplane rules"
+    ;;
+  status)
+    show_status
+    ;;
+  *)
+    log_err "usage: $0 {apply|clear|status}"
+    exit 1
+    ;;
+esac

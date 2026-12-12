@@ -10,11 +10,12 @@ import (
 )
 
 // DataplaneHook manages optional invocations of the dataplane script (apply / clear).
-// In M1, if the script path is unset or not present on disk, hooks skip cleanly.
+// When NetworkMode is "none" or the script path is not present on disk, hooks skip cleanly.
 type DataplaneHook struct {
-	ScriptPath string
-	Logs       *LogBuffer
-	Timeout    time.Duration
+	ScriptPath  string
+	NetworkMode string
+	Logs        *LogBuffer
+	Timeout     time.Duration
 }
 
 func NewDataplaneHook(scriptPath string, logs *LogBuffer) *DataplaneHook {
@@ -37,6 +38,12 @@ func (d *DataplaneHook) Available() bool {
 }
 
 func (d *DataplaneHook) Run(ctx context.Context, action string) error {
+	if d != nil && strings.EqualFold(strings.TrimSpace(d.NetworkMode), "none") {
+		if d.Logs != nil {
+			d.Logs.Append("agent", "info", fmt.Sprintf("dataplane hook %q skipped (network_mode=none)", action))
+		}
+		return nil
+	}
 	if !d.Available() {
 		if d != nil && d.Logs != nil {
 			d.Logs.Append("agent", "info", fmt.Sprintf("dataplane hook %q skipped (script not installed)", action))

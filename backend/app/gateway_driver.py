@@ -1167,16 +1167,29 @@ class NativeAgentDriver(GatewayDriver):
             }
 
         pbr = data.get("pbr_return") if isinstance(data.get("pbr_return"), dict) else {}
+        dataplane = data.get("dataplane") if isinstance(data.get("dataplane"), dict) else {}
+        sysctls = data.get("sysctls") if isinstance(data.get("sysctls"), dict) else {}
         pbr_status = str(pbr.get("status") or "warn")
         pbr_summary = str(pbr.get("summary") or "原生网关已完成诊断探测")
+        send_redir = dataplane.get("send_redirects_disabled")
+        if not isinstance(send_redir, bool):
+            sr_all = sysctls.get("send_redirects_all")
+            sr_lan = sysctls.get("send_redirects_lan")
+            if sr_all is not None or sr_lan is not None:
+                send_redir = (sr_all is None or sr_all == 0) and (sr_lan is None or sr_lan == 0)
+            else:
+                send_redir = None
         details = {
             "driver": self.driver_name,
             "network_mode": data.get("network_mode"),
             "proxy_engine": data.get("proxy_engine"),
-            "sysctls": data.get("sysctls"),
-            "dataplane": data.get("dataplane"),
+            "sysctls": sysctls,
+            "dataplane": dataplane,
             "dns_inbound": data.get("dns_inbound"),
+            "send_redirects_disabled": send_redir,
+            "pbr_return_status": pbr_status,
             "pbr_return_table_present": bool(pbr.get("table_present", False)),
+            "pbr_return_rule_present": bool(pbr.get("rule_present", False)),
             "policy_ip_rules": pbr.get("policy_ip_rules") or [],
             "pbr_table_preview": pbr.get("table_preview") or [],
             "packet_counters": pbr.get("packet_counters") or {},

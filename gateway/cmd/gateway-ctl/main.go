@@ -41,6 +41,7 @@ func main() {
 
 	logs := NewLogBuffer(defaultLogRingCapacity, cfg.Tokens()...)
 	dataplane := NewDataplaneHook(cfg.DataplaneScript, logs)
+	dataplane.NetworkMode = cfg.NetworkMode
 	sup := NewSupervisor(cfg, logs, dataplane)
 
 	initCtx, initCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -64,6 +65,24 @@ func main() {
 		_ = dataplane.Run(context.Background(), "clear")
 		fmt.Fprintf(os.Stderr, "gateway-ctl failed to start sing-box: %v\n", err)
 		os.Exit(1)
+	}
+
+	// In TUN fallback mode, sing-box creates the TUN interface asynchronously after startup;
+	// re-apply the idempotent dataplane script briefly once the interface appears so the
+	// policy route in table 101 binds to it automatically.
+	if cfg.NetworkMode == "side_router" && cfg.ProxyEngine == "tun" {
+		go func(iface string) {
+			deadline := time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				if probeTunInterfaceUp(iface) {
+					rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = dataplane.Run(rctx, "apply")
+					rcancel()
+					return
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+		}(cfg.TunIface)
 	}
 
 	srv := NewServer(cfg, sup, logs, dataplane, version)

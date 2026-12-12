@@ -50,7 +50,7 @@ ENV GATEWAY_CTL_SOCKET=/run/policygate/gateway-ctl.sock \
     GATEWAY_BOOTSTRAP_CONFIG=/etc/policygate-gateway/bootstrap-config.json \
     SINGBOX_BIN=/usr/local/bin/sing-box \
     GATEWAY_DATAPLANE_SCRIPT=/usr/local/libexec/policygate-dataplane.sh \
-    GATEWAY_NETWORK_MODE=pbr_return \
+    GATEWAY_NETWORK_MODE=none \
     GATEWAY_PROXY_ENGINE=tproxy
 
 RUN apt-get update && \
@@ -66,9 +66,11 @@ RUN apt-get update && \
 COPY --from=ctl-builder /out/gateway-ctl /usr/local/bin/gateway-ctl
 COPY --from=singbox-fetcher /usr/local/bin/sing-box /usr/local/bin/sing-box
 COPY gateway/bootstrap-config.json /etc/policygate-gateway/bootstrap-config.json
+COPY gateway/scripts/policygate-dataplane.sh /usr/local/libexec/policygate-dataplane.sh
 
-RUN chmod 0755 /usr/local/bin/gateway-ctl /usr/local/bin/sing-box && \
+RUN chmod 0755 /usr/local/bin/gateway-ctl /usr/local/bin/sing-box /usr/local/libexec/policygate-dataplane.sh && \
     chmod 0644 /etc/policygate-gateway/bootstrap-config.json && \
+    sh -n /usr/local/libexec/policygate-dataplane.sh && \
     /usr/local/bin/sing-box check -c /etc/policygate-gateway/bootstrap-config.json
 
 EXPOSE 1053/udp 1053/tcp 7890 7895 9095

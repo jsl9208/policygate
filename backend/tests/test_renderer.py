@@ -121,3 +121,66 @@ def test_validate_singbox_runs_both_local_and_router_when_enabled(tmp_path, monk
     assert "root@192.168.1.2" in detail
     assert any(c[0] == str(fake_sb) and c[1] == "check" for c in calls)
     assert any(c[0] == "ssh" and "root@192.168.1.2" in c for c in calls)
+
+
+def test_render_singbox_native_gateway_default_mark_and_tun(synthetic_policy):
+    compiled = compile_policy(synthetic_policy)
+    assert compiled.ok
+
+    proxies = [n["outbound"] for n in SYNTHETIC_NODES]
+    renderer = Renderer(BACKEND_ROOT / "engine")
+
+    # 1. Legacy overlay without default_mark/native_gateway must NOT inject route.default_mark
+    legacy_raw = renderer.render("singbox", compiled.rules_json, proxies, overlay=SYNTHETIC_SINGBOX_OVERLAY)
+    legacy_cfg = json.loads(legacy_raw)
+    assert "default_mark" not in legacy_cfg["route"]
+    assert not any(ib.get("type") == "tun" for ib in legacy_cfg["inbounds"])
+
+    native_inbounds = [
+        {"type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7895},
+        {"type": "direct", "tag": "dns-in", "listen": "::", "listen_port": 1053},
+        {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+    ]
+
+    # 2. Native gateway overlay injects route.default_mark = 512 (0x0200) and keeps TProxy
+    native_overlay = {
+        **SYNTHETIC_SINGBOX_OVERLAY,
+        "inbounds": native_inbounds,
+        "native_gateway": True,
+        "default_mark": 512,
+    }
+    native_raw = renderer.render("singbox", compiled.rules_json, proxies, overlay=native_overlay)
+    native_cfg = json.loads(native_raw)
+    assert native_cfg["route"]["default_mark"] == 512
+    assert any(ib.get("type") == "tproxy" for ib in native_cfg["inbounds"])
+
+    # 3. route_default_mark alias also works
+    alias_raw = renderer.render(
+        "singbox",
+        compiled.rules_json,
+        proxies,
+        overlay={**SYNTHETIC_SINGBOX_OVERLAY, "route_default_mark": 512},
+    )
+    assert json.loads(alias_raw)["route"]["default_mark"] == 512
+
+    # 4. proxy_engine="tun" generates compliant sing-box 1.12.x TUN inbound + default_mark=512
+    tun_overlay = {
+        **SYNTHETIC_SINGBOX_OVERLAY,
+        "inbounds": native_inbounds,
+        "proxy_engine": "tun",
+        "tun_interface_name": "tun0",
+        "tun_address": ["172.19.0.1/30"],
+    }
+    tun_raw = renderer.render("singbox", compiled.rules_json, proxies, overlay=tun_overlay)
+    tun_cfg = json.loads(tun_raw)
+    assert tun_cfg["route"]["default_mark"] == 512
+    assert not any(ib.get("type") == "tproxy" for ib in tun_cfg["inbounds"])
+    tun_ibs = [ib for ib in tun_cfg["inbounds"] if ib.get("type") == "tun"]
+    assert len(tun_ibs) == 1
+    assert tun_ibs[0]["interface_name"] == "tun0"
+    assert tun_ibs[0]["address"] == ["172.19.0.1/30"]
+    assert tun_ibs[0]["auto_route"] is False
+    assert tun_ibs[0]["stack"] == "mixed"
+    # Non-tproxy inbounds (e.g. dns-in / mixed-in) are preserved
+    assert any(ib.get("tag") == "dns-in" for ib in tun_cfg["inbounds"])
+

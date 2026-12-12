@@ -1,0 +1,177 @@
+# ==============================================================================
+# PolicyGate 3+1 Native Gateway Stack (gateway + dns + panel + optional conn-agent)
+# ==============================================================================
+# Architecture & availability guarantees:
+#   1. Data plane (`gateway` + `dns`) has ZERO `depends_on: panel`. Restarting or
+#      upgrading `panel` (`docker compose -f docker-compose.stack.yml up -d --no-deps panel`)
+#      never interrupts active network forwarding or DNS resolution.
+#   2. Least-privilege isolation:
+#      - `panel` runs on an isolated bridge network with `cap_drop: [ALL]` and
+#        `no-new-privileges:true` (zero network capabilities).
+#      - `gateway` drops all capabilities except NET_ADMIN, NET_RAW, NET_BIND_SERVICE
+#        (NEVER `privileged: true`).
+#      - `dns` (AdGuard Home) holds only NET_BIND_SERVICE.
+#   3. Zero SSH: `panel` controls `gateway` via shared Unix Domain Socket
+#      (`/run/policygate/gateway-ctl.sock`) with Bearer token authentication.
+#
+# Quick start:
+#   cp .env.stack.example .env.stack
+#   mkdir -p ./data ./secrets && openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gateway-ctl.token
+#   docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
+# ==============================================================================
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+      args:
+        SINGBOX_VERSION: "${SINGBOX_VERSION:-1.12.25}"
+        SINGBOX_SHA256: "${SINGBOX_SHA256:-}"
+        AGENT_VERSION: "${POLICYGATE_VERSION:-0.2.0}"
+    image: "policygate-gateway:singbox-${SINGBOX_VERSION:-1.12.25}"
+    container_name: policygate-gateway
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BIND_SERVICE
+    # Note: Because `gateway` avoids `privileged: true` and uses `network_mode: host`,
+    # Docker mounts `/proc/sys` read-only inside the container. Ensure the Linux host/LXC
+    # sets `net.ipv4.ip_forward=1`, `net.ipv4.conf.all.rp_filter=0`, and (for side_router)
+    # `net.ipv4.conf.all.send_redirects=0` + `net.ipv4.conf.<lan_if>.send_redirects=0`.
+    # Only uncomment when switching GATEWAY_PROXY_ENGINE=tun (side_router fallback):
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    stop_grace_period: 15s
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      GATEWAY_CTL_SOCKET: /run/policygate/gateway-ctl.sock
+      GATEWAY_CTL_TOKEN_FILE: /run/secrets/gateway-ctl/token
+      GATEWAY_CTL_TOKEN: "${GATEWAY_CTL_TOKEN:-}"
+      GATEWAY_CTL_LISTEN: "${GATEWAY_CTL_LISTEN:-}"
+      GATEWAY_DATAPLANE_SCRIPT: /usr/local/libexec/policygate-dataplane.sh
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-pbr_return}"
+      GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
+      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-eth0}"
+      GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
+      GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-}"
+      GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
+      GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-192.168.1.2}"
+      GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-1053}"
+      GATEWAY_TPROXY_PORT: "${GATEWAY_TPROXY_PORT:-7895}"
+      GATEWAY_DNS_BYPASS_IPS: "${GATEWAY_DNS_BYPASS_IPS:-}"
+      GATEWAY_INTERCEPT_EXT_DNS: "${GATEWAY_INTERCEPT_EXT_DNS:-1}"
+      GATEWAY_BYPASS_CIDRS: "${GATEWAY_BYPASS_CIDRS:-}"
+      GATEWAY_TUN_IFACE: "${GATEWAY_TUN_IFACE:-tun0}"
+      GATEWAY_ENABLE_IPV6: "${GATEWAY_ENABLE_IPV6:-0}"
+    volumes:
+      - gateway-state:/var/lib/policygate-gateway
+      - gateway-ctl-run:/run/policygate
+      - "${GATEWAY_CTL_TOKEN_HOST_PATH:-./secrets/gateway-ctl.token}:/run/secrets/gateway-ctl/token:ro"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/gateway-ctl", "-healthcheck"]
+      interval: 15s
+      timeout: 4s
+      start_period: 5s
+      retries: 3
+
+  dns:
+    image: "adguard/adguardhome:${AGH_IMAGE_TAG:-v0.107.61}"
+    container_name: policygate-dns
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - dns-conf:/opt/adguardhome/conf
+      - dns-work:/opt/adguardhome/work
+
+  panel:
+    build: .
+    image: "policygate-panel:${POLICYGATE_VERSION:-0.2.0}"
+    container_name: policygate-panel
+    restart: unless-stopped
+    networks:
+      - policygate_mgmt
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${POLICYGATE_PORT:-8080}:8080"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATA_DIR: /data
+      SECRETS_DIR: /secrets
+      TZ: "${TZ:-Asia/Shanghai}"
+      SUB_BASE_URL: "${SUB_BASE_URL:-}"
+      GATEWAY_DRIVER: "${GATEWAY_DRIVER:-native_agent}"
+      GATEWAY_CTL_SOCKET: "${GATEWAY_CTL_SOCKET:-/run/policygate/gateway-ctl.sock}"
+      GATEWAY_CTL_URL: "${GATEWAY_CTL_URL:-}"
+      GATEWAY_CTL_TOKEN: "${GATEWAY_CTL_TOKEN:-}"
+      GATEWAY_CTL_TOKEN_FILE: /secrets/gateway-ctl.token
+      GATEWAY_API_URL: "${GATEWAY_API_URL:-http://host.docker.internal:9095}"
+      AGH_URL: "${AGH_URL:-http://host.docker.internal:3000}"
+      AGH_TIMEOUT_SECONDS: "${AGH_TIMEOUT_SECONDS:-5}"
+      SUB_FETCH_PROXY: "${SUB_FETCH_PROXY:-}"
+      SUB_AUTO_REFRESH: "${SUB_AUTO_REFRESH:-1}"
+      GITHUB_PROXY_PREFIX: "${GITHUB_PROXY_PREFIX:-}"
+      AUTO_WARMUP_RULESETS: "${AUTO_WARMUP_RULESETS:-1}"
+      RULESET_AUTO_REFRESH: "${RULESET_AUTO_REFRESH:-1}"
+      RULESET_REFRESH_TIME: "${RULESET_REFRESH_TIME:-04:30}"
+      TRAFFIC_COLLECTOR_ENABLED: "${TRAFFIC_COLLECTOR_ENABLED:-1}"
+      CONN_AGENTS: "${CONN_AGENTS:-}"
+      ADMIN_AUTH_TOKEN: "${ADMIN_AUTH_TOKEN:-}"
+      LEGACY_SUB_PREFIX: "${LEGACY_SUB_PREFIX:-}"
+      DIAG_DOMESTIC_DOMAIN: "${DIAG_DOMESTIC_DOMAIN:-www.baidu.com}"
+      DIAG_OVERSEAS_DOMAIN: "${DIAG_OVERSEAS_DOMAIN:-www.google.com}"
+      DIAG_DNS_SERVER: "${DIAG_DNS_SERVER:-}"
+      DIAG_PBR_PROBE_ENABLED: "${DIAG_PBR_PROBE_ENABLED:-1}"
+      IPTV_MSD: "${IPTV_MSD:-}"
+      IPTV_SOURCE_URL: "${IPTV_SOURCE_URL:-}"
+      IPTV_PLAYLIST_NAME: "${IPTV_PLAYLIST_NAME:-playlist.m3u}"
+    volumes:
+      - ./data:/data
+      - ./secrets:/secrets
+      - gateway-ctl-run:/run/policygate
+
+  conn-agent:
+    profiles:
+      - conn-agent
+    build: ./extras/conn-agent
+    image: "policygate-conn-agent:${POLICYGATE_VERSION:-0.2.0}"
+    container_name: policygate-conn-agent
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - SYS_PTRACE
+    environment:
+      HOST_LABEL: "${CONN_AGENT_HOST_LABEL:-docker-host}"
+      HOST_IP: "${CONN_AGENT_HOST_IP:-192.168.1.2}"
+      LISTEN_PORT: "${CONN_AGENT_PORT:-9105}"
+      DOCKER_SOCK: /var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+networks:
+  policygate_mgmt:
+    driver: bridge
+
+volumes:
+  gateway-state:
+  gateway-ctl-run:
+  dns-conf:
+  dns-work:

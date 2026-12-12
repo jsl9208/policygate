@@ -252,3 +252,187 @@ def test_diagnostics_unconfigured_components_gracefully_skip(test_env, monkeypat
     assert by_id["gateway_proxy"]["status"] == "ok"
     assert by_id["pbr_return"]["status"] == "skipped"
     assert by_id["conn_agents"]["status"] == "skipped"
+
+
+def test_diagnostics_native_agent_pbr_side_router_and_dataplane_warn(test_env, monkeypatch):
+    from app.gateway_driver import NativeAgentDriver
+
+    client = test_env["client"]
+    app = test_env["app"]
+
+    async def fake_resolve_real(domain: str, *, dns_server: str = "", timeout: float = 3.0):
+        return ["93.184.216.34"]
+
+    class MinimalGWClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url: str, headers=None):
+            if url.endswith("/version"):
+                return httpx.Response(200, json={"version": "sing-box 1.12.25"})
+            if url.endswith("/proxies"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "proxies": {
+                            "🚀 默认代理": {"type": "Selector", "now": "🇺🇸US-Premium-1", "all": ["🇺🇸US-Premium-1"]},
+                            "🇺🇸US-Premium-1": {"type": "Trojan"},
+                        }
+                    },
+                )
+            if "/delay?" in url:
+                return httpx.Response(200, json={"delay": 85})
+            return httpx.Response(404)
+
+    monkeypatch.setattr("app.diagnostics.resolve_domain_ipv4", fake_resolve_real)
+    monkeypatch.setattr("app.diagnostics.httpx.AsyncClient", MinimalGWClient)
+
+    native_drv = NativeAgentDriver(
+        base_url="http://127.0.0.1:9095",
+        control_url="http://127.0.0.1:9099",
+        control_token="diag-test-token",
+        store=app.state.store,
+    )
+    app.state.gateway_driver = native_drv
+
+    diag_payload: dict[str, Any] = {}
+
+    def fake_request_control(method: str, path: str, **kwargs):
+        assert method == "GET" and path == "/v1/diagnostics"
+        return 200, diag_payload, ""
+
+    monkeypatch.setattr(native_drv, "_request_control", fake_request_control)
+
+    # 1. pbr_return + tproxy healthy -> status ok
+    diag_payload.clear()
+    diag_payload.update(
+        {
+            "network_mode": "pbr_return",
+            "proxy_engine": "tproxy",
+            "sysctls": {"ip_forward": 1, "rp_filter_all": 0, "send_redirects_all": 0},
+            "pbr_return": {
+                "status": "ok",
+                "summary": "detected nftables policygate_pbr table and symmetric PBR routing rule (table 90)",
+                "table_present": True,
+                "rule_present": True,
+                "policy_ip_rules": ["2000: from all fwmark 0x1000/0x1000 lookup 90"],
+                "table_preview": ["table inet policygate_pbr {"],
+                "packet_counters": {"prerouting_orig": 42, "dstnat_dns53": 3, "output_reply": 40},
+            },
+            "dataplane": {
+                "status": "ok",
+                "summary": "TProxy table and ip rule active",
+                "tproxy_table_present": True,
+                "tproxy_rule_present": True,
+                "tproxy_packets": 128,
+                "tun_iface_up": False,
+                "send_redirects_disabled": True,
+            },
+            "dns_inbound": {"port": 1053, "listening": True},
+        }
+    )
+    r1 = client.post("/api/diagnostics/run")
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["driver"] == "native_agent"
+    pbr1 = next(c for c in b1["checks"] if c["id"] == "pbr_return")
+    assert pbr1["status"] == "ok"
+    assert "TProxy 规则正常" in pbr1["summary"]
+    assert "send_redirects=0" in pbr1["summary"]
+    assert pbr1["details"]["pbr_return_table_present"] is True
+    assert pbr1["details"]["dataplane"]["tproxy_packets"] == 128
+
+    # 2. side_router + tproxy healthy -> pbr_return skipped with dataplane & send_redirects=0 detail
+    diag_payload.clear()
+    diag_payload.update(
+        {
+            "network_mode": "side_router",
+            "proxy_engine": "tproxy",
+            "sysctls": {"ip_forward": 1, "rp_filter_all": 0, "send_redirects_all": 0, "send_redirects_lan": 0},
+            "pbr_return": {
+                "status": "skipped",
+                "summary": "side_router mode does not use symmetric pbr_return (table 90)",
+                "table_present": False,
+                "rule_present": False,
+                "policy_ip_rules": ["1000: from all fwmark 0x1/0x1 lookup 100"],
+                "table_preview": [],
+                "packet_counters": {},
+            },
+            "dataplane": {
+                "status": "ok",
+                "summary": "TProxy table (policygate_tproxy), ip rule (table 100), and send_redirects=0 active",
+                "tproxy_table_present": True,
+                "tproxy_rule_present": True,
+                "tproxy_packets": 55,
+                "tun_iface_up": False,
+                "send_redirects_disabled": True,
+            },
+            "dns_inbound": {"port": 1053, "listening": True},
+        }
+    )
+    r2 = client.post("/api/diagnostics/run")
+    assert r2.status_code == 200
+    pbr2 = next(c for c in r2.json()["checks"] if c["id"] == "pbr_return")
+    assert pbr2["status"] == "skipped"
+    assert "side_router" in pbr2["summary"]
+    assert "TProxy 规则正常" in pbr2["summary"]
+    assert "send_redirects=0" in pbr2["summary"]
+    assert pbr2["details"]["send_redirects_disabled"] is True
+
+    # 3. side_router with dataplane warning (send_redirects not disabled / missing TProxy) -> warn
+    diag_payload["dataplane"] = {
+        "status": "warn",
+        "summary": "TProxy dataplane incomplete",
+        "tproxy_table_present": False,
+        "tproxy_rule_present": False,
+        "tproxy_packets": 0,
+        "tun_iface_up": False,
+        "send_redirects_disabled": False,
+    }
+    diag_payload["sysctls"]["send_redirects_lan"] = 1
+    r3 = client.post("/api/diagnostics/run")
+    assert r3.status_code == 200
+    pbr3 = next(c for c in r3.json()["checks"] if c["id"] == "pbr_return")
+    assert pbr3["status"] == "warn"
+    assert "数据面告警" in pbr3["summary"]
+    assert "send_redirects 未关闭" in pbr3["summary"]
+
+    # 4. pbr_return ok but dataplane warn -> overall check warn
+    diag_payload.clear()
+    diag_payload.update(
+        {
+            "network_mode": "pbr_return",
+            "proxy_engine": "tproxy",
+            "sysctls": {"ip_forward": 1, "rp_filter_all": 0, "send_redirects_all": 0},
+            "pbr_return": {
+                "status": "ok",
+                "summary": "detected policygate_pbr",
+                "table_present": True,
+                "rule_present": True,
+                "policy_ip_rules": ["2000: from all fwmark 0x1000/0x1000 lookup 90"],
+                "table_preview": [],
+                "packet_counters": {},
+            },
+            "dataplane": {
+                "status": "warn",
+                "summary": "TProxy table missing",
+                "tproxy_table_present": False,
+                "tproxy_rule_present": True,
+                "tproxy_packets": 0,
+                "send_redirects_disabled": True,
+            },
+            "dns_inbound": {"port": 1053, "listening": True},
+        }
+    )
+    r4 = client.post("/api/diagnostics/run")
+    assert r4.status_code == 200
+    pbr4 = next(c for c in r4.json()["checks"] if c["id"] == "pbr_return")
+    assert pbr4["status"] == "warn"
+    assert "TProxy 规则缺失" in pbr4["summary"]
+

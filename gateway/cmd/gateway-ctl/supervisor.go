@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -118,10 +119,56 @@ func (s *Supervisor) resolveStartupConfigPath() (string, error) {
 	if s.cfg.BootstrapConfig != "" {
 		if st, err := os.Stat(s.cfg.BootstrapConfig); err == nil && !st.IsDir() {
 			s.logs.Append("agent", "info", fmt.Sprintf("config %s missing; falling back to bootstrap config %s", s.cfg.ConfigPath, s.cfg.BootstrapConfig))
+			if s.cfg.NetworkMode == "none" {
+				if sanitizedPath, sanErr := s.prepareUnprivilegedBootstrap(s.cfg.BootstrapConfig); sanErr == nil {
+					return sanitizedPath, nil
+				}
+			}
 			return s.cfg.BootstrapConfig, nil
 		}
 	}
 	return "", fmt.Errorf("neither config %q nor bootstrap config %q exists", s.cfg.ConfigPath, s.cfg.BootstrapConfig)
+}
+
+// prepareUnprivilegedBootstrap removes CAP_NET_ADMIN-requiring fields (tproxy/tun inbounds
+// and route.default_mark) from the fallback bootstrap config when network_mode=none,
+// allowing unprivileged containers to boot cleanly and pass healthchecks.
+func (s *Supervisor) prepareUnprivilegedBootstrap(srcPath string) (string, error) {
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", err
+	}
+	if rawInbounds, ok := doc["inbounds"].([]any); ok {
+		kept := make([]any, 0, len(rawInbounds))
+		for _, item := range rawInbounds {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			t, _ := m["type"].(string)
+			if strings.EqualFold(t, "tproxy") || strings.EqualFold(t, "tun") {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		doc["inbounds"] = kept
+	}
+	if routeObj, ok := doc["route"].(map[string]any); ok {
+		delete(routeObj, "default_mark")
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	dst := filepath.Join(filepath.Dir(s.cfg.ConfigPath), ".bootstrap-none.json")
+	if err := os.WriteFile(dst, encoded, 0o600); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 func (s *Supervisor) loadConfigMetadata(path string) error {

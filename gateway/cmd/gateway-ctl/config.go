@@ -20,6 +20,7 @@ const (
 	defaultDataplaneScript  = "/usr/local/libexec/policygate-dataplane.sh"
 	defaultNetworkMode      = "pbr_return"
 	defaultProxyEngine      = "tproxy"
+	defaultTunIface         = "tun0"
 	defaultMaxRequestBytes  = 8 * 1024 * 1024 // 8 MiB
 	defaultValidateTimeout  = 15 * time.Second
 	defaultStopGraceTimeout = 5 * time.Second
@@ -41,6 +42,9 @@ type Config struct {
 	DataplaneScript  string
 	NetworkMode      string
 	ProxyEngine      string
+	LANIface         string
+	TransitIface     string
+	TunIface         string
 	ClashProbeURL    string
 	MaxRequestBytes  int64
 	ValidateTimeout  time.Duration
@@ -100,6 +104,9 @@ func LoadConfig() Config {
 		DataplaneScript:  envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
 		NetworkMode:      strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
 		ProxyEngine:      strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
+		LANIface:         strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
+		TransitIface:     strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
+		TunIface:         envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
 		ClashProbeURL:    strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
 		MaxRequestBytes:  defaultMaxRequestBytes,
 		ValidateTimeout:  defaultValidateTimeout,
@@ -131,6 +138,15 @@ func (c Config) Validate() error {
 	}
 	if c.SingBoxBin == "" {
 		return errors.New("SINGBOX_BIN must not be empty")
+	}
+	if c.NetworkMode != "" && c.NetworkMode != "pbr_return" && c.NetworkMode != "side_router" && c.NetworkMode != "none" {
+		return fmt.Errorf("invalid GATEWAY_NETWORK_MODE %q (expected pbr_return, side_router, or none)", c.NetworkMode)
+	}
+	if c.ProxyEngine != "" && c.ProxyEngine != "tproxy" && c.ProxyEngine != "tun" {
+		return fmt.Errorf("invalid GATEWAY_PROXY_ENGINE %q (expected tproxy or tun)", c.ProxyEngine)
+	}
+	if c.NetworkMode == "pbr_return" && c.ProxyEngine == "tun" {
+		return errors.New("fail-closed: GATEWAY_PROXY_ENGINE=tun is not supported with GATEWAY_NETWORK_MODE=pbr_return (use tproxy or switch to side_router)")
 	}
 	return nil
 }
