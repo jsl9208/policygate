@@ -30,6 +30,17 @@ export function resolveStartupViewState(input: {
   return input.delayedLoadingVisible ? "loading" : "blank";
 }
 
+/**
+ * Omits the opacity-0 entrance animation (`pg-page-enter`) when Panel hands off
+ * from an already-revealed auth loading card, so the first painted handoff frame
+ * stays at `opacity: 1` with zero blank-frame flicker.
+ */
+export function resolvePanelLoadingCardClassName(initialLoadingVisible: boolean): string {
+  return initialLoadingVisible
+    ? "pp-card px-8 py-6 text-center text-sm"
+    : "pp-card pg-page-enter px-8 py-6 text-center text-sm";
+}
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem?(key: string, value: string): void;

@@ -14,6 +14,7 @@ import {
   persistThemePreference,
   readDashboardTheme,
   readInitialDarkTheme,
+  resolvePanelLoadingCardClassName,
   resolveStartupViewState,
   syncDashboardDocumentTheme,
   syncPanelDocumentTheme,
@@ -446,4 +447,14 @@ test("resolveStartupViewState shows errors immediately without waiting for delay
     resolveStartupViewState({ loading: false, error: "", delayedLoadingVisible: false }),
     "ready"
   );
+});
+
+test("resolvePanelLoadingCardClassName omits fade-in animation during slow-auth handoff", () => {
+  const handoffClasses = resolvePanelLoadingCardClassName(true).split(/\s+/);
+  assert.ok(handoffClasses.includes("pp-card"));
+  assert.ok(!handoffClasses.includes("pg-page-enter"), "handoff card must not fade in from opacity:0");
+
+  const coldStartClasses = resolvePanelLoadingCardClassName(false).split(/\s+/);
+  assert.ok(coldStartClasses.includes("pp-card"));
+  assert.ok(coldStartClasses.includes("pg-page-enter"), "non-handoff delayed card keeps entrance animation");
 });

@@ -51,6 +51,7 @@ import {
   persistAppTheme,
   readDashboardTheme,
   readInitialDarkTheme,
+  resolvePanelLoadingCardClassName,
   resolveStartupViewState,
   syncDashboardDocumentTheme,
   syncPanelDocumentTheme,
@@ -710,7 +711,10 @@ function Panel({
   if (panelView === "loading") {
     return (
       <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
-        <div className="pp-card pg-page-enter px-8 py-6 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+        <div
+          className={resolvePanelLoadingCardClassName(initialLoadingVisible)}
+          style={{ color: "var(--text-secondary)" }}
+        >
           正在加载网关控制与策略数据...
         </div>
       </main>
