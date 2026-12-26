@@ -21,7 +21,7 @@ test("worker bypasses every non-shell request without even calling respondWith",
     "/assets/unhashed.js", "/?token=1", "/sw.js", "/icons/secret", "https://other.example/"]) {
     assert.equal(handles(path), false, path);
   }
-  for (const path of ["/", "/index.html", "/manifest.webmanifest", "/icons/icon-512.png", "/assets/index-Ab_c1234.js"]) {
+  for (const path of ["/", "/index.html", "/theme-init.js", "/manifest.webmanifest", "/icons/icon-512.png", "/assets/index-Ab_c1234.js"]) {
     assert.equal(handles(path), true, path);
     assert.equal(handles(path, "POST"), false);
     assert.equal(handles(path, "GET", "websocket"), false);

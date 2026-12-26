@@ -175,6 +175,8 @@
 
 html {
   scrollbar-gutter: stable;
+  background-color: var(--bg);
+  color: var(--text-primary);
 }
 
 /* Full-viewport dashboard manages its own surface & theme without a reserved console gutter */

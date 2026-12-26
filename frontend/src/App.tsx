@@ -44,6 +44,35 @@ import {
   type RouteState,
   type TabId,
 } from "./utils/router";
+import {
+  createDelayedLoadingController,
+  LOADING_REVEAL_DELAY_MS,
+  persistThemePreference,
+  readInitialDarkTheme,
+  resolveStartupViewState,
+  THEME_BG_COLORS,
+} from "./utils/startup";
+import { displayVer } from "./utils/systemUpdate";
+
+function useDelayedLoading(active: boolean, delayMs = LOADING_REVEAL_DELAY_MS): boolean {
+  const [visible, setVisible] = useState(false);
+  const controllerRef = useRef<ReturnType<typeof createDelayedLoadingController> | null>(null);
+
+  useEffect(() => {
+    const controller = createDelayedLoadingController(setVisible, delayMs);
+    controllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
+    };
+  }, [delayMs]);
+
+  useEffect(() => {
+    controllerRef.current?.update(active);
+  }, [active]);
+
+  return active && visible;
+}
 
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 
@@ -65,6 +94,7 @@ export function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loginGuideOpen, setLoginGuideOpen] = useState(false);
+  const showAuthLoading = useDelayedLoading(!auth && !error);
 
   useEffect(() => {
     let revision = 0;
@@ -104,18 +134,34 @@ export function App() {
     return () => window.removeEventListener("policygate:unauthorized", lock);
   }, [auth]);
 
-  if (!auth) return (
-    <main className="p-8 text-center text-sm">
-      {error || "正在连接 PolicyGate..."}
-      {error && (
-        <div className="mt-4 flex gap-2 flex-wrap justify-center">
-          <button className="pp-btn" onClick={() => location.reload()}>重试</button>
-          <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
-          <NetworkingGuideModal offline open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
-        </div>
-      )}
-    </main>
-  );
+  if (!auth) {
+    const authView = resolveStartupViewState({
+      loading: true,
+      error,
+      delayedLoadingVisible: showAuthLoading,
+    });
+    if (authView === "blank") {
+      return <main className="min-h-screen pg-app-shell" aria-busy="true" />;
+    }
+    return (
+      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+        {authView === "error" ? (
+          <div className="pp-card pg-page-enter p-6 text-center text-sm max-w-sm w-full">
+            <div style={{ color: "var(--critical-ink)" }}>{error}</div>
+            <div className="mt-4 flex gap-2 flex-wrap justify-center">
+              <button className="pp-btn" onClick={() => location.reload()}>重试</button>
+              <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
+            </div>
+            <NetworkingGuideModal offline open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
+          </div>
+        ) : (
+          <div className="pp-card pg-page-enter px-6 py-4 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+            正在连接 PolicyGate...
+          </div>
+        )}
+      </main>
+    );
+  }
 
   if (auth.auth_required && !auth.authenticated) return (
     <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
@@ -194,11 +240,12 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   );
   const tab = route.tab;
   const onDashboard = tab === "dashboard";
-  const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem("pp-theme");
-    if (saved === "dark" || saved === "light") return saved === "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  });
+  const [dark, setDark] = useState<boolean>(() =>
+    readInitialDarkTheme(
+      typeof window !== "undefined" ? window.localStorage : null,
+      typeof window !== "undefined" && window.matchMedia ? window.matchMedia.bind(window) : null
+    )
+  );
 
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
@@ -209,6 +256,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
+  const showPanelLoading = useDelayedLoading(loading && !loadErr);
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const hasPolicyDataRef = useRef(false);
@@ -259,10 +307,22 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
     });
   }, [router]);
 
-  useEffect(() => {
-    if (onDashboard) return;
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-    localStorage.setItem("pp-theme", dark ? "dark" : "light");
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (onDashboard) {
+      root.dataset.theme = "dark";
+      root.style.colorScheme = "dark";
+      root.style.backgroundColor = "";
+      meta?.setAttribute("content", THEME_BG_COLORS.dashboard);
+      return;
+    }
+    const nextTheme = dark ? "dark" : "light";
+    root.dataset.theme = nextTheme;
+    root.style.colorScheme = nextTheme;
+    root.style.backgroundColor = "";
+    meta?.setAttribute("content", dark ? THEME_BG_COLORS.dark : THEME_BG_COLORS.light);
+    persistThemePreference(window.localStorage, dark);
   }, [dark, onDashboard]);
 
   const syncCoordinatorFlags = useCallback(() => {
@@ -500,6 +560,8 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
 
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
+  const appVersionRaw = status?.app_version?.trim() || "";
+  const appVersionLabel = displayVer(appVersionRaw);
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
@@ -537,17 +599,17 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   }, []);
 
   useLayoutEffect(() => {
-    if (showWizard || onDashboard) {
+    if (loading || showWizard || onDashboard) {
       asideSizeRef.current = null;
       setNavIndicator((prev) => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
       setHoverIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
     measureNavIndicator(true);
-  }, [tab, showWizard, onDashboard, measureNavIndicator]);
+  }, [tab, loading, showWizard, onDashboard, measureNavIndicator]);
 
   useEffect(() => {
-    if (showWizard || onDashboard) return;
+    if (loading || showWizard || onDashboard) return;
     const aside = asideRef.current;
     const onWindowResize = () => measureNavIndicator(false);
     window.addEventListener("resize", onWindowResize);
@@ -569,7 +631,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
       window.removeEventListener("resize", onWindowResize);
       ro?.disconnect();
     };
-  }, [showWizard, onDashboard, measureNavIndicator]);
+  }, [loading, showWizard, onDashboard, measureNavIndicator]);
 
   const handleNavPointerEnter = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.pointerType !== "mouse") return;
@@ -595,11 +657,31 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
 
   const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
 
+  const panelView = resolveStartupViewState({
+    loading,
+    error: loadErr,
+    delayedLoadingVisible: showPanelLoading,
+  });
+
   if (!showWizard && onDashboard) {
     return (
-      <React.Suspense fallback={null}>
+      <React.Suspense fallback={<div className="min-h-screen" style={{ background: THEME_BG_COLORS.dashboard }} />}>
         <Dashboard onExit={() => navigateTab("overview")} />
       </React.Suspense>
+    );
+  }
+
+  if (panelView === "blank") {
+    return <div className="min-h-screen pg-app-shell" aria-busy="true" />;
+  }
+
+  if (panelView === "loading") {
+    return (
+      <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
+        <div className="pp-card pg-page-enter px-8 py-6 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+          正在加载网关控制与策略数据...
+        </div>
+      </main>
     );
   }
 
@@ -715,7 +797,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
             );
           })}
 
-          <div className="mt-auto pt-3 space-y-2" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="mt-auto pt-3 space-y-1.5" style={{ borderTop: "1px solid var(--border)" }}>
             <button
               type="button"
               ref={(el) => {
@@ -734,30 +816,49 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
               </span>
               <span className="flex-1">系统设置</span>
             </button>
+            {appVersionLabel && (
+              <button
+                type="button"
+                onClick={() => navigateTab("settings")}
+                title={`PolicyGate ${appVersionRaw}（点击前往系统设置）`}
+                data-testid="sidebar-app-version"
+                className="w-full px-3 py-1 rounded-md text-[11px] mono text-left truncate cursor-pointer bg-transparent border-0 transition-opacity opacity-70 hover:opacity-100"
+                style={{ color: "var(--text-muted)" }}
+              >
+                PolicyGate {appVersionLabel}
+              </button>
+            )}
           </div>
         </aside>
 
         {/* Main View */}
         <main
           className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 overflow-y-auto ${
-            showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
+            showDirtyBanner ? "pb-40 md:pb-20" : "pb-28 md:pb-12"
           }`}
         >
           <div className="max-w-6xl mx-auto">
-            {loading ? (
-              <div className="pp-card p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-                正在加载网关控制与策略数据...
-              </div>
-            ) : loadErr ? (
+            {loadErr ? (
               <div
                 className="pp-card p-6 space-y-3"
                 style={{ borderColor: "var(--critical)", color: "var(--critical-ink)" }}
               >
                 <div className="font-semibold">连接后端 API 失败</div>
                 <div className="text-xs mono">{loadErr}</div>
-                <button className="pp-btn" onClick={() => void refreshAll()}>
-                  重试
-                </button>
+                <div className="flex gap-2 flex-wrap">
+                  <button className="pp-btn" onClick={() => void refreshAll()}>
+                    重试
+                  </button>
+                  <button
+                    className="pp-btn pp-btn-primary"
+                    onClick={() => {
+                      setGuideInitialTab("rescue");
+                      setGuideOpen(true);
+                    }}
+                  >
+                    组网与离线排障手册
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -910,7 +1011,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
       {/* Sticky Dirty-Draft Banner (shown whenever draft has unpublished edits outside Publish page) */}
       {showDirtyBanner && (
         <div
-          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter"
+          className={`fixed ${appVersionLabel ? "bottom-20" : "bottom-16"} left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter`}
           style={{
             border: "1px solid var(--warning)",
             boxShadow: "0 10px 28px rgba(0,0,0,0.22), inset 0 1px 0 var(--glass-rim)",
@@ -931,47 +1032,64 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 flex flex-col pg-glass-bar"
         style={{ borderTop: "1px solid var(--border)" }}
       >
-        {mobileNavIndex >= 0 && (
-          <div
-            aria-hidden="true"
-            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
+        <div className="relative grid grid-cols-9 h-14">
+          {mobileNavIndex >= 0 && (
+            <div
+              aria-hidden="true"
+              className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
+              style={{
+                width: `${100 / NAV_ITEMS.length}%`,
+                transform: `translateX(${mobileNavIndex * 100}%)`,
+              }}
+            >
+              <div
+                className="mx-auto w-7 h-full rounded-full"
+                style={{
+                  background: "var(--accent)",
+                  boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
+                }}
+              />
+            </div>
+          )}
+          {NAV_ITEMS.map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => navigateTab(item.id)}
+                className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
+                style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
+              >
+                {item.icon}
+                <span className="truncate max-w-full">{item.shortLabel}</span>
+                {item.id === "publish" && (dirty || !hasLive) && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
+                    style={{ background: "var(--warning)" }}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {appVersionLabel && (
+          <button
+            type="button"
+            onClick={() => navigateTab("settings")}
+            title={`PolicyGate ${appVersionRaw}（点击前往系统设置）`}
+            data-testid="mobile-nav-app-version"
+            className="w-full py-0.5 px-2 text-[10px] leading-tight mono text-center truncate cursor-pointer bg-transparent border-0 opacity-75"
             style={{
-              width: `${100 / NAV_ITEMS.length}%`,
-              transform: `translateX(${mobileNavIndex * 100}%)`,
+              color: "var(--text-muted)",
+              borderTop: "1px solid color-mix(in srgb, var(--border) 60%, transparent)",
             }}
           >
-            <div
-              className="mx-auto w-7 h-full rounded-full"
-              style={{
-                background: "var(--accent)",
-                boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
-              }}
-            />
-          </div>
+            PolicyGate {appVersionLabel}
+          </button>
         )}
-        {NAV_ITEMS.map((item) => {
-          const active = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => navigateTab(item.id)}
-              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
-              style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
-            >
-              {item.icon}
-              <span className="truncate max-w-full">{item.shortLabel}</span>
-              {item.id === "publish" && (dirty || !hasLive) && (
-                <span
-                  className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
-                  style={{ background: "var(--warning)" }}
-                />
-              )}
-            </button>
-          );
-        })}
       </nav>
     </div>
   );
