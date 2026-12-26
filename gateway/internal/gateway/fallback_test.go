@@ -1206,3 +1206,476 @@ func TestFallbackPerGroupResumeConcurrencyAndTimeoutConsistency(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackResumePreservesManualOverrideOnProbeTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mock := &mockClashServer{
+		proxies:    map[string]clashProxyEntry{},
+		delays:     map[string]int{},
+		delayCalls: map[string]int{},
+	}
+	var slowProbe atomic.Bool
+	var sawProbe atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slowProbe.Load() && r.URL.Path == "/proxies/A/delay" {
+			sawProbe.Store(true)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+		mock.handle(w, r)
+	}))
+	defer server.Close()
+
+	ctrl := NewFallbackController(nil)
+	defer ctrl.Stop()
+
+	base := time.Now()
+	var ticks atomic.Int64
+	ctrl.clock = func() time.Time { return base.Add(time.Duration(ticks.Load()) * time.Second) }
+
+	spec := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{{
+			Tag:                 "G",
+			Kind:                "region",
+			Members:             []string{"A", "B"},
+			IntervalSec:         60,
+			TimeoutMs:           5000,
+			AutoFailback:        true,
+			RecoverSuccessTimes: 1,
+			ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+		}},
+	}
+	mock.setProxy("G", "Selector", "A")
+	mock.setDelay("A", 20)
+	mock.setDelay("B", 20)
+	ctrl.Apply(ctx, spec, "sha-resume-probe-timeout", clashAPIInfo{Listen: server.URL}, false)
+	for ctrl.StatusSnapshot().Groups[0].ActualNow != "A" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initial reconcile timed out")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	mock.setProxy("G", "Selector", "B")
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
+		t.Fatalf("expected manual_override, got %s", got)
+	}
+
+	slowProbe.Store(true)
+	reqCtx, closeReq := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer closeReq()
+	req := httptest.NewRequest(http.MethodPost, "/v1/fallback/resume", strings.NewReader(`{"group":"G"}`)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	srv := &Server{supervisor: &Supervisor{fallback: ctrl}}
+	srv.handleFallbackResume(rec, req)
+
+	if !sawProbe.Load() {
+		t.Fatal("expected in-flight probe on A to start")
+	}
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected HTTP 504 on probe timeout, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	st := ctrl.StatusSnapshot().Groups[0]
+	if st.Mode != fallbackModeManualOverride || st.LastReason != "manual_override" {
+		t.Fatalf("failed Resume must preserve manual_override, got mode=%s reason=%s", st.Mode, st.LastReason)
+	}
+
+	// Next periodic evaluation must respect preserved manual_override and NOT failback to A.
+	slowProbe.Store(false)
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if got := mock.getNow("G"); got != "B" {
+		t.Fatalf("failed Resume caused later automatic failback to %q", got)
+	}
+	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
+		t.Fatalf("expected manual_override preserved after periodic eval, got %s", got)
+	}
+
+	// A subsequent healthy Resume must succeed and switch back to A.
+	n, err := ctrl.Resume(ctx, "G")
+	if err != nil || n != 1 || mock.getNow("G") != "A" {
+		t.Fatalf("subsequent Resume failed: n=%d err=%v selector=%s", n, err, mock.getNow("G"))
+	}
+}
+
+func TestFallbackResumePreservesManualOverrideOnSnapshotTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mock := &mockClashServer{
+		proxies:    map[string]clashProxyEntry{},
+		delays:     map[string]int{},
+		delayCalls: map[string]int{},
+	}
+	var slowSnap atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slowSnap.Load() && r.URL.Path == "/proxies" {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(4 * time.Second):
+			}
+		}
+		mock.handle(w, r)
+	}))
+	defer server.Close()
+
+	ctrl := NewFallbackController(nil)
+	defer ctrl.Stop()
+
+	base := time.Now()
+	var ticks atomic.Int64
+	ctrl.clock = func() time.Time { return base.Add(time.Duration(ticks.Load()) * time.Second) }
+
+	spec := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{{
+			Tag:                 "G",
+			Kind:                "region",
+			Members:             []string{"A", "B"},
+			IntervalSec:         60,
+			TimeoutMs:           5000,
+			AutoFailback:        true,
+			RecoverSuccessTimes: 1,
+			ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+		}},
+	}
+	mock.setProxy("G", "Selector", "A")
+	mock.setDelay("A", 20)
+	mock.setDelay("B", 20)
+	ctrl.Apply(ctx, spec, "sha-resume-snap-timeout", clashAPIInfo{Listen: server.URL}, false)
+	for ctrl.StatusSnapshot().Groups[0].ActualNow != "A" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initial reconcile timed out")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	mock.setProxy("G", "Selector", "B")
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
+		t.Fatalf("expected manual_override, got %s", got)
+	}
+
+	slowSnap.Store(true)
+	reqCtx, closeReq := context.WithTimeout(ctx, 5*time.Second)
+	defer closeReq()
+	n, err := ctrl.Resume(reqCtx, "G")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected inner snapshot DeadlineExceeded error, got n=%d err=%v", n, err)
+	}
+	if reqCtx.Err() != nil {
+		t.Fatalf("expected inner 3s snapshot timeout before outer 5s deadline, outer err=%v", reqCtx.Err())
+	}
+	if n != 0 {
+		t.Fatalf("expected resumed=0 on snapshot timeout, got %d", n)
+	}
+	st := ctrl.StatusSnapshot().Groups[0]
+	if st.Mode != fallbackModeManualOverride || st.LastReason != "manual_override" {
+		t.Fatalf("snapshot timeout must preserve manual_override, got mode=%s reason=%s", st.Mode, st.LastReason)
+	}
+}
+
+func TestFallbackResumePreservesManualOverrideOnSelectFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	mock := &mockClashServer{
+		proxies:    map[string]clashProxyEntry{},
+		delays:     map[string]int{},
+		delayCalls: map[string]int{},
+	}
+	var failSelect atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failSelect.Load() && r.Method == http.MethodPut && r.URL.Path == "/proxies/G" {
+			http.Error(w, "selector write failed", http.StatusInternalServerError)
+			return
+		}
+		mock.handle(w, r)
+	}))
+	defer server.Close()
+
+	ctrl := NewFallbackController(nil)
+	defer ctrl.Stop()
+
+	base := time.Now()
+	var ticks atomic.Int64
+	ctrl.clock = func() time.Time { return base.Add(time.Duration(ticks.Load()) * time.Second) }
+
+	spec := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{{
+			Tag:                 "G",
+			Kind:                "region",
+			Members:             []string{"A", "B"},
+			IntervalSec:         60,
+			AutoFailback:        true,
+			RecoverSuccessTimes: 1,
+			ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+		}},
+	}
+	mock.setProxy("G", "Selector", "A")
+	mock.setDelay("A", 20)
+	mock.setDelay("B", 20)
+	ctrl.Apply(ctx, spec, "sha-resume-select-fail", clashAPIInfo{Listen: server.URL}, false)
+	for ctrl.StatusSnapshot().Groups[0].ActualNow != "A" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initial reconcile timed out")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	mock.setProxy("G", "Selector", "B")
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
+		t.Fatalf("expected manual_override, got %s", got)
+	}
+
+	failSelect.Store(true)
+	n, err := ctrl.Resume(ctx, "G")
+	if err == nil || n != 0 {
+		t.Fatalf("expected Resume to fail on PUT error, got n=%d err=%v", n, err)
+	}
+	st := ctrl.StatusSnapshot().Groups[0]
+	if st.Mode != fallbackModeManualOverride || st.LastReason != "manual_override" {
+		t.Fatalf("select failure must preserve manual_override, got mode=%s reason=%s", st.Mode, st.LastReason)
+	}
+}
+
+func TestFallbackStalePeriodicSnapshotDoesNotRevertResume(t *testing.T) {
+	runStaleCase := func(t *testing.T, forceAll bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		mock := &mockClashServer{
+			proxies:    map[string]clashProxyEntry{},
+			delays:     map[string]int{},
+			delayCalls: map[string]int{},
+		}
+		var holdNext atomic.Bool
+		captured := make(chan struct{})
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/proxies" && holdNext.CompareAndSwap(true, false) {
+				mock.mu.Lock()
+				snap := make(map[string]clashProxyEntry, len(mock.proxies))
+				for k, v := range mock.proxies {
+					snap[k] = v
+				}
+				mock.mu.Unlock()
+				close(captured)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_ = json.NewEncoder(w).Encode(clashProxiesResp{Proxies: snap})
+				return
+			}
+			mock.handle(w, r)
+		}))
+		defer server.Close()
+
+		ctrl := NewFallbackController(nil)
+		defer ctrl.Stop()
+
+		base := time.Now()
+		var ticks atomic.Int64
+		ctrl.clock = func() time.Time { return base.Add(time.Duration(ticks.Load()) * time.Second) }
+
+		spec := &fallbackspec.Spec{
+			Version: 1,
+			Groups: []fallbackspec.GroupSpec{{
+				Tag:                 "G",
+				Kind:                "region",
+				Members:             []string{"A", "B"},
+				IntervalSec:         60,
+				AutoFailback:        true,
+				RecoverSuccessTimes: 1,
+				ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+			}},
+		}
+		mock.setProxy("G", "Selector", "A")
+		mock.setDelay("A", 20)
+		mock.setDelay("B", 20)
+		ctrl.Apply(ctx, spec, "sha-stale-snap", clashAPIInfo{Listen: server.URL}, false)
+		for ctrl.StatusSnapshot().Groups[0].ActualNow != "A" {
+			select {
+			case <-ctx.Done():
+				t.Fatal("initial reconcile timed out")
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		mock.setProxy("G", "Selector", "B")
+		ticks.Add(61)
+		ctrl.runOnce(ctx, false)
+		if got := ctrl.StatusSnapshot().Groups[0].Mode; got != fallbackModeManualOverride {
+			t.Fatalf("expected manual_override, got %s", got)
+		}
+
+		holdNext.Store(true)
+		ticks.Add(61)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ctrl.runOnce(ctx, forceAll)
+		}()
+
+		select {
+		case <-captured:
+		case <-ctx.Done():
+			t.Fatal("periodic snapshot not captured")
+		}
+
+		n, err := ctrl.Resume(ctx, "G")
+		if err != nil || n != 1 || mock.getNow("G") != "A" {
+			close(release)
+			t.Fatalf("Resume failed: n=%d err=%v selector=%s", n, err, mock.getNow("G"))
+		}
+		close(release)
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("periodic runOnce did not return")
+		}
+
+		st := ctrl.StatusSnapshot().Groups[0]
+		if st.Mode == fallbackModeManualOverride || st.ExpectedNow != "A" || st.ActualNow != "A" || mock.getNow("G") != "A" {
+			t.Fatalf("stale periodic snapshot corrupted Resume result: mode=%s expected=%s actual=%s selector=%s",
+				st.Mode, st.ExpectedNow, st.ActualNow, mock.getNow("G"))
+		}
+	}
+
+	t.Run("scheduled_inflight_snapshot_vs_resume", func(t *testing.T) {
+		runStaleCase(t, false)
+	})
+
+	t.Run("forced_inflight_snapshot_vs_resume", func(t *testing.T) {
+		runStaleCase(t, true)
+	})
+
+	t.Run("cross_layer_parent_refreshes_after_child_layer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		mock := &mockClashServer{
+			proxies:    map[string]clashProxyEntry{},
+			delays:     map[string]int{},
+			delayCalls: map[string]int{},
+		}
+		var holdChildProbe atomic.Bool
+		childProbing := make(chan struct{})
+		releaseChild := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/proxies/c1/delay" && holdChildProbe.CompareAndSwap(true, false) {
+				close(childProbing)
+				select {
+				case <-releaseChild:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			mock.handle(w, r)
+		}))
+		defer server.Close()
+
+		ctrl := NewFallbackController(nil)
+		defer ctrl.Stop()
+
+		base := time.Now()
+		var ticks atomic.Int64
+		ctrl.clock = func() time.Time { return base.Add(time.Duration(ticks.Load()) * time.Second) }
+
+		spec := &fallbackspec.Spec{
+			Version: 1,
+			Groups: []fallbackspec.GroupSpec{
+				{Tag: "C", Kind: "region", Members: []string{"c1", "c2"}, IntervalSec: 60, AutoFailback: true, RecoverSuccessTimes: 1},
+				{Tag: "P", Kind: "business", Members: []string{"C", "D"}, IntervalSec: 60, AutoFailback: true, RecoverSuccessTimes: 1, ManualOverrideMode: fallbackspec.ManualOverrideRescue},
+			},
+		}
+		mock.setProxy("C", "Selector", "c1")
+		mock.setProxy("P", "Selector", "C")
+		mock.setDelay("c1", 20)
+		mock.setDelay("c2", 20)
+		mock.setDelay("D", 20)
+		ctrl.Apply(ctx, spec, "sha-cross-layer-stale", clashAPIInfo{Listen: server.URL}, false)
+		for {
+			groups := ctrl.StatusSnapshot().Groups
+			if len(groups) == 2 && groups[0].ActualNow == "c1" && groups[1].ActualNow == "C" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("initial reconcile timed out")
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		// Put parent group P into manual_override on D.
+		mock.setProxy("P", "Selector", "D")
+		ticks.Add(61)
+		ctrl.runOnce(ctx, false)
+		var pMode string
+		for _, g := range ctrl.StatusSnapshot().Groups {
+			if g.Tag == "P" {
+				pMode = g.Mode
+			}
+		}
+		if pMode != fallbackModeManualOverride {
+			t.Fatalf("expected P in manual_override, got %s", pMode)
+		}
+
+		// Start a forced periodic run: initial /proxies sees P->D, then Layer 0 pauses in C's probe.
+		holdChildProbe.Store(true)
+		ticks.Add(61)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ctrl.runOnce(ctx, true)
+		}()
+
+		select {
+		case <-childProbing:
+		case <-ctx.Done():
+			t.Fatal("child layer probe did not start")
+		}
+
+		// While Layer 0 is busy, Resume parent group P back to C.
+		n, err := ctrl.Resume(ctx, "P")
+		if err != nil || n != 1 || mock.getNow("P") != "C" {
+			close(releaseChild)
+			t.Fatalf("Resume(P) failed: n=%d err=%v selector=%s", n, err, mock.getNow("P"))
+		}
+		close(releaseChild)
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("cross-layer runOnce did not return")
+		}
+
+		for _, g := range ctrl.StatusSnapshot().Groups {
+			if g.Tag == "P" {
+				if g.Mode == fallbackModeManualOverride || g.ExpectedNow != "C" || g.ActualNow != "C" || mock.getNow("P") != "C" {
+					t.Fatalf("cross-layer stale snapshot corrupted P after Resume: mode=%s expected=%s actual=%s selector=%s",
+						g.Mode, g.ExpectedNow, g.ActualNow, mock.getNow("P"))
+				}
+			}
+		}
+	})
+}

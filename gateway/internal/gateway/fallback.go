@@ -200,6 +200,7 @@ type fallbackGroupState struct {
 	lastReason              string
 	nextProbeAt             time.Time
 	degradedLogged          bool
+	stateSeq                uint64
 }
 
 type fallbackGeneration struct {
@@ -223,6 +224,42 @@ func (st *fallbackGroupState) resetTracking() {
 	st.primaryRecoverSuccesses = 0
 	clear(st.recoverSuccesses)
 	clear(st.lastSampleSeq)
+}
+
+func (st *fallbackGroupState) cloneState() *fallbackGroupState {
+	cp := *st
+	cp.evalSem = nil
+	if st.recoverSuccesses != nil {
+		cp.recoverSuccesses = make(map[string]int, len(st.recoverSuccesses))
+		for k, v := range st.recoverSuccesses {
+			cp.recoverSuccesses[k] = v
+		}
+	}
+	if st.lastSampleSeq != nil {
+		cp.lastSampleSeq = make(map[string]uint64, len(st.lastSampleSeq))
+		for k, v := range st.lastSampleSeq {
+			cp.lastSampleSeq[k] = v
+		}
+	}
+	return &cp
+}
+
+func (st *fallbackGroupState) commitFrom(src *fallbackGroupState) {
+	st.mode = src.mode
+	st.expectedNow = src.expectedNow
+	st.actualNow = src.actualNow
+	st.activeIndex = src.activeIndex
+	st.consecutiveFailures = src.consecutiveFailures
+	st.primaryRecoverSuccesses = src.primaryRecoverSuccesses
+	st.recoverSuccesses = src.recoverSuccesses
+	st.lastSampleSeq = src.lastSampleSeq
+	st.lastProbeAt = src.lastProbeAt
+	st.lastProbeLatencyMS = src.lastProbeLatencyMS
+	st.lastSwitchAt = src.lastSwitchAt
+	st.lastReason = src.lastReason
+	st.nextProbeAt = src.nextProbeAt
+	st.degradedLogged = src.degradedLogged
+	st.stateSeq++
 }
 
 func (st *fallbackGroupState) consumeSample(member string, seq uint64) bool {
@@ -637,14 +674,24 @@ func (c *FallbackController) resumeSingleGroup(evalCtx context.Context, gen *fal
 		return false, err
 	}
 
-	// Fetch proxies before clearing manual_override so a cancelled/timed-out snapshot request
-	// never leaves the group silently detached from manual mode.
+	c.mu.Lock()
+	if !explicit && st.mode != fallbackModeManualOverride {
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.mu.Unlock()
+
+	// Fetch proxies before staging or clearing manual_override so a failed or timed-out
+	// snapshot request propagates the error and leaves manual_override intact.
 	proxies, fetchErr := c.fetchProxiesForGen(evalCtx, gen)
 	if gen.ctx.Err() != nil {
 		return false, context.Canceled
 	}
 	if err := evalCtx.Err(); err != nil {
 		return false, err
+	}
+	if fetchErr != nil {
+		return false, fetchErr
 	}
 
 	now := c.clock()
@@ -653,32 +700,43 @@ func (c *FallbackController) resumeSingleGroup(evalCtx context.Context, gen *fal
 		c.mu.Unlock()
 		return false, nil
 	}
-	st.mode = fallbackModeAuto
-	if st.expectedNow != st.primary {
-		st.mode = fallbackModeFailover
-	}
-	st.resetTracking()
-	st.lastSwitchAt = time.Time{} // allow immediate failback on resume
-	st.lastReason = "manual_resumed"
-	st.nextProbeAt = now
+	staged := st.cloneState()
 	c.mu.Unlock()
 
-	if fetchErr != nil {
-		c.mu.Lock()
-		if gen.ctx.Err() == nil {
-			st.nextProbeAt = c.clock().Add(st.interval)
-		}
-		c.mu.Unlock()
-		return true, nil
+	staged.mode = fallbackModeAuto
+	if staged.expectedNow != staged.primary {
+		staged.mode = fallbackModeFailover
 	}
+	staged.resetTracking()
+	staged.lastSwitchAt = time.Time{} // allow immediate failback on resume
+	staged.lastReason = "manual_resumed"
+	staged.nextProbeAt = now
 
-	c.evaluateGroupHeld(evalCtx, gen, proxies, st)
+	switched, evalErr := c.evaluateGroupHeld(evalCtx, gen, proxies, staged)
+	if switched {
+		if gen.ctx.Err() == nil {
+			c.mu.Lock()
+			staged.nextProbeAt = c.clock().Add(st.interval)
+			st.commitFrom(staged)
+			c.mu.Unlock()
+			return true, nil
+		}
+		return false, context.Canceled
+	}
 	if gen.ctx.Err() != nil {
 		return false, context.Canceled
 	}
 	if err := evalCtx.Err(); err != nil {
 		return false, err
 	}
+	if evalErr != nil {
+		return false, evalErr
+	}
+
+	c.mu.Lock()
+	staged.nextProbeAt = c.clock().Add(st.interval)
+	st.commitFrom(staged)
+	c.mu.Unlock()
 	return true, nil
 }
 
@@ -849,6 +907,7 @@ func (c *FallbackController) reconcileInitialGroupHeld(
 						st.activeIndex = selectedIdx
 						st.lastSwitchAt = c.clock()
 						st.lastReason = "startup_primary_unhealthy"
+						st.stateSeq++
 						c.mu.Unlock()
 						if c.logs != nil {
 							c.logs.Append("failover", "warn", fmt.Sprintf("fallback group %q primary %q unhealthy at startup; switched to %q", tag, primary, selected))
@@ -871,6 +930,7 @@ func (c *FallbackController) reconcileInitialGroupHeld(
 		st.activeIndex = 0
 		st.mode = fallbackModeAuto
 		st.lastReason = "reconciled_new_config"
+		st.stateSeq++
 		c.mu.Unlock()
 		return
 	}
@@ -896,6 +956,7 @@ func (c *FallbackController) reconcileInitialGroupHeld(
 		st.mode = fallbackModeAuto
 		st.lastReason = "reconciled_primary"
 	}
+	st.stateSeq++
 	c.mu.Unlock()
 }
 
@@ -931,6 +992,7 @@ func (c *FallbackController) runOnceForGen(ctx context.Context, gen *fallbackGen
 	now := c.clock()
 	c.mu.Lock()
 	dueSet := make(map[string]bool, len(gen.orderedTags))
+	preSnapSeq := make(map[string]uint64, len(gen.orderedTags))
 	dueCount := 0
 	for _, tag := range gen.orderedTags {
 		st := gen.groups[tag]
@@ -939,6 +1001,7 @@ func (c *FallbackController) runOnceForGen(ctx context.Context, gen *fallbackGen
 		}
 		if forceAll || !st.nextProbeAt.After(now) {
 			dueSet[tag] = true
+			preSnapSeq[tag] = st.stateSeq
 			dueCount++
 		}
 	}
@@ -953,19 +1016,59 @@ func (c *FallbackController) runOnceForGen(ctx context.Context, gen *fallbackGen
 		if ctx.Err() != nil || gen.ctx.Err() != nil {
 			return
 		}
-		// Clash API temporarily unreachable (e.g. during reload); reschedule only evaluated tags without mutating state.
+		// Clash API temporarily unreachable (e.g. during reload); reschedule only unchanged due tags without mutating state.
+		reschedNow := c.clock()
 		c.mu.Lock()
 		for tag := range dueSet {
-			if st := gen.groups[tag]; st != nil {
-				st.nextProbeAt = c.clock().Add(st.interval)
+			if st := gen.groups[tag]; st != nil && st.stateSeq == preSnapSeq[tag] && (forceAll || !st.nextProbeAt.After(reschedNow)) {
+				st.nextProbeAt = reschedNow.Add(st.interval)
 			}
 		}
 		c.mu.Unlock()
 		return
 	}
 
+	evalOne := func(st *fallbackGroupState, priorLayerRan bool) {
+		if err := acquireGroupEval(ctx, st); err != nil {
+			return
+		}
+		defer releaseGroupEval(st)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
+
+		c.mu.Lock()
+		tag := st.spec.Tag
+		curSeq := st.stateSeq
+		nextDue := st.nextProbeAt
+		c.mu.Unlock()
+
+		// If Resume (or another concurrent evaluation) already updated and rescheduled this group
+		// into the future, skip this stale periodic work item.
+		if !forceAll && c.clock().Before(nextDue) {
+			return
+		}
+
+		groupProxies := proxies
+		if curSeq != preSnapSeq[tag] || priorLayerRan {
+			freshProxies, fetchErr := c.fetchProxiesForGen(ctx, gen)
+			if fetchErr != nil {
+				if ctx.Err() == nil && gen.ctx.Err() == nil {
+					c.mu.Lock()
+					st.nextProbeAt = c.clock().Add(st.interval)
+					c.mu.Unlock()
+				}
+				return
+			}
+			groupProxies = freshProxies
+		}
+
+		_, _ = c.evaluateGroupHeld(ctx, gen, groupProxies, st)
+	}
+
 	// Evaluate layer by layer so parent groups observe fresh child aggregate health,
 	// while independent groups in the same layer run concurrently without head-of-line blocking.
+	priorLayerRan := false
 	for _, layer := range gen.layers {
 		if ctx.Err() != nil || gen.ctx.Err() != nil {
 			return
@@ -982,32 +1085,32 @@ func (c *FallbackController) runOnceForGen(ctx context.Context, gen *fallbackGen
 			continue
 		}
 		if len(layerTargets) == 1 {
-			st := layerTargets[0]
-			if err := acquireGroupEval(ctx, st); err == nil {
-				c.evaluateGroupHeld(ctx, gen, proxies, st)
-				releaseGroupEval(st)
-			}
+			evalOne(layerTargets[0], priorLayerRan)
+			priorLayerRan = true
 			continue
 		}
 		var wg sync.WaitGroup
 		for _, st := range layerTargets {
 			wg.Add(1)
-			go func(target *fallbackGroupState) {
+			go func(target *fallbackGroupState, needFresh bool) {
 				defer wg.Done()
-				if err := acquireGroupEval(ctx, target); err != nil {
-					return
-				}
-				defer releaseGroupEval(target)
-				c.evaluateGroupHeld(ctx, gen, proxies, target)
-			}(st)
+				evalOne(target, needFresh)
+			}(st, priorLayerRan)
 		}
 		wg.Wait()
+		priorLayerRan = true
 	}
 }
 
-func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbackGeneration, proxies map[string]clashProxyEntry, st *fallbackGroupState) {
-	if ctx.Err() != nil || gen == nil || gen.ctx.Err() != nil || st == nil {
-		return
+func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbackGeneration, proxies map[string]clashProxyEntry, st *fallbackGroupState) (bool, error) {
+	if gen == nil || gen.ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if st == nil {
+		return false, nil
 	}
 	c.mu.Lock()
 	spec := st.spec
@@ -1019,17 +1122,18 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 	tag := spec.Tag
 	now := c.clock()
 	defer func() {
-		if gen.ctx.Err() != nil {
+		if gen.ctx.Err() != nil || ctx.Err() != nil {
 			return
 		}
 		c.mu.Lock()
 		st.nextProbeAt = c.clock().Add(st.interval)
+		st.stateSeq++
 		c.mu.Unlock()
 	}()
 
 	entry, exists := proxies[tag]
 	if !exists {
-		return
+		return false, nil
 	}
 	actualNow := entry.Now
 
@@ -1041,6 +1145,10 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 				if c.logs != nil {
 					c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q strict mode restored %q", tag, expectedNow))
 				}
+			} else if gen.ctx.Err() != nil {
+				return false, context.Canceled
+			} else if ctx.Err() != nil {
+				return false, ctx.Err()
 			}
 		} else {
 			c.mu.Lock()
@@ -1071,8 +1179,11 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 	// Single-member or empty boundary: probe for observability, never thrash.
 	if len(spec.Members) <= 1 {
 		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
-		if ctx.Err() != nil || gen.ctx.Err() != nil {
-			return
+		if gen.ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		c.mu.Lock()
 		st.lastProbeAt = now
@@ -1097,14 +1208,17 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			}
 		}
 		c.mu.Unlock()
-		return
+		return false, nil
 	}
 
 	switch mode {
 	case fallbackModeAuto:
 		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, primary, spec)
-		if ctx.Err() != nil || gen.ctx.Err() != nil {
-			return
+		if gen.ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		c.mu.Lock()
 		st.lastProbeAt = now
@@ -1115,11 +1229,11 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			st.degradedLogged = false
 			st.lastReason = "primary_healthy"
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		if !st.consumeSample(primary, seq) {
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		st.consecutiveFailures++
 		fails := st.consecutiveFailures
@@ -1128,19 +1242,22 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 		if fails == 1 && len(spec.Members) > 1 {
 			// Pre-warm next candidate cache on first primary failure.
 			_, _, _, _ = c.probeMember(ctx, gen, proxies, spec.Members[1], spec)
-			if ctx.Err() != nil || gen.ctx.Err() != nil {
-				return
+			if gen.ctx.Err() != nil {
+				return false, context.Canceled
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
 		}
 		if fails < spec.MaxFailedTimes {
 			c.mu.Lock()
 			st.lastReason = fmt.Sprintf("primary_probe_failed_%d_of_%d", fails, spec.MaxFailedTimes)
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 
 		// Failover immediately (never blocked by switch_cooldown).
-		c.failoverToNextHealthy(ctx, gen, proxies, st, primary, "primary_failed")
+		return c.failoverToNextHealthy(ctx, gen, proxies, st, primary, "primary_failed")
 
 	case fallbackModeFailover:
 		// 1. Check debounced priority failback across all higher-priority candidates (0..curIdx-1)
@@ -1153,8 +1270,11 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			for idx := 0; idx < curIdx; idx++ {
 				cand := spec.Members[idx]
 				cHealthy, cDelay, cSeq, _ := c.probeMember(ctx, gen, proxies, cand, spec)
-				if ctx.Err() != nil || gen.ctx.Err() != nil {
-					return
+				if gen.ctx.Err() != nil {
+					return false, context.Canceled
+				}
+				if err := ctx.Err(); err != nil {
+					return false, err
 				}
 				c.mu.Lock()
 				if st.recoverSuccesses == nil {
@@ -1174,42 +1294,53 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 				c.mu.Unlock()
 
 				if cHealthy && recCount >= spec.RecoverSuccessTimes && cooldownOK {
-					if err := c.selectMember(ctx, gen, tag, cand); err == nil {
-						newMode := fallbackModeFailover
-						reason := "higher_priority_backup_recovered"
-						if idx == 0 {
-							newMode = fallbackModeAuto
-							reason = "primary_recovered"
+					selErr := c.selectMember(ctx, gen, tag, cand)
+					if selErr != nil {
+						if gen.ctx.Err() != nil {
+							return false, context.Canceled
 						}
-						c.mu.Lock()
-						st.mode = newMode
-						st.expectedNow = cand
-						st.actualNow = cand
-						st.activeIndex = idx
-						st.resetTracking()
-						st.lastProbeAt = now
-						st.lastProbeLatencyMS = cDelay
-						st.lastSwitchAt = now
-						st.degradedLogged = false
-						st.lastReason = reason
-						c.mu.Unlock()
-						if c.logs != nil {
-							if idx == 0 {
-								c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q recovered to primary %q (latency=%dms)", tag, cand, cDelay))
-							} else {
-								c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q recovered to higher-priority backup %q (latency=%dms)", tag, cand, cDelay))
-							}
+						if err := ctx.Err(); err != nil {
+							return false, err
 						}
-						return
+						return false, selErr
 					}
+					newMode := fallbackModeFailover
+					reason := "higher_priority_backup_recovered"
+					if idx == 0 {
+						newMode = fallbackModeAuto
+						reason = "primary_recovered"
+					}
+					c.mu.Lock()
+					st.mode = newMode
+					st.expectedNow = cand
+					st.actualNow = cand
+					st.activeIndex = idx
+					st.resetTracking()
+					st.lastProbeAt = now
+					st.lastProbeLatencyMS = cDelay
+					st.lastSwitchAt = now
+					st.degradedLogged = false
+					st.lastReason = reason
+					c.mu.Unlock()
+					if c.logs != nil {
+						if idx == 0 {
+							c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q recovered to primary %q (latency=%dms)", tag, cand, cDelay))
+						} else {
+							c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q recovered to higher-priority backup %q (latency=%dms)", tag, cand, cDelay))
+						}
+					}
+					return true, nil
 				}
 			}
 		}
 
 		// 2. Check current active backup health.
 		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
-		if ctx.Err() != nil || gen.ctx.Err() != nil {
-			return
+		if gen.ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		c.mu.Lock()
 		st.lastProbeAt = now
@@ -1218,25 +1349,29 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			st.consumeSample(target, seq)
 			st.consecutiveFailures = 0
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		if !st.consumeSample(target, seq) {
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		st.consecutiveFailures++
 		fails := st.consecutiveFailures
 		c.mu.Unlock()
 
 		if fails >= spec.MaxFailedTimes {
-			c.failoverToNextHealthy(ctx, gen, proxies, st, target, "backup_failed")
+			return c.failoverToNextHealthy(ctx, gen, proxies, st, target, "backup_failed")
 		}
+		return false, nil
 
 	case fallbackModeManualOverride:
 		// Rescue mode: do not auto-failback, but continue monitoring overridden target.
 		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
-		if ctx.Err() != nil || gen.ctx.Err() != nil {
-			return
+		if gen.ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		c.mu.Lock()
 		st.lastProbeAt = now
@@ -1245,32 +1380,42 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			st.consumeSample(target, seq)
 			st.consecutiveFailures = 0
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		if !st.consumeSample(target, seq) {
 			c.mu.Unlock()
-			return
+			return false, nil
 		}
 		st.consecutiveFailures++
 		fails := st.consecutiveFailures
 		c.mu.Unlock()
 
 		if fails >= spec.MaxFailedTimes {
-			c.failoverToNextHealthy(ctx, gen, proxies, st, target, "manual_override_rescue")
+			return c.failoverToNextHealthy(ctx, gen, proxies, st, target, "manual_override_rescue")
 		}
+		return false, nil
 
 	case fallbackModeDegraded:
 		// All members were unhealthy; scan in priority order and recover to first healthy member.
 		for idx, member := range spec.Members {
 			healthy, delay, _, _ := c.probeMember(ctx, gen, proxies, member, spec)
-			if ctx.Err() != nil || gen.ctx.Err() != nil {
-				return
+			if gen.ctx.Err() != nil {
+				return false, context.Canceled
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
 			if !healthy {
 				continue
 			}
-			if err := c.selectMember(ctx, gen, tag, member); err != nil {
-				return
+			if selErr := c.selectMember(ctx, gen, tag, member); selErr != nil {
+				if gen.ctx.Err() != nil {
+					return false, context.Canceled
+				}
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				return false, selErr
 			}
 			newMode := fallbackModeFailover
 			reason := "recovered_to_backup"
@@ -1293,14 +1438,16 @@ func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbac
 			if c.logs != nil {
 				c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q recovered from degraded -> %q (latency=%dms)", tag, member, delay))
 			}
-			return
+			return true, nil
 		}
 		c.mu.Lock()
 		st.lastProbeAt = now
 		st.lastProbeLatencyMS = 0
 		st.lastReason = "all_members_unhealthy"
 		c.mu.Unlock()
+		return false, nil
 	}
+	return false, nil
 }
 
 func (c *FallbackController) failoverToNextHealthy(
@@ -1309,7 +1456,7 @@ func (c *FallbackController) failoverToNextHealthy(
 	proxies map[string]clashProxyEntry,
 	st *fallbackGroupState,
 	failedMember, reason string,
-) {
+) (bool, error) {
 	spec := st.spec
 	now := c.clock()
 	for idx, cand := range spec.Members {
@@ -1317,8 +1464,11 @@ func (c *FallbackController) failoverToNextHealthy(
 			continue
 		}
 		healthy, delay, _, _ := c.probeMember(ctx, gen, proxies, cand, spec)
-		if ctx.Err() != nil || gen.ctx.Err() != nil {
-			return
+		if gen.ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		if !healthy {
 			continue
@@ -1327,7 +1477,13 @@ func (c *FallbackController) failoverToNextHealthy(
 			if c.logs != nil && ctx.Err() == nil && gen.ctx.Err() == nil {
 				c.logs.Append("failover", "error", fmt.Sprintf("fallback group %q failed to switch to %q: %v", spec.Tag, cand, err))
 			}
-			return
+			if gen.ctx.Err() != nil {
+				return false, context.Canceled
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			return false, err
 		}
 		newMode := fallbackModeFailover
 		if idx == 0 {
@@ -1347,11 +1503,14 @@ func (c *FallbackController) failoverToNextHealthy(
 		if c.logs != nil {
 			c.logs.Append("failover", "warn", fmt.Sprintf("fallback group %q switched %q -> %q (reason=%s, latency=%dms)", spec.Tag, failedMember, cand, reason, delay))
 		}
-		return
+		return true, nil
 	}
 
-	if ctx.Err() != nil || gen.ctx.Err() != nil {
-		return
+	if gen.ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	c.mu.Lock()
 	st.mode = fallbackModeDegraded
@@ -1362,6 +1521,7 @@ func (c *FallbackController) failoverToNextHealthy(
 	if shouldLog && c.logs != nil {
 		c.logs.Append("failover", "warn", fmt.Sprintf("fallback group %q entered degraded state: all %d members unhealthy", spec.Tag, len(spec.Members)))
 	}
+	return false, nil
 }
 
 func isBuiltInAlwaysHealthy(tag string) bool {
