@@ -197,7 +197,7 @@ func (s *Spec) TopologicalOrder() ([]int, error) {
 		}
 		state[i] = visiting
 		for _, member := range s.Groups[i].Members {
-			if childIdx, ok := idxByTag[member]; ok && childIdx != i {
+			if childIdx, ok := idxByTag[member]; ok {
 				if err := visit(childIdx); err != nil {
 					return err
 				}

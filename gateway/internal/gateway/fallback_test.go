@@ -1793,8 +1793,13 @@ func TestHandleFallbackResumeStrictValidation(t *testing.T) {
 		return res.StatusCode
 	}
 
-	// Strict validation: unknown fields, trailing JSON, non-string/null/blank group -> 400.
+	// Strict validation: top-level null/non-object, unknown fields, trailing JSON, non-string/null/blank group -> 400.
 	for _, bad := range []string{
+		`null`,
+		`  null  `,
+		`[]`,
+		`123`,
+		`"us-group"`,
 		`{"gruop":"us-group"}`,
 		`{"group":42}`,
 		`{"group":null}`,
@@ -1812,10 +1817,193 @@ func TestHandleFallbackResumeStrictValidation(t *testing.T) {
 	}
 
 	// Valid empty body and {} -> 200.
-	for _, okBody := range []string{"", "{}"} {
+	for _, okBody := range []string{"", "   ", "{}"} {
 		if code := postRaw(okBody); code != http.StatusOK {
 			t.Errorf("POST /v1/fallback/resume %q: got %d, want 200", okBody, code)
 		}
+	}
+}
+
+func TestHandleFallbackResumeRejectsTopLevelNullAndPreservesManualOverride(t *testing.T) {
+	_, sup, udsClient, token, _ := startTestEnv(t, true)
+
+	mockClash := newMockClashServer(t, "")
+	mockClash.setProxy("A", "Selector", "a1")
+	mockClash.setProxy("B", "Selector", "b1")
+	mockClash.setProxy("a1", "Trojan", "")
+	mockClash.setProxy("a2", "Trojan", "")
+	mockClash.setProxy("b1", "Trojan", "")
+	mockClash.setProxy("b2", "Trojan", "")
+	mockClash.setDelay("a1", 25)
+	mockClash.setDelay("a2", 40)
+	mockClash.setDelay("b1", 25)
+	mockClash.setDelay("b2", 40)
+
+	cfg := `{"outbounds":[{"type":"selector","tag":"A","outbounds":["a1","a2"],"default":"a1"},{"type":"selector","tag":"B","outbounds":["b1","b2"],"default":"b1"},{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":"` + mockClash.srv.URL + `"}}}`
+	resp, r1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": cfg,
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups": []map[string]any{
+				{"tag": "A", "kind": "region", "members": []string{"a1", "a2"}, "interval_sec": 60, "auto_failback": true, "recover_success_times": 1},
+				{"tag": "B", "kind": "region", "members": []string{"b1", "b2"}, "interval_sec": 60, "auto_failback": true, "recover_success_times": 1},
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || r1["ok"] != true {
+		t.Fatalf("apply failed (%d): %v", resp.StatusCode, r1)
+	}
+
+	waitForCondition(t, 2*time.Second, "initial fallback reconcile for A and B", func() bool {
+		snap := sup.FallbackStatus()
+		return snap.Enabled && len(snap.Groups) == 2 &&
+			snap.Groups[0].LastReason != "initialized" &&
+			snap.Groups[1].LastReason != "initialized"
+	})
+
+	groupModes := func() map[string]string {
+		snap := sup.FallbackStatus()
+		out := make(map[string]string, len(snap.Groups))
+		for _, g := range snap.Groups {
+			out[g.Tag] = g.Mode
+		}
+		return out
+	}
+
+	setBothManual := func() {
+		mockClash.setProxy("A", "Selector", "a2")
+		mockClash.setProxy("B", "Selector", "b2")
+		sup.fallback.runOnce(context.Background(), true)
+		modes := groupModes()
+		if modes["A"] != fallbackModeManualOverride || modes["B"] != fallbackModeManualOverride {
+			t.Fatalf("expected A and B in manual_override, got %v", modes)
+		}
+	}
+
+	postResume := func(rawBody string) (int, map[string]any) {
+		req, err := http.NewRequest(http.MethodPost, "http://unix/v1/fallback/resume", strings.NewReader(rawBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := udsClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		return res.StatusCode, body
+	}
+
+	setBothManual()
+
+	// Top-level null, non-object JSON, and {"group":null} must return 400 and leave both groups untouched.
+	for _, bad := range []string{`null`, `  null  `, `[]`, `123`, `"A"`, `{"group":null}`} {
+		code, _ := postResume(bad)
+		if code != http.StatusBadRequest {
+			t.Fatalf("POST /v1/fallback/resume %s: got %d, want 400", bad, code)
+		}
+		modes := groupModes()
+		if modes["A"] != fallbackModeManualOverride || modes["B"] != fallbackModeManualOverride {
+			t.Fatalf("after %s: expected A/B to stay manual_override, got %v", bad, modes)
+		}
+		if mockClash.getNow("A") != "a2" || mockClash.getNow("B") != "b2" {
+			t.Fatalf("after %s: expected selectors A=a2, B=b2, got A=%s, B=%s", bad, mockClash.getNow("A"), mockClash.getNow("B"))
+		}
+	}
+
+	// Targeted resume {"group":"A"} -> 200, resumed=1, only A switches back to a1/auto.
+	code, body := postResume(`{"group":"A"}`)
+	if code != http.StatusOK || body["resumed"] != float64(1) {
+		t.Fatalf(`POST {"group":"A"}: got %d %v, want 200 resumed=1`, code, body)
+	}
+	modes := groupModes()
+	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeManualOverride {
+		t.Fatalf(`after {"group":"A"}: got modes %v, want A=auto B=manual_override`, modes)
+	}
+	if mockClash.getNow("A") != "a1" || mockClash.getNow("B") != "b2" {
+		t.Fatalf(`after {"group":"A"}: got selectors A=%s B=%s, want a1/b2`, mockClash.getNow("A"), mockClash.getNow("B"))
+	}
+
+	// {} -> 200, resumed=2, both groups recover to auto and primary selectors.
+	setBothManual()
+	code, body = postResume(`{}`)
+	if code != http.StatusOK || body["resumed"] != float64(2) {
+		t.Fatalf(`POST {}: got %d %v, want 200 resumed=2`, code, body)
+	}
+	modes = groupModes()
+	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeAuto {
+		t.Fatalf(`after {}: got modes %v, want both auto`, modes)
+	}
+	if mockClash.getNow("A") != "a1" || mockClash.getNow("B") != "b1" {
+		t.Fatalf(`after {}: got selectors A=%s B=%s, want a1/b1`, mockClash.getNow("A"), mockClash.getNow("B"))
+	}
+
+	// Empty body -> 200, resumed=2, both groups recover to auto and primary selectors.
+	setBothManual()
+	code, body = postResume(``)
+	if code != http.StatusOK || body["resumed"] != float64(2) {
+		t.Fatalf(`POST "": got %d %v, want 200 resumed=2`, code, body)
+	}
+	modes = groupModes()
+	if modes["A"] != fallbackModeAuto || modes["B"] != fallbackModeAuto {
+		t.Fatalf(`after "": got modes %v, want both auto`, modes)
+	}
+	if mockClash.getNow("A") != "a1" || mockClash.getNow("B") != "b1" {
+		t.Fatalf(`after "": got selectors A=%s B=%s, want a1/b1`, mockClash.getNow("A"), mockClash.getNow("B"))
+	}
+}
+
+func TestApplyRejectsSelfReferentialFallbackSpec(t *testing.T) {
+	_, sup, udsClient, token, _ := startTestEnv(t, true)
+
+	mockClash := newMockClashServer(t, "")
+	mockClash.setProxy("G", "Selector", "n1")
+	mockClash.setProxy("n1", "Trojan", "")
+	mockClash.setProxy("n2", "Trojan", "")
+	mockClash.setDelay("n1", 0) // unhealthy primary
+	mockClash.setDelay("n2", 25)
+
+	cfg := `{"outbounds":[{"type":"selector","tag":"G","outbounds":["n1","n2"],"default":"n1"},{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":"` + mockClash.srv.URL + `"}}}`
+
+	// Self-referential sidecar [n1, G, n2] must be rejected with 422 VAL_FALLBACK_SPEC_INVALID
+	// and must not activate a broken fallback controller.
+	resp, body := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": cfg,
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups": []map[string]any{
+				{"tag": "G", "kind": "region", "members": []string{"n1", "G", "n2"}, "interval_sec": 30, "auto_failback": true},
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("self-cycle apply: got HTTP %d (%v), want 422", resp.StatusCode, body)
+	}
+	if body["error_code"] != "VAL_FALLBACK_SPEC_INVALID" {
+		t.Fatalf("self-cycle apply: got error_code=%v, want VAL_FALLBACK_SPEC_INVALID", body["error_code"])
+	}
+	if snap := sup.FallbackStatus(); snap.Enabled {
+		t.Fatalf("self-cycle apply must not activate fallback controller, got %+v", snap)
+	}
+
+	// Control case: valid sidecar [n1, n2] succeeds with 200 and enables the controller.
+	resp2, body2 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": cfg,
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups": []map[string]any{
+				{"tag": "G", "kind": "region", "members": []string{"n1", "n2"}, "interval_sec": 30, "auto_failback": true},
+			},
+		},
+	})
+	if resp2.StatusCode != http.StatusOK || body2["ok"] != true {
+		t.Fatalf("valid control apply failed (%d): %v", resp2.StatusCode, body2)
+	}
+	if snap := sup.FallbackStatus(); !snap.Enabled || len(snap.Groups) != 1 || snap.Groups[0].Tag != "G" {
+		t.Fatalf("valid control apply did not enable fallback controller cleanly: %+v", snap)
 	}
 }
 

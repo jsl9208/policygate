@@ -96,6 +96,32 @@ func TestSpecNormalizeTrimURLAndRejectCycle(t *testing.T) {
 	}
 }
 
+func TestSpecRejectsSelfCycle(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		members []string
+	}{
+		{name: "mixed_members", members: []string{"n1", "G", "n2"}},
+		{name: "only_self", members: []string{"G"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &Spec{
+				Version: SchemaVersion,
+				Groups: []GroupSpec{
+					{Tag: "G", Kind: "region", Members: tc.members},
+				},
+			}
+			spec.Normalize()
+			if err := spec.Validate(); err == nil {
+				t.Fatalf("expected Validate to reject self-referential group G (members=%v)", tc.members)
+			}
+			if _, err := spec.TopologicalOrder(); err == nil {
+				t.Fatalf("expected TopologicalOrder to reject self-referential group G (members=%v)", tc.members)
+			}
+		})
+	}
+}
+
 func TestSpecBindConfigAndClone(t *testing.T) {
 	orig := &Spec{
 		Version: SchemaVersion,

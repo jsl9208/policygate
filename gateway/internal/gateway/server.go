@@ -440,15 +440,24 @@ func (s *Server) handleFallbackResume(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	var req struct {
+	type resumeReq struct {
 		Group json.RawMessage `json:"group"`
 	}
-	if err := s.decodeStrictJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
-		writeDecodeError(w, err)
+	var req *resumeReq
+	if err := s.decodeStrictJSONBody(w, r, &req); err != nil {
+		if !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	} else if req == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "invalid JSON request body: expected JSON object",
+		})
 		return
 	}
 	groupTag := ""
-	if len(req.Group) > 0 {
+	if req != nil && len(req.Group) > 0 {
 		trimmedRaw := strings.TrimSpace(string(req.Group))
 		if trimmedRaw == "null" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
