@@ -454,8 +454,10 @@ func (s *Server) handleFallbackResume(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
 			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "not enabled") {
+		} else if strings.Contains(err.Error(), "not enabled") || errors.Is(err, context.Canceled) {
 			status = http.StatusConflict
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
 		}
 		writeJSON(w, status, map[string]any{
 			"ok":    false,

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -826,4 +827,382 @@ func TestWriteFallbackSpecBackupAndRestoreErrorPropagation(t *testing.T) {
 	if err := sup2.restoreSnapshot(snap, 2*time.Second, false); err == nil || !strings.Contains(err.Error(), "restore fallback spec") {
 		t.Fatalf("expected restoreSnapshot to propagate fallback spec write error, got: %v", err)
 	}
+}
+
+func TestFallbackGenerationFencingOnApplyAndStop(t *testing.T) {
+	variants := []string{"apply-reordered", "apply-disabled", "stop-controller"}
+	for _, variant := range variants {
+		t.Run(variant, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+
+			mock := &mockClashServer{
+				proxies:    make(map[string]clashProxyEntry),
+				delays:     make(map[string]int),
+				delayCalls: make(map[string]int),
+			}
+			mock.setProxy("G", "Selector", "A")
+			mock.setDelay("A", 20)
+			mock.setDelay("B", 30)
+
+			probeStarted := make(chan struct{})
+			releaseProbe := make(chan struct{})
+			var started, released sync.Once
+			var fenced atomic.Bool
+			var latePuts atomic.Int32
+			release := func() { released.Do(func() { close(releaseProbe) }) }
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/proxies/A/delay" {
+					started.Do(func() { close(probeStarted) })
+					select {
+					case <-r.Context().Done():
+						return
+					case <-releaseProbe:
+					}
+				}
+				if r.Method == http.MethodPut && r.URL.Path == "/proxies/G" && fenced.Load() {
+					latePuts.Add(1)
+				}
+				mock.handle(w, r)
+			}))
+			defer server.Close()
+			defer release()
+
+			ctrl := NewFallbackController(NewLogBuffer(100))
+			defer func() {
+				cancel()
+				release()
+				ctrl.Stop()
+			}()
+
+			t0 := time.Now()
+			var ticks atomic.Int64
+			ctrl.clock = func() time.Time {
+				return t0.Add(time.Duration(ticks.Load()) * time.Second)
+			}
+
+			makeSpec := func(members ...string) *fallbackspec.Spec {
+				return &fallbackspec.Spec{
+					Version: 1,
+					Groups: []fallbackspec.GroupSpec{{
+						Tag:                 "G",
+						Kind:                "region",
+						Members:             members,
+						IntervalSec:         60,
+						AutoFailback:        true,
+						RecoverSuccessTimes: 1,
+						ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+					}},
+				}
+			}
+
+			endpoint := clashAPIInfo{Listen: server.URL}
+			ctrl.Apply(ctx, makeSpec("A", "B"), "gen-old", endpoint, false)
+			for {
+				groups := ctrl.StatusSnapshot().Groups
+				if len(groups) == 1 && groups[0].ActualNow == "A" {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("old generation did not reconcile")
+				case <-time.After(time.Millisecond):
+				}
+			}
+
+			// Operator manually switches selector to B, then triggers Resume.
+			mock.setProxy("G", "Selector", "B")
+			ticks.Add(61)
+			ctrl.runOnce(ctx, false)
+			if st := ctrl.StatusSnapshot().Groups[0]; st.Mode != fallbackModeManualOverride {
+				t.Fatalf("expected manual_override, got %s", st.Mode)
+			}
+
+			resumedErr := make(chan error, 1)
+			go func() {
+				_, err := ctrl.Resume(ctx, "G")
+				resumedErr <- err
+			}()
+			select {
+			case <-probeStarted:
+			case <-ctx.Done():
+				t.Fatal("in-flight Resume probe for A did not start")
+			}
+
+			// Fence old generation via Apply (reordered or disabled) or Stop.
+			doneFence := make(chan struct{})
+			fenceStart := time.Now()
+			var newNextProbeBefore time.Time
+			go func() {
+				switch variant {
+				case "apply-reordered":
+					ctrl.Apply(ctx, makeSpec("B", "A"), "gen-new", endpoint, false)
+					ctrl.mu.Lock()
+					if ctrl.active != nil && ctrl.active.groups["G"] != nil {
+						newNextProbeBefore = ctrl.active.groups["G"].nextProbeAt
+					}
+					ctrl.mu.Unlock()
+				case "apply-disabled":
+					ctrl.Apply(ctx, nil, "gen-new", endpoint, false)
+				case "stop-controller":
+					ctrl.Stop()
+				}
+				fenced.Store(true)
+				close(doneFence)
+			}()
+
+			select {
+			case <-doneFence:
+				if elapsed := time.Since(fenceStart); elapsed > 2*time.Second {
+					t.Fatalf("fencing took too long (%v); old Resume was not cancelled promptly", elapsed)
+				}
+			case <-ctx.Done():
+				t.Fatal("Apply/Stop did not complete while old Resume was in flight")
+			}
+
+			// Release any stalled handler and wait for old Resume goroutine to return.
+			release()
+			select {
+			case err := <-resumedErr:
+				if err == nil {
+					t.Fatalf("expected old-generation Resume to be cancelled, got nil error")
+				}
+			case <-ctx.Done():
+				t.Fatal("old-generation Resume did not return")
+			}
+
+			if latePuts.Load() != 0 {
+				t.Fatalf("expected 0 late PUTs from old generation, got %d", latePuts.Load())
+			}
+			if got := mock.getNow("G"); got != "B" {
+				t.Fatalf("selector must remain B after %s, got %q", variant, got)
+			}
+			if variant == "apply-reordered" {
+				ctrl.mu.Lock()
+				newNextProbeAfter := ctrl.active.groups["G"].nextProbeAt
+				ctrl.mu.Unlock()
+				if !newNextProbeAfter.Equal(newNextProbeBefore) {
+					t.Fatalf("old generation polluted new generation schedule: before=%v after=%v", newNextProbeBefore, newNextProbeAfter)
+				}
+			}
+		})
+	}
+}
+
+func TestFallbackPerGroupResumeConcurrencyAndTimeoutConsistency(t *testing.T) {
+	t.Run("unrelated-slow-probes-do-not-block-resume", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+		defer cancel()
+
+		mock := &mockClashServer{
+			proxies:    make(map[string]clashProxyEntry),
+			delays:     make(map[string]int),
+			delayCalls: make(map[string]int),
+		}
+		mock.setProxy("slow-1", "Selector", "a1")
+		mock.setProxy("slow-2", "Selector", "a2")
+		mock.setProxy("user", "Selector", "b1")
+		mock.setDelay("a1", 20)
+		mock.setDelay("a2", 20)
+		mock.setDelay("b1", 20)
+		mock.setDelay("b2", 20)
+
+		var started sync.Once
+		probing := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/proxies/a1/delay" || r.URL.Path == "/proxies/a2/delay" {
+				started.Do(func() { close(probing) })
+				select {
+				case <-time.After(2800 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			mock.handle(w, r)
+		}))
+		defer server.Close()
+
+		ctrl := NewFallbackController(nil)
+		defer func() {
+			cancel()
+			ctrl.Stop()
+		}()
+
+		t0 := time.Now()
+		var ticks atomic.Int64
+		ctrl.clock = func() time.Time { return t0.Add(time.Duration(ticks.Load()) * time.Second) }
+
+		spec := &fallbackspec.Spec{
+			Version: 1,
+			Groups: []fallbackspec.GroupSpec{
+				{Tag: "slow-1", Kind: "region", Members: []string{"a1"}, IntervalSec: 60},
+				{Tag: "slow-2", Kind: "region", Members: []string{"a2"}, IntervalSec: 60},
+				{Tag: "user", Kind: "region", Members: []string{"b1", "b2"}, IntervalSec: 30, AutoFailback: true, RecoverSuccessTimes: 1},
+			},
+		}
+		ctrl.Apply(ctx, spec, "sha-conc", clashAPIInfo{Listen: server.URL}, false)
+		for {
+			groups := ctrl.StatusSnapshot().Groups
+			if len(groups) == 3 && groups[2].ActualNow == "b1" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("initial reconcile timeout")
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		// Put healthy group "user" into manual_override on b2.
+		mock.setProxy("user", "Selector", "b2")
+		ticks.Add(31)
+		ctrl.runOnce(ctx, false)
+		if ctrl.StatusSnapshot().Groups[2].Mode != fallbackModeManualOverride {
+			t.Fatalf("expected user group in manual_override, got %s", ctrl.StatusSnapshot().Groups[2].Mode)
+		}
+
+		// Trigger scheduled slow probes for slow-1 and slow-2 (each 2.8s).
+		ticks.Add(30)
+		ctrl.signalWake()
+		select {
+		case <-probing:
+		case <-ctx.Done():
+			t.Fatal("unrelated slow probes did not start")
+		}
+
+		reqCtx, closeReq := context.WithTimeout(ctx, 5*time.Second)
+		defer closeReq()
+		begin := time.Now()
+		resumed, err := ctrl.Resume(reqCtx, "user")
+		elapsed := time.Since(begin)
+		if err != nil {
+			t.Fatalf("Resume(user) failed while unrelated groups probed: err=%v elapsed=%v", err, elapsed)
+		}
+		if resumed != 1 {
+			t.Fatalf("expected resumed=1, got %d", resumed)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("expected Resume(user) to complete well under 1s, took %v", elapsed)
+		}
+		if got := mock.getNow("user"); got != "b1" {
+			t.Fatalf("expected user selector switched back to primary b1, got %q", got)
+		}
+		if mode := ctrl.StatusSnapshot().Groups[2].Mode; mode != fallbackModeAuto {
+			t.Fatalf("expected user mode auto after Resume, got %s", mode)
+		}
+	})
+
+	t.Run("same-group-contention-preserves-manual-override-on-timeout", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		mock := &mockClashServer{
+			proxies:    make(map[string]clashProxyEntry),
+			delays:     make(map[string]int),
+			delayCalls: make(map[string]int),
+		}
+		mock.setProxy("user", "Selector", "b1")
+		mock.setDelay("b1", 20)
+		mock.setDelay("b2", 20)
+
+		var blockB2 atomic.Bool
+		b2Started := make(chan struct{})
+		releaseB2 := make(chan struct{})
+		var startedOnce, releasedOnce sync.Once
+		release := func() { releasedOnce.Do(func() { close(releaseB2) }) }
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/proxies/b2/delay" && blockB2.Load() {
+				startedOnce.Do(func() { close(b2Started) })
+				select {
+				case <-releaseB2:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			mock.handle(w, r)
+		}))
+		defer server.Close()
+		defer release()
+
+		ctrl := NewFallbackController(nil)
+		defer func() {
+			cancel()
+			release()
+			ctrl.Stop()
+		}()
+
+		t0 := time.Now()
+		var ticks atomic.Int64
+		ctrl.clock = func() time.Time { return t0.Add(time.Duration(ticks.Load()) * time.Second) }
+
+		spec := &fallbackspec.Spec{
+			Version: 1,
+			Groups: []fallbackspec.GroupSpec{
+				{Tag: "user", Kind: "region", Members: []string{"b1", "b2"}, IntervalSec: 30, AutoFailback: true, RecoverSuccessTimes: 1},
+			},
+		}
+		ctrl.Apply(ctx, spec, "sha-same-group", clashAPIInfo{Listen: server.URL}, false)
+		for {
+			groups := ctrl.StatusSnapshot().Groups
+			if len(groups) == 1 && groups[0].ActualNow == "b1" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("initial reconcile timeout")
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		// Enter manual_override on b2.
+		mock.setProxy("user", "Selector", "b2")
+		ticks.Add(31)
+		ctrl.runOnce(ctx, false)
+		if mode := ctrl.StatusSnapshot().Groups[0].Mode; mode != fallbackModeManualOverride {
+			t.Fatalf("expected manual_override, got %s", mode)
+		}
+
+		// Block the next scheduled rescue probe on b2 (same group).
+		blockB2.Store(true)
+		ticks.Add(31)
+		ctrl.signalWake()
+		select {
+		case <-b2Started:
+		case <-ctx.Done():
+			t.Fatal("same-group scheduled probe did not start")
+		}
+
+		// Short-timeout Resume on the same busy group must fail with DeadlineExceeded
+		// and MUST NOT clear manual_override.
+		shortCtx, shortCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer shortCancel()
+		begin := time.Now()
+		resumed, err := ctrl.Resume(shortCtx, "user")
+		elapsed := time.Since(begin)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got err=%v resumed=%d", err, resumed)
+		}
+		if resumed != 0 {
+			t.Fatalf("expected resumed=0 on timeout, got %d", resumed)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("expected prompt timeout return, took %v", elapsed)
+		}
+		if mode := ctrl.StatusSnapshot().Groups[0].Mode; mode != fallbackModeManualOverride {
+			t.Fatalf("manual_override must be preserved after timed-out Resume, got %s", mode)
+		}
+
+		// Release the slow probe; subsequent normal Resume must succeed and switch back to b1.
+		blockB2.Store(false)
+		release()
+		resumed, err = ctrl.Resume(ctx, "user")
+		if err != nil || resumed != 1 {
+			t.Fatalf("subsequent Resume failed: resumed=%d err=%v", resumed, err)
+		}
+		if got := mock.getNow("user"); got != "b1" {
+			t.Fatalf("expected selector switched back to b1 after subsequent Resume, got %q", got)
+		}
+	})
 }

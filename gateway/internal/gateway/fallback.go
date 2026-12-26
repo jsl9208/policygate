@@ -181,6 +181,7 @@ func (h *probeHub) Probe(ctx context.Context, node, probeURL string, timeoutMS i
 }
 
 type fallbackGroupState struct {
+	evalSem                 chan struct{}
 	spec                    fallbackspec.GroupSpec
 	interval                time.Duration
 	cooldown                time.Duration
@@ -199,6 +200,22 @@ type fallbackGroupState struct {
 	lastReason              string
 	nextProbeAt             time.Time
 	degradedLogged          bool
+}
+
+type fallbackGeneration struct {
+	id           uint64
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	wakeCh       chan struct{}
+	spec         *fallbackspec.Spec
+	configSHA256 string
+	clashBaseURL string
+	clashSecret  string
+	orderedTags  []string
+	layers       [][]string
+	groups       map[string]*fallbackGroupState
+	hub          *probeHub
 }
 
 func (st *fallbackGroupState) resetTracking() {
@@ -229,22 +246,14 @@ type FallbackController struct {
 	httpClient *http.Client
 	clock      func() time.Time
 
-	evalMu       sync.Mutex
+	lifecycleMu  sync.Mutex
 	mu           sync.Mutex
+	active       *fallbackGeneration
 	enabled      bool
 	reason       string
-	generation   uint64
-	spec         *fallbackspec.Spec
+	nextGenID    uint64
 	configSHA256 string
-	clashBaseURL string
-	clashSecret  string
-	orderedTags  []string
 	groups       map[string]*fallbackGroupState
-	hub          *probeHub
-
-	runCancel context.CancelFunc
-	runDone   chan struct{}
-	wakeCh    chan struct{}
 }
 
 func NewFallbackController(logs *LogBuffer) *FallbackController {
@@ -255,27 +264,92 @@ func NewFallbackController(logs *LogBuffer) *FallbackController {
 		},
 		clock:  time.Now,
 		groups: make(map[string]*fallbackGroupState),
-		wakeCh: make(chan struct{}, 1),
 	}
 }
 
-// Apply stops any running loop and starts a new controller generation bound to spec and clashInfo.
+func bindGenerationContext(parent context.Context, genCtx context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(genCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func acquireGroupEval(ctx context.Context, st *fallbackGroupState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case st.evalSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-st.evalSem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseGroupEval(st *fallbackGroupState) {
+	<-st.evalSem
+}
+
+func buildTopologicalLayers(orderedTags []string, groups map[string]*fallbackGroupState) [][]string {
+	if len(orderedTags) == 0 {
+		return nil
+	}
+	levels := make(map[string]int, len(orderedTags))
+	maxLevel := 0
+	for _, tag := range orderedTags {
+		st := groups[tag]
+		if st == nil {
+			continue
+		}
+		lvl := 0
+		for _, member := range st.spec.Members {
+			if member == tag {
+				continue
+			}
+			if childLvl, ok := levels[member]; ok && childLvl+1 > lvl {
+				lvl = childLvl + 1
+			}
+		}
+		levels[tag] = lvl
+		if lvl > maxLevel {
+			maxLevel = lvl
+		}
+	}
+	layers := make([][]string, maxLevel+1)
+	for _, tag := range orderedTags {
+		if lvl, ok := levels[tag]; ok {
+			layers[lvl] = append(layers[lvl], tag)
+		}
+	}
+	return layers
+}
+
+// Apply stops any running generation (cancelling and waiting for all in-flight periodic and Resume work)
+// and starts a new isolated controller generation bound to spec and clashInfo.
 // When resetForNewConfig is true (e.g. a new config_sha256 applied via /v1/apply), initial reconcile
 // resets stale cache_file selections back to the primary member if primary is healthy.
 func (c *FallbackController) Apply(parentCtx context.Context, spec *fallbackspec.Spec, configSHA256 string, clashInfo clashAPIInfo, resetForNewConfig bool) {
-	c.Stop()
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
+	c.stopLocked()
 
 	if spec == nil || len(spec.Groups) == 0 {
 		c.mu.Lock()
+		c.active = nil
 		c.enabled = false
 		c.reason = "no_fallback_groups"
-		c.spec = nil
 		c.configSHA256 = configSHA256
-		c.clashBaseURL = ""
-		c.clashSecret = ""
-		c.orderedTags = nil
 		c.groups = make(map[string]*fallbackGroupState)
-		c.hub = nil
 		c.mu.Unlock()
 		return
 	}
@@ -283,15 +357,11 @@ func (c *FallbackController) Apply(parentCtx context.Context, spec *fallbackspec
 	baseURL := normalizeClashBaseURL(clashInfo.Listen)
 	if baseURL == "" {
 		c.mu.Lock()
+		c.active = nil
 		c.enabled = false
 		c.reason = "clash_api_disabled"
-		c.spec = spec.Clone()
 		c.configSHA256 = configSHA256
-		c.clashBaseURL = ""
-		c.clashSecret = ""
-		c.orderedTags = nil
 		c.groups = make(map[string]*fallbackGroupState)
-		c.hub = nil
 		c.mu.Unlock()
 		if c.logs != nil {
 			c.logs.Append("failover", "warn", "fallback controller disabled: clash_api is not configured")
@@ -325,6 +395,7 @@ func (c *FallbackController) Apply(parentCtx context.Context, spec *fallbackspec
 			cd = time.Duration(fallbackspec.DefaultSwitchCooldownSec) * time.Second
 		}
 		groups[g.Tag] = &fallbackGroupState{
+			evalSem:          make(chan struct{}, 1),
 			spec:             g,
 			interval:         iv,
 			cooldown:         cd,
@@ -341,13 +412,11 @@ func (c *FallbackController) Apply(parentCtx context.Context, spec *fallbackspec
 	}
 	if len(tags) == 0 {
 		c.mu.Lock()
+		c.active = nil
 		c.enabled = false
 		c.reason = "no_fallback_groups"
-		c.spec = nil
 		c.configSHA256 = configSHA256
-		c.orderedTags = nil
 		c.groups = make(map[string]*fallbackGroupState)
-		c.hub = nil
 		c.mu.Unlock()
 		return
 	}
@@ -355,43 +424,60 @@ func (c *FallbackController) Apply(parentCtx context.Context, spec *fallbackspec
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	runCtx, cancel := context.WithCancel(parentCtx)
-	done := make(chan struct{})
+	genCtx, cancel := context.WithCancel(parentCtx)
 
 	c.mu.Lock()
-	c.generation++
+	c.nextGenID++
+	gen := &fallbackGeneration{
+		id:           c.nextGenID,
+		ctx:          genCtx,
+		cancel:       cancel,
+		wakeCh:       make(chan struct{}, 1),
+		spec:         cloned,
+		configSHA256: configSHA256,
+		clashBaseURL: baseURL,
+		clashSecret:  clashInfo.Secret,
+		orderedTags:  tags,
+		layers:       buildTopologicalLayers(tags, groups),
+		groups:       groups,
+		hub: newProbeHub(defaultFallbackMaxConcurrency, c.clock, func(ctx context.Context, node, probeURL string, timeoutMS int) (int, error) {
+			return c.clashDelay(ctx, baseURL, clashInfo.Secret, node, probeURL, timeoutMS)
+		}),
+	}
+	gen.wg.Add(1)
+	c.active = gen
 	c.enabled = true
 	c.reason = ""
-	c.spec = cloned
 	c.configSHA256 = configSHA256
-	c.clashBaseURL = baseURL
-	c.clashSecret = clashInfo.Secret
-	c.orderedTags = tags
 	c.groups = groups
-	c.hub = newProbeHub(defaultFallbackMaxConcurrency, c.clock, func(ctx context.Context, node, probeURL string, timeoutMS int) (int, error) {
-		return c.clashDelay(ctx, baseURL, clashInfo.Secret, node, probeURL, timeoutMS)
-	})
-	c.runCancel = cancel
-	c.runDone = done
 	c.mu.Unlock()
 
-	go c.runLoop(runCtx, done, resetForNewConfig)
+	go c.runLoop(gen, resetForNewConfig)
 }
 
-// Stop cancels the active controller loop and waits until its goroutine exits.
+// Stop cancels the active generation (including all in-flight periodic and Resume operations)
+// and waits until every goroutine belonging to that generation has exited.
 func (c *FallbackController) Stop() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
+	c.stopLocked()
+}
+
+func (c *FallbackController) stopLocked() {
 	c.mu.Lock()
-	cancel := c.runCancel
-	done := c.runDone
-	c.runCancel = nil
-	c.runDone = nil
+	old := c.active
+	c.active = nil
+	if old != nil {
+		c.enabled = false
+		c.reason = "stopped"
+		c.groups = make(map[string]*fallbackGroupState)
+	}
 	c.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
+	if old != nil {
+		old.cancel()
+		old.wg.Wait()
 	}
 }
 
@@ -400,14 +486,19 @@ func (c *FallbackController) StatusSnapshot() FallbackStatusSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	gen := c.active
 	snap := FallbackStatusSnapshot{
-		Enabled:      c.enabled,
+		Enabled:      c.enabled && gen != nil,
 		Reason:       c.reason,
 		ConfigSHA256: c.configSHA256,
-		Groups:       make([]FallbackGroupStatus, 0, len(c.orderedTags)),
+		Groups:       make([]FallbackGroupStatus, 0),
 	}
-	for _, tag := range c.orderedTags {
-		st := c.groups[tag]
+	if gen == nil {
+		return snap
+	}
+	snap.Groups = make([]FallbackGroupStatus, 0, len(gen.orderedTags))
+	for _, tag := range gen.orderedTags {
+		st := gen.groups[tag]
 		if st == nil {
 			continue
 		}
@@ -437,51 +528,84 @@ func (c *FallbackController) StatusSnapshot() FallbackStatusSnapshot {
 }
 
 // Resume exits manual_override for a specific group (or all overridden groups if groupTag is empty)
-// and triggers an immediate evaluation cycle.
+// and triggers an immediate evaluation cycle scoped to those groups.
+// Target group state is mutated only after acquiring the group's per-group evaluation lock under
+// the combined request and generation context, preserving manual_override on timeout or cancellation.
 func (c *FallbackController) Resume(ctx context.Context, groupTag string) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	groupTag = strings.TrimSpace(groupTag)
-	now := c.clock()
 
 	c.mu.Lock()
-	if !c.enabled {
+	gen := c.active
+	if !c.enabled || gen == nil || gen.ctx.Err() != nil {
 		reason := c.reason
 		c.mu.Unlock()
 		return 0, fmt.Errorf("fallback controller is not enabled (%s)", reason)
 	}
 	var targets []*fallbackGroupState
 	if groupTag != "" {
-		st, ok := c.groups[groupTag]
+		st, ok := gen.groups[groupTag]
 		if !ok {
 			c.mu.Unlock()
 			return 0, fmt.Errorf("fallback group %q not found", groupTag)
 		}
 		targets = []*fallbackGroupState{st}
 	} else {
-		for _, tag := range c.orderedTags {
-			if st := c.groups[tag]; st != nil && st.mode == fallbackModeManualOverride {
+		for _, tag := range gen.orderedTags {
+			if st := gen.groups[tag]; st != nil && st.mode == fallbackModeManualOverride {
 				targets = append(targets, st)
 			}
 		}
 	}
-
-	resumed := 0
-	resumedTags := make([]string, 0, len(targets))
-	gen := c.generation
-	for _, st := range targets {
-		st.mode = fallbackModeAuto
-		if st.expectedNow != st.primary {
-			st.mode = fallbackModeFailover
-		}
-		st.resetTracking()
-		st.lastSwitchAt = time.Time{} // allow immediate failback on resume
-		st.lastReason = "manual_resumed"
-		st.nextProbeAt = now
-		resumedTags = append(resumedTags, st.spec.Tag)
-		resumed++
+	if len(targets) == 0 {
+		c.mu.Unlock()
+		return 0, nil
 	}
+	gen.wg.Add(1)
 	c.mu.Unlock()
+	defer gen.wg.Done()
 
-	if resumed > 0 {
+	evalCtx, cancelEval := bindGenerationContext(ctx, gen.ctx)
+	defer cancelEval()
+
+	var resumed int
+	var firstErr error
+
+	if len(targets) == 1 {
+		ok, err := c.resumeSingleGroup(evalCtx, gen, targets[0], groupTag != "")
+		if ok {
+			resumed = 1
+		}
+		firstErr = err
+	} else {
+		var (
+			resMu sync.Mutex
+			wg    sync.WaitGroup
+		)
+		for _, st := range targets {
+			wg.Add(1)
+			go func(target *fallbackGroupState) {
+				defer wg.Done()
+				ok, err := c.resumeSingleGroup(evalCtx, gen, target, false)
+				resMu.Lock()
+				if ok {
+					resumed++
+				}
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				resMu.Unlock()
+			}(st)
+		}
+		wg.Wait()
+	}
+
+	if resumed > 0 && gen.ctx.Err() == nil {
 		if c.logs != nil {
 			if groupTag != "" {
 				c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q resumed to automatic failover", groupTag))
@@ -489,51 +613,121 @@ func (c *FallbackController) Resume(ctx context.Context, groupTag string) (int, 
 				c.logs.Append("failover", "info", fmt.Sprintf("resumed %d fallback group(s) to automatic failover", resumed))
 			}
 		}
-		// Run an immediate scoped pass for ONLY the resumed group(s) on the serialized evaluation path.
-		if ctx != nil && ctx.Err() == nil {
-			c.runForTags(ctx, gen, resumedTags)
+		c.signalWakeForGen(gen)
+	}
+	if firstErr != nil {
+		if ctx.Err() != nil {
+			return resumed, ctx.Err()
 		}
-		c.signalWake()
+		return resumed, firstErr
 	}
 	return resumed, nil
 }
 
+func (c *FallbackController) resumeSingleGroup(evalCtx context.Context, gen *fallbackGeneration, st *fallbackGroupState, explicit bool) (bool, error) {
+	if err := acquireGroupEval(evalCtx, st); err != nil {
+		return false, err
+	}
+	defer releaseGroupEval(st)
+
+	if gen.ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	if err := evalCtx.Err(); err != nil {
+		return false, err
+	}
+
+	// Fetch proxies before clearing manual_override so a cancelled/timed-out snapshot request
+	// never leaves the group silently detached from manual mode.
+	proxies, fetchErr := c.fetchProxiesForGen(evalCtx, gen)
+	if gen.ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	if err := evalCtx.Err(); err != nil {
+		return false, err
+	}
+
+	now := c.clock()
+	c.mu.Lock()
+	if !explicit && st.mode != fallbackModeManualOverride {
+		c.mu.Unlock()
+		return false, nil
+	}
+	st.mode = fallbackModeAuto
+	if st.expectedNow != st.primary {
+		st.mode = fallbackModeFailover
+	}
+	st.resetTracking()
+	st.lastSwitchAt = time.Time{} // allow immediate failback on resume
+	st.lastReason = "manual_resumed"
+	st.nextProbeAt = now
+	c.mu.Unlock()
+
+	if fetchErr != nil {
+		c.mu.Lock()
+		if gen.ctx.Err() == nil {
+			st.nextProbeAt = c.clock().Add(st.interval)
+		}
+		c.mu.Unlock()
+		return true, nil
+	}
+
+	c.evaluateGroupHeld(evalCtx, gen, proxies, st)
+	if gen.ctx.Err() != nil {
+		return false, context.Canceled
+	}
+	if err := evalCtx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *FallbackController) signalWake() {
+	c.mu.Lock()
+	gen := c.active
+	c.mu.Unlock()
+	c.signalWakeForGen(gen)
+}
+
+func (c *FallbackController) signalWakeForGen(gen *fallbackGeneration) {
+	if gen == nil {
+		return
+	}
 	select {
-	case c.wakeCh <- struct{}{}:
+	case gen.wakeCh <- struct{}{}:
 	default:
 	}
 }
 
-func (c *FallbackController) runLoop(ctx context.Context, done chan struct{}, resetForNewConfig bool) {
-	defer close(done)
+func (c *FallbackController) runLoop(gen *fallbackGeneration, resetForNewConfig bool) {
+	defer gen.wg.Done()
 
-	c.reconcileInitial(ctx, resetForNewConfig)
+	c.reconcileInitial(gen, resetForNewConfig)
 
 	for {
-		nextWait := c.timeUntilNextProbe()
+		nextWait := c.timeUntilNextProbe(gen)
 		timer := time.NewTimer(nextWait)
 		select {
-		case <-ctx.Done():
+		case <-gen.ctx.Done():
 			timer.Stop()
 			return
-		case <-c.wakeCh:
+		case <-gen.wakeCh:
 			timer.Stop()
-			c.runOnce(ctx, false)
+			c.runOnceForGen(gen.ctx, gen, false)
 		case <-timer.C:
-			c.runOnce(ctx, false)
+			c.runOnceForGen(gen.ctx, gen, false)
 		}
 	}
 }
 
-func (c *FallbackController) timeUntilNextProbe() time.Duration {
+func (c *FallbackController) timeUntilNextProbe(gen *fallbackGeneration) time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := c.clock()
 	minWait := 60 * time.Second
-	for _, tag := range c.orderedTags {
-		st := c.groups[tag]
+	for _, tag := range gen.orderedTags {
+		st := gen.groups[tag]
 		if st == nil {
 			continue
 		}
@@ -551,10 +745,8 @@ func (c *FallbackController) timeUntilNextProbe() time.Duration {
 	return minWait
 }
 
-func (c *FallbackController) reconcileInitial(ctx context.Context, resetForNewConfig bool) {
-	c.evalMu.Lock()
-	defer c.evalMu.Unlock()
-
+func (c *FallbackController) reconcileInitial(gen *fallbackGeneration, resetForNewConfig bool) {
+	ctx := gen.ctx
 	// Wait briefly for Clash API to answer /proxies on startup.
 	var proxies map[string]clashProxyEntry
 	var err error
@@ -563,7 +755,7 @@ func (c *FallbackController) reconcileInitial(ctx context.Context, resetForNewCo
 		if ctx.Err() != nil {
 			return
 		}
-		proxies, err = c.fetchProxies(ctx)
+		proxies, err = c.fetchProxiesForGen(ctx, gen)
 		if err == nil {
 			break
 		}
@@ -582,228 +774,256 @@ func (c *FallbackController) reconcileInitial(ctx context.Context, resetForNewCo
 		}
 	}
 
+	for _, tag := range gen.orderedTags {
+		if ctx.Err() != nil {
+			return
+		}
+		st := gen.groups[tag]
+		if st == nil {
+			continue
+		}
+		if err := acquireGroupEval(ctx, st); err != nil {
+			return
+		}
+		c.reconcileInitialGroupHeld(ctx, gen, proxies, st, resetForNewConfig)
+		releaseGroupEval(st)
+	}
+}
+
+func (c *FallbackController) reconcileInitialGroupHeld(
+	ctx context.Context,
+	gen *fallbackGeneration,
+	proxies map[string]clashProxyEntry,
+	st *fallbackGroupState,
+	resetForNewConfig bool,
+) {
 	c.mu.Lock()
-	tags := append([]string(nil), c.orderedTags...)
-	baseURL := c.clashBaseURL
-	secret := c.clashSecret
+	spec := st.spec
+	primary := st.primary
 	c.mu.Unlock()
 
-	for _, tag := range tags {
+	tag := spec.Tag
+	entry, exists := proxies[tag]
+	actualNow := ""
+	if exists {
+		actualNow = entry.Now
+	}
+
+	if resetForNewConfig {
+		// New config applied: reset stale cache_file selection back to primary if primary is healthy.
+		if actualNow != "" && actualNow != primary {
+			healthy, delay, _, _ := c.probeMember(ctx, gen, proxies, primary, spec)
+			if ctx.Err() != nil {
+				return
+			}
+			if healthy {
+				if selErr := c.selectMember(ctx, gen, tag, primary); selErr == nil {
+					actualNow = primary
+					if c.logs != nil {
+						c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q reset to primary %q after config apply (latency=%dms)", tag, primary, delay))
+					}
+				}
+			} else {
+				// Primary unhealthy at startup: pick first healthy member if any.
+				selected := ""
+				selectedIdx := 0
+				for idx, member := range spec.Members {
+					if idx == 0 {
+						continue
+					}
+					if ok, _, _, _ := c.probeMember(ctx, gen, proxies, member, spec); ok {
+						selected = member
+						selectedIdx = idx
+						break
+					}
+					if ctx.Err() != nil {
+						return
+					}
+				}
+				if selected != "" {
+					if selErr := c.selectMember(ctx, gen, tag, selected); selErr == nil {
+						c.mu.Lock()
+						st.mode = fallbackModeFailover
+						st.expectedNow = selected
+						st.actualNow = selected
+						st.activeIndex = selectedIdx
+						st.lastSwitchAt = c.clock()
+						st.lastReason = "startup_primary_unhealthy"
+						c.mu.Unlock()
+						if c.logs != nil {
+							c.logs.Append("failover", "warn", fmt.Sprintf("fallback group %q primary %q unhealthy at startup; switched to %q", tag, primary, selected))
+						}
+						return
+					}
+				}
+			}
+		}
 		if ctx.Err() != nil {
 			return
 		}
 		c.mu.Lock()
-		st := c.groups[tag]
-		if st == nil {
-			c.mu.Unlock()
-			continue
-		}
-		spec := st.spec
-		primary := st.primary
-		c.mu.Unlock()
-
-		entry, exists := proxies[tag]
-		actualNow := ""
-		if exists {
-			actualNow = entry.Now
-		}
-
-		if resetForNewConfig {
-			// New config applied: reset stale cache_file selection back to primary if primary is healthy.
-			if actualNow != "" && actualNow != primary {
-				healthy, delay, _, _ := c.probeMember(ctx, proxies, primary, spec)
-				if healthy {
-					if selErr := c.clashSelect(ctx, baseURL, secret, tag, primary); selErr == nil {
-						actualNow = primary
-						if c.logs != nil {
-							c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q reset to primary %q after config apply (latency=%dms)", tag, primary, delay))
-						}
-					}
-				} else {
-					// Primary unhealthy at startup: pick first healthy member if any.
-					selected := ""
-					selectedIdx := 0
-					for idx, member := range spec.Members {
-						if idx == 0 {
-							continue
-						}
-						if ok, _, _, _ := c.probeMember(ctx, proxies, member, spec); ok {
-							selected = member
-							selectedIdx = idx
-							break
-						}
-					}
-					if selected != "" {
-						if selErr := c.clashSelect(ctx, baseURL, secret, tag, selected); selErr == nil {
-							c.mu.Lock()
-							st.mode = fallbackModeFailover
-							st.expectedNow = selected
-							st.actualNow = selected
-							st.activeIndex = selectedIdx
-							st.lastSwitchAt = c.clock()
-							st.lastReason = "startup_primary_unhealthy"
-							c.mu.Unlock()
-							if c.logs != nil {
-								c.logs.Append("failover", "warn", fmt.Sprintf("fallback group %q primary %q unhealthy at startup; switched to %q", tag, primary, selected))
-							}
-							continue
-						}
-					}
-				}
-			}
-			c.mu.Lock()
-			st.expectedNow = primary
-			if actualNow != "" {
-				st.actualNow = actualNow
-			} else {
-				st.actualNow = primary
-			}
-			st.activeIndex = 0
-			st.mode = fallbackModeAuto
-			st.lastReason = "reconciled_new_config"
-			c.mu.Unlock()
-			continue
-		}
-
-		// Same config restart/reload: align to current cache_file selection without forced reset.
-		c.mu.Lock()
+		st.expectedNow = primary
 		if actualNow != "" {
 			st.actualNow = actualNow
-			st.expectedNow = actualNow
-			idx := indexOfString(spec.Members, actualNow)
-			st.activeIndex = idx
-			if actualNow == primary {
-				st.mode = fallbackModeAuto
-				st.lastReason = "reconciled_primary"
-			} else {
-				st.mode = fallbackModeFailover
-				st.lastReason = "reconciled_cached_backup"
-			}
 		} else {
 			st.actualNow = primary
-			st.expectedNow = primary
-			st.activeIndex = 0
+		}
+		st.activeIndex = 0
+		st.mode = fallbackModeAuto
+		st.lastReason = "reconciled_new_config"
+		c.mu.Unlock()
+		return
+	}
+
+	// Same config restart/reload: align to current cache_file selection without forced reset.
+	c.mu.Lock()
+	if actualNow != "" {
+		st.actualNow = actualNow
+		st.expectedNow = actualNow
+		idx := indexOfString(spec.Members, actualNow)
+		st.activeIndex = idx
+		if actualNow == primary {
 			st.mode = fallbackModeAuto
 			st.lastReason = "reconciled_primary"
+		} else {
+			st.mode = fallbackModeFailover
+			st.lastReason = "reconciled_cached_backup"
 		}
-		c.mu.Unlock()
+	} else {
+		st.actualNow = primary
+		st.expectedNow = primary
+		st.activeIndex = 0
+		st.mode = fallbackModeAuto
+		st.lastReason = "reconciled_primary"
 	}
+	c.mu.Unlock()
 }
 
 // runOnce evaluates all groups whose nextProbeAt <= now (or all groups if forceAll is true).
 func (c *FallbackController) runOnce(ctx context.Context, forceAll bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return
 	}
-	c.evalMu.Lock()
-	defer c.evalMu.Unlock()
-
-	now := c.clock()
-
 	c.mu.Lock()
-	if !c.enabled || len(c.orderedTags) == 0 {
+	gen := c.active
+	if !c.enabled || gen == nil || gen.ctx.Err() != nil {
 		c.mu.Unlock()
 		return
 	}
-	gen := c.generation
-	dueTags := make([]string, 0, len(c.orderedTags))
-	for _, tag := range c.orderedTags {
-		st := c.groups[tag]
+	gen.wg.Add(1)
+	c.mu.Unlock()
+	defer gen.wg.Done()
+
+	evalCtx, cancelEval := bindGenerationContext(ctx, gen.ctx)
+	defer cancelEval()
+
+	c.runOnceForGen(evalCtx, gen, forceAll)
+}
+
+func (c *FallbackController) runOnceForGen(ctx context.Context, gen *fallbackGeneration, forceAll bool) {
+	if ctx.Err() != nil || gen == nil || gen.ctx.Err() != nil {
+		return
+	}
+
+	now := c.clock()
+	c.mu.Lock()
+	dueSet := make(map[string]bool, len(gen.orderedTags))
+	dueCount := 0
+	for _, tag := range gen.orderedTags {
+		st := gen.groups[tag]
 		if st == nil {
 			continue
 		}
 		if forceAll || !st.nextProbeAt.After(now) {
-			dueTags = append(dueTags, tag)
+			dueSet[tag] = true
+			dueCount++
 		}
 	}
 	c.mu.Unlock()
 
-	c.evaluateTagsLocked(ctx, gen, dueTags)
-}
-
-// runForTags evaluates only the specified target tags (preserving unrelated groups' state and schedule).
-func (c *FallbackController) runForTags(ctx context.Context, expectedGen uint64, tags []string) {
-	if ctx.Err() != nil || len(tags) == 0 {
-		return
-	}
-	c.evalMu.Lock()
-	defer c.evalMu.Unlock()
-
-	c.evaluateTagsLocked(ctx, expectedGen, tags)
-}
-
-func (c *FallbackController) evaluateTagsLocked(ctx context.Context, expectedGen uint64, tags []string) {
-	if len(tags) == 0 || ctx.Err() != nil {
+	if dueCount == 0 {
 		return
 	}
 
-	c.mu.Lock()
-	if !c.enabled || (expectedGen != 0 && c.generation != expectedGen) {
-		c.mu.Unlock()
-		return
-	}
-	activeTags := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		if c.groups[tag] != nil {
-			activeTags = append(activeTags, tag)
-		}
-	}
-	c.mu.Unlock()
-
-	if len(activeTags) == 0 {
-		return
-	}
-
-	proxies, err := c.fetchProxies(ctx)
+	proxies, err := c.fetchProxiesForGen(ctx, gen)
 	if err != nil {
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		// Clash API temporarily unreachable (e.g. during reload); reschedule only evaluated tags without mutating state.
 		c.mu.Lock()
-		if c.enabled && (expectedGen == 0 || c.generation == expectedGen) {
-			for _, tag := range activeTags {
-				if st := c.groups[tag]; st != nil {
-					st.nextProbeAt = c.clock().Add(st.interval)
-				}
+		for tag := range dueSet {
+			if st := gen.groups[tag]; st != nil {
+				st.nextProbeAt = c.clock().Add(st.interval)
 			}
 		}
 		c.mu.Unlock()
 		return
 	}
 
-	for _, tag := range activeTags {
-		if ctx.Err() != nil {
+	// Evaluate layer by layer so parent groups observe fresh child aggregate health,
+	// while independent groups in the same layer run concurrently without head-of-line blocking.
+	for _, layer := range gen.layers {
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
 			return
 		}
-		c.mu.Lock()
-		stale := !c.enabled || (expectedGen != 0 && c.generation != expectedGen) || c.groups[tag] == nil
-		c.mu.Unlock()
-		if stale {
-			return
+		var layerTargets []*fallbackGroupState
+		for _, tag := range layer {
+			if dueSet[tag] {
+				if st := gen.groups[tag]; st != nil {
+					layerTargets = append(layerTargets, st)
+				}
+			}
 		}
-		c.evaluateGroup(ctx, proxies, tag)
+		if len(layerTargets) == 0 {
+			continue
+		}
+		if len(layerTargets) == 1 {
+			st := layerTargets[0]
+			if err := acquireGroupEval(ctx, st); err == nil {
+				c.evaluateGroupHeld(ctx, gen, proxies, st)
+				releaseGroupEval(st)
+			}
+			continue
+		}
+		var wg sync.WaitGroup
+		for _, st := range layerTargets {
+			wg.Add(1)
+			go func(target *fallbackGroupState) {
+				defer wg.Done()
+				if err := acquireGroupEval(ctx, target); err != nil {
+					return
+				}
+				defer releaseGroupEval(target)
+				c.evaluateGroupHeld(ctx, gen, proxies, target)
+			}(st)
+		}
+		wg.Wait()
 	}
 }
 
-func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[string]clashProxyEntry, tag string) {
-	c.mu.Lock()
-	st := c.groups[tag]
-	if st == nil {
-		c.mu.Unlock()
+func (c *FallbackController) evaluateGroupHeld(ctx context.Context, gen *fallbackGeneration, proxies map[string]clashProxyEntry, st *fallbackGroupState) {
+	if ctx.Err() != nil || gen == nil || gen.ctx.Err() != nil || st == nil {
 		return
 	}
+	c.mu.Lock()
 	spec := st.spec
-	baseURL := c.clashBaseURL
-	secret := c.clashSecret
 	expectedNow := st.expectedNow
 	mode := st.mode
 	primary := st.primary
 	c.mu.Unlock()
 
+	tag := spec.Tag
 	now := c.clock()
 	defer func() {
-		c.mu.Lock()
-		if cur := c.groups[tag]; cur != nil {
-			cur.nextProbeAt = c.clock().Add(cur.interval)
+		if gen.ctx.Err() != nil {
+			return
 		}
+		c.mu.Lock()
+		st.nextProbeAt = c.clock().Add(st.interval)
 		c.mu.Unlock()
 	}()
 
@@ -816,7 +1036,7 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 	// Step 1: Detect external/manual selector override via Clash API.
 	if actualNow != "" && expectedNow != "" && actualNow != expectedNow {
 		if spec.ManualOverrideMode == fallbackspec.ManualOverrideStrict {
-			if err := c.clashSelect(ctx, baseURL, secret, tag, expectedNow); err == nil {
+			if err := c.selectMember(ctx, gen, tag, expectedNow); err == nil {
 				actualNow = expectedNow
 				if c.logs != nil {
 					c.logs.Append("failover", "info", fmt.Sprintf("fallback group %q strict mode restored %q", tag, expectedNow))
@@ -850,7 +1070,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 
 	// Single-member or empty boundary: probe for observability, never thrash.
 	if len(spec.Members) <= 1 {
-		healthy, delay, seq, _ := c.probeMember(ctx, proxies, target, spec)
+		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		c.mu.Lock()
 		st.lastProbeAt = now
 		st.lastProbeLatencyMS = delay
@@ -879,7 +1102,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 
 	switch mode {
 	case fallbackModeAuto:
-		healthy, delay, seq, _ := c.probeMember(ctx, proxies, primary, spec)
+		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, primary, spec)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		c.mu.Lock()
 		st.lastProbeAt = now
 		st.lastProbeLatencyMS = delay
@@ -901,7 +1127,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 
 		if fails == 1 && len(spec.Members) > 1 {
 			// Pre-warm next candidate cache on first primary failure.
-			_, _, _, _ = c.probeMember(ctx, proxies, spec.Members[1], spec)
+			_, _, _, _ = c.probeMember(ctx, gen, proxies, spec.Members[1], spec)
+			if ctx.Err() != nil || gen.ctx.Err() != nil {
+				return
+			}
 		}
 		if fails < spec.MaxFailedTimes {
 			c.mu.Lock()
@@ -911,7 +1140,7 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 		}
 
 		// Failover immediately (never blocked by switch_cooldown).
-		c.failoverToNextHealthy(ctx, proxies, st, baseURL, secret, primary, "primary_failed")
+		c.failoverToNextHealthy(ctx, gen, proxies, st, primary, "primary_failed")
 
 	case fallbackModeFailover:
 		// 1. Check debounced priority failback across all higher-priority candidates (0..curIdx-1)
@@ -923,7 +1152,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 		if spec.AutoFailback && curIdx > 0 {
 			for idx := 0; idx < curIdx; idx++ {
 				cand := spec.Members[idx]
-				cHealthy, cDelay, cSeq, _ := c.probeMember(ctx, proxies, cand, spec)
+				cHealthy, cDelay, cSeq, _ := c.probeMember(ctx, gen, proxies, cand, spec)
+				if ctx.Err() != nil || gen.ctx.Err() != nil {
+					return
+				}
 				c.mu.Lock()
 				if st.recoverSuccesses == nil {
 					st.recoverSuccesses = make(map[string]int, len(spec.Members))
@@ -942,7 +1174,7 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 				c.mu.Unlock()
 
 				if cHealthy && recCount >= spec.RecoverSuccessTimes && cooldownOK {
-					if err := c.clashSelect(ctx, baseURL, secret, tag, cand); err == nil {
+					if err := c.selectMember(ctx, gen, tag, cand); err == nil {
 						newMode := fallbackModeFailover
 						reason := "higher_priority_backup_recovered"
 						if idx == 0 {
@@ -975,7 +1207,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 		}
 
 		// 2. Check current active backup health.
-		healthy, delay, seq, _ := c.probeMember(ctx, proxies, target, spec)
+		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		c.mu.Lock()
 		st.lastProbeAt = now
 		st.lastProbeLatencyMS = delay
@@ -994,12 +1229,15 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 		c.mu.Unlock()
 
 		if fails >= spec.MaxFailedTimes {
-			c.failoverToNextHealthy(ctx, proxies, st, baseURL, secret, target, "backup_failed")
+			c.failoverToNextHealthy(ctx, gen, proxies, st, target, "backup_failed")
 		}
 
 	case fallbackModeManualOverride:
 		// Rescue mode: do not auto-failback, but continue monitoring overridden target.
-		healthy, delay, seq, _ := c.probeMember(ctx, proxies, target, spec)
+		healthy, delay, seq, _ := c.probeMember(ctx, gen, proxies, target, spec)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		c.mu.Lock()
 		st.lastProbeAt = now
 		st.lastProbeLatencyMS = delay
@@ -1018,17 +1256,20 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 		c.mu.Unlock()
 
 		if fails >= spec.MaxFailedTimes {
-			c.failoverToNextHealthy(ctx, proxies, st, baseURL, secret, target, "manual_override_rescue")
+			c.failoverToNextHealthy(ctx, gen, proxies, st, target, "manual_override_rescue")
 		}
 
 	case fallbackModeDegraded:
 		// All members were unhealthy; scan in priority order and recover to first healthy member.
 		for idx, member := range spec.Members {
-			healthy, delay, _, _ := c.probeMember(ctx, proxies, member, spec)
+			healthy, delay, _, _ := c.probeMember(ctx, gen, proxies, member, spec)
+			if ctx.Err() != nil || gen.ctx.Err() != nil {
+				return
+			}
 			if !healthy {
 				continue
 			}
-			if err := c.clashSelect(ctx, baseURL, secret, tag, member); err != nil {
+			if err := c.selectMember(ctx, gen, tag, member); err != nil {
 				return
 			}
 			newMode := fallbackModeFailover
@@ -1064,9 +1305,10 @@ func (c *FallbackController) evaluateGroup(ctx context.Context, proxies map[stri
 
 func (c *FallbackController) failoverToNextHealthy(
 	ctx context.Context,
+	gen *fallbackGeneration,
 	proxies map[string]clashProxyEntry,
 	st *fallbackGroupState,
-	baseURL, secret, failedMember, reason string,
+	failedMember, reason string,
 ) {
 	spec := st.spec
 	now := c.clock()
@@ -1074,12 +1316,15 @@ func (c *FallbackController) failoverToNextHealthy(
 		if cand == failedMember {
 			continue
 		}
-		healthy, delay, _, _ := c.probeMember(ctx, proxies, cand, spec)
+		healthy, delay, _, _ := c.probeMember(ctx, gen, proxies, cand, spec)
+		if ctx.Err() != nil || gen.ctx.Err() != nil {
+			return
+		}
 		if !healthy {
 			continue
 		}
-		if err := c.clashSelect(ctx, baseURL, secret, spec.Tag, cand); err != nil {
-			if c.logs != nil {
+		if err := c.selectMember(ctx, gen, spec.Tag, cand); err != nil {
+			if c.logs != nil && ctx.Err() == nil && gen.ctx.Err() == nil {
 				c.logs.Append("failover", "error", fmt.Sprintf("fallback group %q failed to switch to %q: %v", spec.Tag, cand, err))
 			}
 			return
@@ -1105,6 +1350,9 @@ func (c *FallbackController) failoverToNextHealthy(
 		return
 	}
 
+	if ctx.Err() != nil || gen.ctx.Err() != nil {
+		return
+	}
 	c.mu.Lock()
 	st.mode = fallbackModeDegraded
 	st.lastReason = "all_members_unhealthy"
@@ -1125,21 +1373,34 @@ func isBuiltInAlwaysHealthy(tag string) bool {
 	}
 }
 
-func (c *FallbackController) probeMember(ctx context.Context, proxies map[string]clashProxyEntry, member string, spec fallbackspec.GroupSpec) (bool, int, uint64, error) {
+func (c *FallbackController) selectMember(ctx context.Context, gen *fallbackGeneration, groupTag, member string) error {
+	if gen == nil || gen.ctx.Err() != nil {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.clashSelect(ctx, gen.clashBaseURL, gen.clashSecret, groupTag, member)
+}
+
+func (c *FallbackController) probeMember(ctx context.Context, gen *fallbackGeneration, proxies map[string]clashProxyEntry, member string, spec fallbackspec.GroupSpec) (bool, int, uint64, error) {
 	if isBuiltInAlwaysHealthy(member) {
 		return true, 0, 0, nil
 	}
+	if gen == nil || gen.ctx.Err() != nil {
+		return false, 0, 0, context.Canceled
+	}
 
-	// Child managed fallback group inherits aggregate health (evaluated first via topological order).
+	// Child managed fallback group inherits aggregate health (evaluated in an earlier layer).
 	c.mu.Lock()
-	child, isManaged := c.groups[member]
+	child, isManaged := gen.groups[member]
 	var childHealthy bool
 	var childDelay int
 	if isManaged && child != nil {
 		childHealthy = child.mode != fallbackModeDegraded
 		childDelay = child.lastProbeLatencyMS
 	}
-	hub := c.hub
+	hub := gen.hub
 	c.mu.Unlock()
 	if isManaged {
 		return childHealthy, childDelay, 0, nil
@@ -1185,24 +1446,26 @@ func resolveLeafProxy(proxies map[string]clashProxyEntry, start string) string {
 	return cur
 }
 
-func (c *FallbackController) fetchProxies(ctx context.Context) (map[string]clashProxyEntry, error) {
-	c.mu.Lock()
-	baseURL := c.clashBaseURL
-	secret := c.clashSecret
-	c.mu.Unlock()
-	if baseURL == "" {
+func (c *FallbackController) fetchProxiesForGen(ctx context.Context, gen *fallbackGeneration) (map[string]clashProxyEntry, error) {
+	if gen == nil || gen.clashBaseURL == "" {
 		return nil, errors.New("clash API disabled")
+	}
+	if gen.ctx.Err() != nil {
+		return nil, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, fallbackSnapshotTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/proxies", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, gen.clashBaseURL+"/proxies", nil)
 	if err != nil {
 		return nil, err
 	}
-	if secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
+	if gen.clashSecret != "" {
+		req.Header.Set("Authorization", "Bearer "+gen.clashSecret)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
