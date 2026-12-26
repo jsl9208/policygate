@@ -480,6 +480,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		candFallbackSpec = req.FallbackSpec.BindConfig([]byte(rawJSON))
 		candFallbackSpec.Normalize()
 		if err := candFallbackSpec.Validate(); err != nil {
+			if len(persistedRevoked) > 0 {
+				s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
+			}
 			errText := s.logs.Redact(fmt.Sprintf("invalid fallback_spec: %v", err))
 			s.logs.Append("agent", "warn", fmt.Sprintf("apply rejected by fallback_spec validation (commit=%s): %s", commitSHA, errText))
 			return ApplyResponse{
@@ -904,6 +907,7 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 			appliedAt:      curApplied,
 			certGeneration: curCertGen,
 			watchConfig:    curWatchCfg,
+			fallbackSpec:   loadFallbackSpec(s.cfg.FallbackSpecPath(), fallbackspec.ConfigDigest(curRaw)),
 		}
 	}
 

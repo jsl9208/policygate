@@ -19,6 +19,20 @@ import (
 	"policygate/gateway/internal/fallbackspec"
 )
 
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !cond() {
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
 type mockClashServer struct {
 	mu             sync.Mutex
 	secret         string
@@ -211,8 +225,11 @@ func TestFallbackControllerSteadyIPFailoverAndFailbackWithSpecialChars(t *testin
 	ctrl.Apply(ctx, spec, "sha-v1", clashAPIInfo{Listen: mock.srv.URL, Secret: secret}, false)
 	defer ctrl.Stop()
 
-	// Wait briefly for initial reconcile to finish.
-	time.Sleep(50 * time.Millisecond)
+	// Wait for initial reconcile to finish.
+	waitForCondition(t, 2*time.Second, "initial reconcile", func() bool {
+		snap := ctrl.StatusSnapshot()
+		return len(snap.Groups) == 1 && snap.Groups[0].LastReason != "initialized"
+	})
 
 	// 1. Steady-IP: primary healthy with 450ms should NOT switch and should NOT probe backup.
 	advance(31 * time.Second)
@@ -323,7 +340,10 @@ func TestFallbackControllerManualOverrideRescueAndResume(t *testing.T) {
 	ctx := context.Background()
 	ctrl.Apply(ctx, spec, "sha-v1", clashAPIInfo{Listen: mock.srv.URL}, false)
 	defer ctrl.Stop()
-	time.Sleep(50 * time.Millisecond)
+	waitForCondition(t, 2*time.Second, "initial reconcile (manual override test)", func() bool {
+		snap := ctrl.StatusSnapshot()
+		return len(snap.Groups) == 1 && snap.Groups[0].LastReason != "initialized"
+	})
 
 	// User manually switches to US-2 in Clash API.
 	mock.setProxy("us-region", "Selector", "US-2")
@@ -400,7 +420,10 @@ func TestFallbackControllerNestedGroupsAndDegraded(t *testing.T) {
 	ctx := context.Background()
 	ctrl.Apply(ctx, spec, "sha-nested", clashAPIInfo{Listen: mock.srv.URL}, false)
 	defer ctrl.Stop()
-	time.Sleep(50 * time.Millisecond)
+	waitForCondition(t, 2*time.Second, "initial reconcile (nested test)", func() bool {
+		snap := ctrl.StatusSnapshot()
+		return len(snap.Groups) == 2 && snap.Groups[0].LastReason != "initialized" && snap.Groups[1].LastReason != "initialized"
+	})
 
 	// Single tick evaluates region-a first (degraded) then scene-top (switches to direct).
 	ctrl.runOnce(ctx, true)
@@ -481,11 +504,9 @@ func TestFallbackControllerCacheFileResetOnNewConfigAndZeroGoroutineLeak(t *test
 	ctrl.Stop()
 	ctrl.httpClient.CloseIdleConnections()
 	mock.srv.CloseClientConnections()
-	time.Sleep(50 * time.Millisecond)
-	afterGoroutines := runtime.NumGoroutine()
-	if afterGoroutines > baseGoroutines+2 {
-		t.Fatalf("possible goroutine leak: before=%d after=%d", baseGoroutines, afterGoroutines)
-	}
+	waitForCondition(t, 2*time.Second, "goroutines to settle after Stop", func() bool {
+		return runtime.NumGoroutine() <= baseGoroutines+2
+	})
 }
 
 func TestProbeHubSingleflightAndConcurrencyCap(t *testing.T) {
@@ -1678,4 +1699,149 @@ func TestFallbackStalePeriodicSnapshotDoesNotRevertResume(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFallbackImmediateResumeAfterManualSwitch(t *testing.T) {
+	mock := newMockClashServer(t, "")
+	mock.setProxy("us-region", "Selector", "US-1")
+	mock.setProxy("US-1", "Trojan", "")
+	mock.setProxy("US-2", "Trojan", "")
+	mock.setDelay("US-1", 40)
+	mock.setDelay("US-2", 80)
+
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	ctrl := NewFallbackController(NewLogBuffer(100, ""))
+	ctrl.clock = func() time.Time { return now }
+
+	spec := &fallbackspec.Spec{
+		Version: fallbackspec.SchemaVersion,
+		Groups: []fallbackspec.GroupSpec{
+			{
+				Tag:                 "us-region",
+				Kind:                "region",
+				Members:             []string{"US-1", "US-2"},
+				IntervalSec:         60,
+				MaxFailedTimes:      2,
+				RecoverSuccessTimes: 1,
+				SwitchCooldownSec:   30,
+				AutoFailback:        true,
+			},
+		},
+	}
+
+	ctx := context.Background()
+	ctrl.Apply(ctx, spec, "sha-imm", clashAPIInfo{Listen: mock.srv.URL}, false)
+	defer ctrl.Stop()
+	waitForCondition(t, 2*time.Second, "initial reconcile (immediate resume)", func() bool {
+		snap := ctrl.StatusSnapshot()
+		return len(snap.Groups) == 1 && snap.Groups[0].LastReason != "initialized"
+	})
+
+	// User manually switches to US-2 in Clash API, and IMMEDIATELY calls Resume
+	// BEFORE any periodic tick has observed the manual change.
+	mock.setProxy("us-region", "Selector", "US-2")
+	resumed, err := ctrl.Resume(ctx, "us-region")
+	if err != nil {
+		t.Fatalf("immediate Resume failed: %v", err)
+	}
+	if resumed != 1 {
+		t.Fatalf("expected resumed=1, got %d", resumed)
+	}
+	snap := ctrl.StatusSnapshot()
+	if len(snap.Groups) != 1 || snap.Groups[0].Mode == fallbackModeManualOverride {
+		t.Fatalf("expected immediate Resume to exit manual_override in one call, got %+v", snap.Groups)
+	}
+	if mock.getNow("us-region") != "US-1" || snap.Groups[0].Mode != fallbackModeAuto {
+		t.Fatalf("expected immediate Resume to recover back to US-1/auto, got now=%q status=%+v", mock.getNow("us-region"), snap.Groups[0])
+	}
+}
+
+func TestHandleFallbackResumeStrictValidation(t *testing.T) {
+	_, _, udsClient, token, _ := startTestEnv(t, true)
+
+	mockClash := newMockClashServer(t, "")
+	mockClash.setProxy("us-group", "Selector", "US-1")
+	mockClash.setProxy("US-1", "Trojan", "")
+	mockClash.setProxy("US-2", "Trojan", "")
+	mockClash.setDelay("US-1", 30)
+	mockClash.setDelay("US-2", 60)
+
+	cfg := `{"outbounds":[{"type":"selector","tag":"us-group","outbounds":["US-1","US-2"],"default":"US-1"},{"type":"direct","tag":"direct"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":"` + mockClash.srv.URL + `"}}}`
+	resp, r1 := doAuthedJSON(t, udsClient, http.MethodPost, "/v1/apply", token, map[string]any{
+		"config_json": cfg,
+		"fallback_spec": map[string]any{
+			"version": 1,
+			"groups":  []map[string]any{{"tag": "us-group", "kind": "region", "members": []string{"US-1", "US-2"}, "interval_sec": 30, "auto_failback": true}},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || r1["ok"] != true {
+		t.Fatalf("apply failed (%d): %v", resp.StatusCode, r1)
+	}
+
+	postRaw := func(rawBody string) int {
+		req, err := http.NewRequest(http.MethodPost, "http://unix/v1/fallback/resume", strings.NewReader(rawBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := udsClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+
+	// Strict validation: unknown fields, trailing JSON, non-string/null/blank group -> 400.
+	for _, bad := range []string{
+		`{"gruop":"us-group"}`,
+		`{"group":42}`,
+		`{"group":null}`,
+		`{"group":"   "}`,
+		`{"group":"us-group"}{"extra":1}`,
+	} {
+		if code := postRaw(bad); code != http.StatusBadRequest {
+			t.Errorf("POST /v1/fallback/resume %s: got %d, want 400", bad, code)
+		}
+	}
+
+	// Unknown group -> 404.
+	if code := postRaw(`{"group":"NO-SUCH-GROUP"}`); code != http.StatusNotFound {
+		t.Errorf("POST /v1/fallback/resume unknown group: got %d, want 404", code)
+	}
+
+	// Valid empty body and {} -> 200.
+	for _, okBody := range []string{"", "{}"} {
+		if code := postRaw(okBody); code != http.StatusOK {
+			t.Errorf("POST /v1/fallback/resume %q: got %d, want 200", okBody, code)
+		}
+	}
+}
+
+func TestLoadFallbackSpecRejectsEmptySHAAndApplyRejectsCycle(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, ".fallback_spec.json")
+	raw := `{"version":1,"groups":[{"tag":"US","kind":"region","members":["US-1"],"interval_sec":30}]}`
+	if err := os.WriteFile(specPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadFallbackSpec(specPath, "expected-sha"); got != nil {
+		t.Fatalf("expected loadFallbackSpec to reject empty config_sha256 when expectedConfigSHA is non-empty, got %+v", got)
+	}
+
+	ctrl := NewFallbackController(NewLogBuffer(50, ""))
+	cyclic := &fallbackspec.Spec{
+		Version: fallbackspec.SchemaVersion,
+		Groups: []fallbackspec.GroupSpec{
+			{Tag: "A", Kind: "scene", Members: []string{"B"}},
+			{Tag: "B", Kind: "scene", Members: []string{"A"}},
+		},
+	}
+	ctrl.Apply(context.Background(), cyclic, "sha-cycle", clashAPIInfo{Listen: "127.0.0.1:9090"}, false)
+	defer ctrl.Stop()
+	snap := ctrl.StatusSnapshot()
+	if snap.Enabled || snap.Reason != "invalid_fallback_cycle" {
+		t.Fatalf("expected controller disabled with invalid_fallback_cycle, got %+v", snap)
+	}
 }

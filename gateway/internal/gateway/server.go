@@ -441,15 +441,33 @@ func (s *Server) handleFallbackResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Group string `json:"group"`
+		Group json.RawMessage `json:"group"`
 	}
-	if r.ContentLength != 0 {
-		if err := s.decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
-			writeDecodeError(w, err)
+	if err := s.decodeStrictJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeDecodeError(w, err)
+		return
+	}
+	groupTag := ""
+	if len(req.Group) > 0 {
+		trimmedRaw := strings.TrimSpace(string(req.Group))
+		if trimmedRaw == "null" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "group must be a non-empty string when provided",
+			})
 			return
 		}
+		var parsed string
+		if err := json.Unmarshal(req.Group, &parsed); err != nil || strings.TrimSpace(parsed) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "group must be a non-empty string when provided",
+			})
+			return
+		}
+		groupTag = strings.TrimSpace(parsed)
 	}
-	resumed, err := s.supervisor.ResumeFallback(r.Context(), req.Group)
+	resumed, err := s.supervisor.ResumeFallback(r.Context(), groupTag)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "not found") {
