@@ -90,6 +90,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/rollback", s.handleRollback)
 	s.mux.HandleFunc("/v1/logs", s.handleLogs)
 	s.mux.HandleFunc("/v1/logs/failover", s.handleFailoverLogs)
+	s.mux.HandleFunc("/v1/fallback/status", s.handleFallbackStatus)
+	s.mux.HandleFunc("/v1/fallback/resume", s.handleFallbackResume)
 	s.mux.HandleFunc("/v1/diagnostics", s.handleDiagnostics)
 	s.mux.HandleFunc("/v1/diagnostics/pbr-return", s.handleDiagnostics)
 }
@@ -422,6 +424,51 @@ func (s *Server) handleFailoverLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.RawQuery = q.Encode()
 	s.handleLogs(w, r)
+}
+
+func (s *Server) handleFallbackStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.supervisor.FallbackStatus())
+}
+
+func (s *Server) handleFallbackResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var req struct {
+		Group string `json:"group"`
+	}
+	if r.ContentLength != 0 {
+		if err := s.decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	}
+	resumed, err := s.supervisor.ResumeFallback(r.Context(), req.Group)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		} else if strings.Contains(err.Error(), "not enabled") {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"resumed": resumed,
+		"status":  s.supervisor.FallbackStatus(),
+	})
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
