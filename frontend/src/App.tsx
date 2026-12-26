@@ -46,26 +46,35 @@ import {
 } from "./utils/router";
 import {
   createDelayedLoadingController,
+  DASHBOARD_BG_SURFACES,
   LOADING_REVEAL_DELAY_MS,
-  persistThemePreference,
+  persistAppTheme,
+  readDashboardTheme,
   readInitialDarkTheme,
   resolveStartupViewState,
+  syncDashboardDocumentTheme,
+  syncPanelDocumentTheme,
   THEME_BG_COLORS,
 } from "./utils/startup";
 import { displayVer } from "./utils/systemUpdate";
 
-function useDelayedLoading(active: boolean, delayMs = LOADING_REVEAL_DELAY_MS): boolean {
-  const [visible, setVisible] = useState(false);
+function useDelayedLoading(
+  active: boolean,
+  delayMs = LOADING_REVEAL_DELAY_MS,
+  initialVisible = false
+): boolean {
+  const [visible, setVisible] = useState(() => Boolean(active && initialVisible));
   const controllerRef = useRef<ReturnType<typeof createDelayedLoadingController> | null>(null);
 
   useEffect(() => {
-    const controller = createDelayedLoadingController(setVisible, delayMs);
+    const controller = createDelayedLoadingController(setVisible, delayMs, undefined, initialVisible);
     controllerRef.current = controller;
+    controller.update(active);
     return () => {
       controller.dispose();
       controllerRef.current = null;
     };
-  }, [delayMs]);
+  }, [delayMs, initialVisible]);
 
   useEffect(() => {
     controllerRef.current?.update(active);
@@ -90,11 +99,15 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
 
 export function App() {
   const logoutBusyRef = useRef(false);
+  const authLoadingRevealedRef = useRef(false);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loginGuideOpen, setLoginGuideOpen] = useState(false);
   const showAuthLoading = useDelayedLoading(!auth && !error);
+  if (showAuthLoading) {
+    authLoadingRevealedRef.current = true;
+  }
 
   useEffect(() => {
     let revision = 0;
@@ -163,7 +176,9 @@ export function App() {
     );
   }
 
-  if (auth.auth_required && !auth.authenticated) return (
+  if (auth.auth_required && !auth.authenticated) {
+    authLoadingRevealedRef.current = false;
+    return (
     <main className="min-h-screen grid place-items-center p-6 pg-app-shell">
       <form className="pp-card pg-page-enter p-8 space-y-5 w-full max-w-sm" onSubmit={async (event) => {
         event.preventDefault();
@@ -208,13 +223,15 @@ export function App() {
         initialTab="rescue"
       />
     </main>
-  );
+    );
+  }
 
   const logout = async (all: boolean) => {
     if (logoutBusyRef.current) return;
     logoutBusyRef.current = true;
     try {
       await api.logout({ all });
+      authLoadingRevealedRef.current = false;
       setError("");
       setAuth({ auth_required: true, authenticated: false });
     } catch {
@@ -226,6 +243,7 @@ export function App() {
   return (
     <ToastProvider>
       <Panel
+        initialLoadingVisible={authLoadingRevealedRef.current}
         onLogout={auth.auth_required ? () => logout(false) : undefined}
         onLogoutAll={auth.auth_required ? () => logout(true) : undefined}
       />
@@ -233,19 +251,23 @@ export function App() {
   );
 }
 
-function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?: () => void }) {
+function Panel({
+  initialLoadingVisible = false,
+  onLogout,
+  onLogoutAll,
+}: {
+  initialLoadingVisible?: boolean;
+  onLogout?: () => void;
+  onLogoutAll?: () => void;
+}) {
   const router = useMemo(() => createBrowserRouter(window), []);
   const [route, setRoute] = useState<RouteState>(
     () => parseRoute(window.location.pathname, window.location.search).route
   );
   const tab = route.tab;
   const onDashboard = tab === "dashboard";
-  const [dark, setDark] = useState<boolean>(() =>
-    readInitialDarkTheme(
-      typeof window !== "undefined" ? window.localStorage : null,
-      typeof window !== "undefined" && window.matchMedia ? window.matchMedia.bind(window) : null
-    )
-  );
+  const dashboardTheme = onDashboard ? readDashboardTheme() : null;
+  const [dark, setDark] = useState<boolean>(() => readInitialDarkTheme());
 
   const [policyData, setPolicyData] = useState<PolicyResponse | null>(null);
   const [nodesData, setNodesData] = useState<NodesResponse | null>(null);
@@ -256,7 +278,11 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
-  const showPanelLoading = useDelayedLoading(loading && !loadErr);
+  const showPanelLoading = useDelayedLoading(
+    loading && !loadErr,
+    LOADING_REVEAL_DELAY_MS,
+    initialLoadingVisible
+  );
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const hasPolicyDataRef = useRef(false);
@@ -308,22 +334,13 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   }, [router]);
 
   useLayoutEffect(() => {
-    const root = document.documentElement;
-    const meta = document.querySelector('meta[name="theme-color"]');
     if (onDashboard) {
-      root.dataset.theme = "dark";
-      root.style.colorScheme = "dark";
-      root.style.backgroundColor = "";
-      meta?.setAttribute("content", THEME_BG_COLORS.dashboard);
+      syncDashboardDocumentTheme(dashboardTheme ?? "dark");
       return;
     }
-    const nextTheme = dark ? "dark" : "light";
-    root.dataset.theme = nextTheme;
-    root.style.colorScheme = nextTheme;
-    root.style.backgroundColor = "";
-    meta?.setAttribute("content", dark ? THEME_BG_COLORS.dark : THEME_BG_COLORS.light);
-    persistThemePreference(window.localStorage, dark);
-  }, [dark, onDashboard]);
+    syncPanelDocumentTheme(dark);
+    persistAppTheme(dark);
+  }, [dark, onDashboard, dashboardTheme]);
 
   const syncCoordinatorFlags = useCallback(() => {
     const coordinator = policyCoordinatorRef.current;
@@ -664,8 +681,23 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
   });
 
   if (!showWizard && onDashboard) {
+    const activeDashboardTheme = dashboardTheme ?? "dark";
     return (
-      <React.Suspense fallback={<div className="min-h-screen" style={{ background: THEME_BG_COLORS.dashboard }} />}>
+      <React.Suspense
+        fallback={
+          <div
+            className="min-h-screen"
+            data-dashboard-theme={activeDashboardTheme}
+            style={{
+              background: DASHBOARD_BG_SURFACES[activeDashboardTheme],
+              backgroundColor:
+                activeDashboardTheme === "light"
+                  ? THEME_BG_COLORS.dashboardLight
+                  : THEME_BG_COLORS.dashboardDark,
+            }}
+          />
+        }
+      >
         <Dashboard onExit={() => navigateTab("overview")} />
       </React.Suspense>
     );

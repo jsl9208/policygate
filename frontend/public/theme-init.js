@@ -14,9 +14,18 @@
   var bg = "#f6f6f4";
 
   if (isDashboard) {
-    theme = "dark";
-    bg = "#030a16";
+    var savedDashboard = null;
+    try {
+      savedDashboard =
+        window.localStorage && window.localStorage.getItem("pp-dashboard-theme");
+    } catch (e) {
+      savedDashboard = null;
+    }
+    theme = savedDashboard === "light" ? "light" : "dark";
+    bg = theme === "light" ? "#f4f7fb" : "#030a16";
+    root.dataset.dashboardTheme = theme;
   } else {
+    delete root.dataset.dashboardTheme;
     var saved = null;
     try {
       saved = window.localStorage && window.localStorage.getItem("pp-theme");
