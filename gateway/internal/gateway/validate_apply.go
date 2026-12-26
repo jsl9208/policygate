@@ -1265,7 +1265,9 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 			if err := s.writeLKGMeta(s.cfg.LKGPath()+".generation.json", raw, gen, appliedAt, snapCertGen, snapWatchCfg); err != nil {
 				return nil, fmt.Errorf("write LKG generation metadata: %w", err)
 			}
-			_ = writeFallbackSpec(s.cfg.FallbackSpecLKGPath(), snap.fallbackSpec)
+			if err := writeFallbackSpec(s.cfg.FallbackSpecLKGPath(), snap.fallbackSpec); err != nil {
+				return nil, fmt.Errorf("write LKG fallback spec: %w", err)
+			}
 			return &snap, nil
 		}
 	}
@@ -1330,7 +1332,9 @@ func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration,
 	if err := writeGenerationMetaWithCert(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt, snap.certGeneration, snap.watchConfig); err != nil {
 		return fmt.Errorf("restore generation metadata: %w", err)
 	}
-	_ = writeFallbackSpec(s.cfg.FallbackSpecPath(), snap.fallbackSpec)
+	if err := writeFallbackSpec(s.cfg.FallbackSpecPath(), snap.fallbackSpec); err != nil {
+		return fmt.Errorf("restore fallback spec: %w", err)
+	}
 	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)
 	s.reconfigureFallback(true)
 	return nil

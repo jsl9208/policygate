@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -510,9 +512,9 @@ func TestProbeHubSingleflightAndConcurrencyCap(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, delay, err := hub.Probe(context.Background(), "same-node", "http://cp.cloudflare.com/generate_204", 3000, time.Second)
-			if err != nil || !ok || delay != 42 {
-				t.Errorf("unexpected probe result: ok=%v delay=%d err=%v", ok, delay, err)
+			ok, delay, seq, err := hub.Probe(context.Background(), "same-node", "http://cp.cloudflare.com/generate_204", 3000, time.Second)
+			if err != nil || !ok || delay != 42 || seq == 0 {
+				t.Errorf("unexpected probe result: ok=%v delay=%d seq=%d err=%v", ok, delay, seq, err)
 			}
 		}()
 	}
@@ -521,7 +523,7 @@ func TestProbeHubSingleflightAndConcurrencyCap(t *testing.T) {
 		wg.Add(1)
 		go func(node string) {
 			defer wg.Done()
-			_, _, _ = hub.Probe(context.Background(), node, "http://cp.cloudflare.com/generate_204", 3000, time.Second)
+			_, _, _, _ = hub.Probe(context.Background(), node, "http://cp.cloudflare.com/generate_204", 3000, time.Second)
 		}(n)
 	}
 	wg.Wait()
@@ -531,5 +533,297 @@ func TestProbeHubSingleflightAndConcurrencyCap(t *testing.T) {
 	}
 	if maxSeen.Load() > 2 {
 		t.Fatalf("expected max concurrency <= 2, got %d", maxSeen.Load())
+	}
+}
+
+func TestFallbackResumeScopedAndSampleDeduplicated(t *testing.T) {
+	mock := newMockClashServer(t, "")
+	mock.setProxy("A", "Selector", "a1")
+	mock.setProxy("D", "Selector", "d1")
+	mock.setProxy("B", "Selector", "b1")
+	mock.setDelay("a1", 20)
+	mock.setDelay("a2", 20)
+	mock.setDelay("d1", 20)
+	mock.setDelay("d2", 20)
+	mock.setDelay("b1", 0) // B fails once
+	mock.setDelay("b2", 20)
+
+	ctrl := NewFallbackController(NewLogBuffer(100))
+	t0 := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+	ctrl.clock = func() time.Time { return t0.Add(time.Duration(ticks.Load()) * time.Second) }
+
+	spec := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{
+			{Tag: "A", Kind: "region", Members: []string{"a1", "a2"}, IntervalSec: 60, MaxFailedTimes: 3, AutoFailback: true, RecoverSuccessTimes: 1},
+			{Tag: "D", Kind: "region", Members: []string{"d1", "d2"}, IntervalSec: 60, MaxFailedTimes: 3, AutoFailback: true, RecoverSuccessTimes: 1},
+			{Tag: "B", Kind: "region", Members: []string{"b1", "b2"}, IntervalSec: 60, MaxFailedTimes: 3, AutoFailback: true, RecoverSuccessTimes: 1},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctrl.Apply(ctx, spec, "sha-scope", clashAPIInfo{Listen: mock.srv.URL}, false)
+	defer ctrl.Stop()
+
+	for ctrl.StatusSnapshot().Groups[2].ActualNow == "" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initialization timeout")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Put A and D in manual_override, let B observe 1 failure.
+	mock.setProxy("A", "Selector", "a2")
+	mock.setProxy("D", "Selector", "d2")
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+
+	ctrl.mu.Lock()
+	bNextBefore := ctrl.groups["B"].nextProbeAt
+	ctrl.mu.Unlock()
+	if got := ctrl.StatusSnapshot().Groups[2].ConsecutiveFailures; got != 1 {
+		t.Fatalf("expected B failures=1, got %d", got)
+	}
+	if ctrl.StatusSnapshot().Groups[0].Mode != fallbackModeManualOverride || ctrl.StatusSnapshot().Groups[1].Mode != fallbackModeManualOverride {
+		t.Fatalf("expected A and D in manual_override")
+	}
+
+	// Now b1 recovers, while still inside B's cache window resume A and D sequentially.
+	mock.setDelay("b1", 20)
+	for _, tag := range []string{"A", "D"} {
+		resumed, err := ctrl.Resume(ctx, tag)
+		if err != nil || resumed != 1 {
+			t.Fatalf("Resume(%s) failed: resumed=%d err=%v", tag, resumed, err)
+		}
+	}
+
+	// B must remain untouched: still on b1, failures still 1, nextProbeAt unchanged, probe count still 1.
+	ctrl.mu.Lock()
+	bNextAfter := ctrl.groups["B"].nextProbeAt
+	ctrl.mu.Unlock()
+	if !bNextAfter.Equal(bNextBefore) {
+		t.Fatalf("Resume altered unrelated group B schedule: before=%v after=%v", bNextBefore, bNextAfter)
+	}
+	if got := mock.getNow("B"); got != "b1" {
+		t.Fatalf("unrelated group B switched to %q on single failure", got)
+	}
+	if got := ctrl.StatusSnapshot().Groups[2].ConsecutiveFailures; got != 1 {
+		t.Fatalf("unrelated group B failures mutated to %d, want 1", got)
+	}
+	if calls := mock.getDelayCalls("b1"); calls != 1 {
+		t.Fatalf("expected b1 probed once, got %d", calls)
+	}
+
+	// Even if runOnce overlaps within cache TTL for B, the same cached sample must not increment failures again.
+	mock.setDelay("b1", 0)
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false) // fresh failure #2
+	if got := ctrl.StatusSnapshot().Groups[2].ConsecutiveFailures; got != 2 {
+		t.Fatalf("expected B failures=2, got %d", got)
+	}
+	// Repeat evaluation immediately inside TTL (clock not advanced): cached sample seq is identical -> must NOT reach 3.
+	ctrl.runOnce(ctx, true)
+	if got := ctrl.StatusSnapshot().Groups[2].ConsecutiveFailures; got != 2 {
+		t.Fatalf("cached sample double-counted B failures: got %d, want 2", got)
+	}
+	if got := mock.getNow("B"); got != "b1" {
+		t.Fatalf("cached sample caused premature failover to %q", got)
+	}
+
+	// Config switch (Apply new generation) with subsequent Resume remains clean and race-free.
+	spec2 := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{
+			{Tag: "A", Kind: "region", Members: []string{"a1", "a2"}, IntervalSec: 60, MaxFailedTimes: 3, AutoFailback: true, RecoverSuccessTimes: 1},
+		},
+	}
+	ctrl.Apply(ctx, spec2, "sha-scope-v2", clashAPIInfo{Listen: mock.srv.URL}, false)
+	if _, err := ctrl.Resume(ctx, "B"); err == nil {
+		t.Fatalf("expected error resuming removed group B after config switch")
+	}
+}
+
+func TestFallbackPriorityFailbackMultiBackup(t *testing.T) {
+	mock := newMockClashServer(t, "")
+	mock.setProxy("G", "Selector", "C") // reconciled cached backup C
+	mock.setDelay("A", 0)               // primary down
+	mock.setDelay("B", 20)              // higher-priority backup healthy
+	mock.setDelay("C", 30)              // current lower-priority backup healthy
+
+	ctrl := NewFallbackController(NewLogBuffer(100))
+	t0 := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+	ctrl.clock = func() time.Time { return t0.Add(time.Duration(ticks.Load()) * time.Second) }
+
+	spec := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{
+			{
+				Tag:                 "G",
+				Kind:                "region",
+				Members:             []string{"A", "B", "C"},
+				IntervalSec:         60,
+				MaxFailedTimes:      3,
+				RecoverSuccessTimes: 2,
+				SwitchCooldownSec:   30,
+				AutoFailback:        true,
+				ManualOverrideMode:  fallbackspec.ManualOverrideRescue,
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctrl.Apply(ctx, spec, "sha-prio", clashAPIInfo{Listen: mock.srv.URL}, false)
+	defer ctrl.Stop()
+
+	for ctrl.StatusSnapshot().Groups[0].ActualNow == "" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initialization timeout")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// 1. A stays down, B & C healthy -> after 2 recover successes, fail back C -> B.
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false) // B recover 1/2
+	if got := mock.getNow("G"); got != "C" {
+		t.Fatalf("switched too early on 1st B probe: got %q", got)
+	}
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false) // B recover 2/2 -> switch to B
+	if got := mock.getNow("G"); got != "B" {
+		t.Fatalf("expected failback to higher-priority healthy backup B, got %q", got)
+	}
+	if snap := ctrl.StatusSnapshot().Groups[0]; snap.Mode != fallbackModeFailover || snap.LastReason != "higher_priority_backup_recovered" {
+		t.Fatalf("unexpected state after failback to B: %+v", snap)
+	}
+
+	// 2. Now primary A recovers -> after 2 recover successes + cooldown, fail back B -> A.
+	mock.setDelay("A", 15)
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false) // A recover 1/2
+	if got := mock.getNow("G"); got != "B" {
+		t.Fatalf("switched to A too early: got %q", got)
+	}
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false) // A recover 2/2 -> switch to A
+	if got := mock.getNow("G"); got != "A" {
+		t.Fatalf("expected failback to primary A, got %q", got)
+	}
+	if mode := ctrl.StatusSnapshot().Groups[0].Mode; mode != fallbackModeAuto {
+		t.Fatalf("expected auto mode after primary recovery, got %q", mode)
+	}
+
+	// 3. Manual override to C while A & B are healthy -> must NOT auto-failback.
+	mock.setProxy("G", "Selector", "C")
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if mode := ctrl.StatusSnapshot().Groups[0].Mode; mode != fallbackModeManualOverride {
+		t.Fatalf("expected manual_override, got %q", mode)
+	}
+	ticks.Add(61)
+	ctrl.runOnce(ctx, false)
+	if got := mock.getNow("G"); got != "C" {
+		t.Fatalf("manual_override should not failback to A/B while C is healthy, got %q", got)
+	}
+
+	// 4. AutoFailback=false -> stays on C even when B is healthy.
+	specNoFailback := &fallbackspec.Spec{
+		Version: 1,
+		Groups: []fallbackspec.GroupSpec{
+			{
+				Tag:                 "G",
+				Kind:                "region",
+				Members:             []string{"A", "B", "C"},
+				IntervalSec:         60,
+				MaxFailedTimes:      3,
+				RecoverSuccessTimes: 2,
+				SwitchCooldownSec:   30,
+				AutoFailback:        false,
+			},
+		},
+	}
+	mock.setDelay("A", 0)
+	mock.setProxy("G", "Selector", "C")
+	ctrl.Apply(ctx, specNoFailback, "sha-nofailback", clashAPIInfo{Listen: mock.srv.URL}, false)
+	for ctrl.StatusSnapshot().Groups[0].ActualNow == "" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("initialization timeout")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	for i := 0; i < 3; i++ {
+		ticks.Add(61)
+		ctrl.runOnce(ctx, false)
+	}
+	if got := mock.getNow("G"); got != "C" {
+		t.Fatalf("auto_failback=false must stay on C, got %q", got)
+	}
+}
+
+func TestWriteFallbackSpecBackupAndRestoreErrorPropagation(t *testing.T) {
+	dir := t.TempDir()
+	fakeSB := filepath.Join(dir, "fake-singbox.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then exit 0; fi\nexec sleep 30\n"
+	if err := os.WriteFile(fakeSB, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	rawCfg := []byte(`{"log":{"level":"info"}}`)
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fallbackspec.ConfigDigest(rawCfg)
+	spec := &fallbackspec.Spec{
+		Version:      1,
+		ConfigSHA256: digest,
+		Groups:       []fallbackspec.GroupSpec{{Tag: "G", Kind: "region", Members: []string{"a", "b"}}},
+	}
+
+	// 1. backupActive propagates LKG fallback spec write error.
+	sup1 := NewSupervisor(Config{
+		ConfigPath: cfgPath,
+		SingBoxBin: fakeSB,
+	}, NewLogBuffer(50), nil)
+	sup1.activePath = cfgPath
+	sup1.activeSHA256 = digest
+	sup1.commitSHA = "sha-active"
+	sup1.running = true
+	if err := writeFallbackSpec(sup1.cfg.FallbackSpecPath(), spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sup1.cfg.FallbackSpecLKGPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := sup1.backupActive(ctx); err == nil || !strings.Contains(err.Error(), "write LKG fallback spec") {
+		t.Fatalf("expected backupActive to propagate fallback spec write error, got: %v", err)
+	}
+
+	// 2. restoreSnapshot propagates active fallback spec write error.
+	dir2 := t.TempDir()
+	sup2 := NewSupervisor(Config{
+		ConfigPath: filepath.Join(dir2, "config.json"),
+		SingBoxBin: fakeSB,
+	}, NewLogBuffer(50), nil)
+	defer sup2.Shutdown(context.Background())
+	if err := os.MkdirAll(sup2.cfg.FallbackSpecPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snap := configSnapshot{
+		raw:          rawCfg,
+		commit:       "sha-restore",
+		fallbackSpec: spec,
+	}
+	if err := sup2.restoreSnapshot(snap, 2*time.Second, false); err == nil || !strings.Contains(err.Error(), "restore fallback spec") {
+		t.Fatalf("expected restoreSnapshot to propagate fallback spec write error, got: %v", err)
 	}
 }
