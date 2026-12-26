@@ -870,7 +870,7 @@ function Panel({
         {/* Main View */}
         <main
           className={`flex-1 min-w-0 p-3.5 sm:p-4 md:p-7 overflow-y-auto ${
-            showDirtyBanner ? "pb-40 md:pb-20" : "pb-28 md:pb-12"
+            showDirtyBanner ? "pb-36 md:pb-20" : "pb-24 md:pb-12"
           }`}
         >
           <div className="max-w-6xl mx-auto">
@@ -1047,7 +1047,7 @@ function Panel({
       {/* Sticky Dirty-Draft Banner (shown whenever draft has unpublished edits outside Publish page) */}
       {showDirtyBanner && (
         <div
-          className={`fixed ${appVersionLabel ? "bottom-20" : "bottom-16"} left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter`}
+          className="fixed bottom-16 left-3 right-3 md:bottom-5 md:left-auto md:right-6 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl shadow-lg text-xs pg-glass-bar pg-page-enter"
           style={{
             border: "1px solid var(--warning)",
             boxShadow: "0 10px 28px rgba(0,0,0,0.22), inset 0 1px 0 var(--glass-rim)",
@@ -1068,64 +1068,47 @@ function Panel({
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 flex flex-col pg-glass-bar"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"
         style={{ borderTop: "1px solid var(--border)" }}
       >
-        <div className="relative grid grid-cols-9 h-14">
-          {mobileNavIndex >= 0 && (
-            <div
-              aria-hidden="true"
-              className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
-              style={{
-                width: `${100 / NAV_ITEMS.length}%`,
-                transform: `translateX(${mobileNavIndex * 100}%)`,
-              }}
-            >
-              <div
-                className="mx-auto w-7 h-full rounded-full"
-                style={{
-                  background: "var(--accent)",
-                  boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
-                }}
-              />
-            </div>
-          )}
-          {NAV_ITEMS.map((item) => {
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => navigateTab(item.id)}
-                className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
-                style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
-              >
-                {item.icon}
-                <span className="truncate max-w-full">{item.shortLabel}</span>
-                {item.id === "publish" && (dirty || !hasLive) && (
-                  <span
-                    className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
-                    style={{ background: "var(--warning)" }}
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-        {appVersionLabel && (
-          <button
-            type="button"
-            onClick={() => navigateTab("settings")}
-            title={`PolicyGate ${appVersionRaw}（点击前往系统设置）`}
-            data-testid="mobile-nav-app-version"
-            className="w-full py-0.5 px-2 text-[10px] leading-tight mono text-center truncate cursor-pointer bg-transparent border-0 opacity-75"
+        {mobileNavIndex >= 0 && (
+          <div
+            aria-hidden="true"
+            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
             style={{
-              color: "var(--text-muted)",
-              borderTop: "1px solid color-mix(in srgb, var(--border) 60%, transparent)",
+              width: `${100 / NAV_ITEMS.length}%`,
+              transform: `translateX(${mobileNavIndex * 100}%)`,
             }}
           >
-            PolicyGate {appVersionLabel}
-          </button>
+            <div
+              className="mx-auto w-7 h-full rounded-full"
+              style={{
+                background: "var(--accent)",
+                boxShadow: "0 0 8px color-mix(in srgb, var(--accent) 65%, transparent)",
+              }}
+            />
+          </div>
         )}
+        {NAV_ITEMS.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => navigateTab(item.id)}
+              className="flex flex-col items-center justify-center gap-0.5 text-[10px] px-0.5 cursor-pointer relative transition-colors duration-150"
+              style={{ color: active ? "var(--accent)" : "var(--text-secondary)", fontWeight: active ? 600 : 400 }}
+            >
+              {item.icon}
+              <span className="truncate max-w-full">{item.shortLabel}</span>
+              {item.id === "publish" && (dirty || !hasLive) && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full absolute top-1.5 right-2"
+                  style={{ background: "var(--warning)" }}
+                />
+              )}
+            </button>
+          );
+        })}
       </nav>
     </div>
   );

@@ -27,3 +27,29 @@ test("worker bypasses every non-shell request without even calling respondWith",
     assert.equal(handles(path, "GET", "websocket"), false);
   }
 });
+
+test("worker bumps cache name to v2 and purges legacy v1 cache on activate", async () => {
+  const handlers = {};
+  const deleted = [];
+  let claimed = false;
+  const swSource = fs.readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+  assert.match(swSource, /const CACHE = "policygate-pwa-v2";/);
+  vm.runInNewContext(swSource, {
+    self: {
+      location: { origin: "https://example.test" },
+      addEventListener: (event, handler) => { handlers[event] = handler; },
+      clients: { claim: async () => { claimed = true; } },
+    },
+    URL,
+    caches: {
+      keys: async () => ["policygate-pwa-v1", "policygate-pwa-v2", "unrelated-cache"],
+      delete: async (key) => { deleted.push(key); return true; },
+    },
+    fetch: async () => { throw new Error("offline"); },
+  });
+  let waitPromise;
+  handlers.activate({ waitUntil: (p) => { waitPromise = p; } });
+  await waitPromise;
+  assert.deepEqual(deleted, ["policygate-pwa-v1"]);
+  assert.equal(claimed, true);
+});

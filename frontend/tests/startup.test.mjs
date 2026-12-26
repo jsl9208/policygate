@@ -458,3 +458,18 @@ test("resolvePanelLoadingCardClassName omits fade-in animation during slow-auth 
   assert.ok(coldStartClasses.includes("pp-card"));
   assert.ok(coldStartClasses.includes("pg-page-enter"), "non-handoff delayed card keeps entrance animation");
 });
+
+test("app version stays in desktop sidebar and SystemSettings without an extra mobile nav bar", () => {
+  const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const settingsSource = fs.readFileSync(new URL("../src/pages/SystemSettings.tsx", import.meta.url), "utf8");
+
+  assert.match(appSource, /data-testid="sidebar-app-version"/);
+  assert.doesNotMatch(appSource, /data-testid="mobile-nav-app-version"/);
+  assert.match(
+    appSource,
+    /<nav\s+className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"/
+  );
+  assert.match(appSource, /className="fixed bottom-16 left-3 right-3 md:bottom-5/);
+  assert.match(appSource, /showDirtyBanner \? "pb-36 md:pb-20" : "pb-24 md:pb-12"/);
+  assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
+});
