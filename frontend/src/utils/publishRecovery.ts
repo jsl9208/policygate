@@ -46,6 +46,21 @@ export function hasEnteredPublishStep5(step: PipelineStep, hasChanges: boolean):
   return step.step === 4 && step.status === "ok" && hasChanges && step.detail !== "与线上一致";
 }
 
+export async function settlePublishStream<T>(
+  run: () => Promise<T>,
+  getDelivered: () => T | null
+): Promise<T> {
+  try {
+    return await run();
+  } catch (ex) {
+    const delivered = getDelivered();
+    if (delivered !== null) {
+      return delivered;
+    }
+    throw ex;
+  }
+}
+
 export function shouldRecoverPublishDisconnect(params: {
   endpoint: "/api/publish/preview" | "/api/publish/apply";
   error: unknown;

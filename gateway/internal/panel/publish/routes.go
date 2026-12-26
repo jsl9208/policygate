@@ -147,9 +147,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上版本已变更或网关不可用")
 		}
 		if s.PrivateIsolation() {
-			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
-			defer cancel()
-			return s.reapplyPrivate(commitCtx, m)
+			return s.reapplyPrivate(r.Context(), m)
 		}
 		s.Live.RLock()
 		data := subdelivery.Verified(s.State, m, "singbox")
@@ -162,6 +160,9 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
 		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		if r.Context().Err() != nil {
+			return api.Fail(409, "线上制品或网关校验失败")
+		}
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
 		defer cancel()
 		return api.Obj(s.reload(commitCtx, m, ts)["gateway_sync"]), nil
@@ -184,8 +185,8 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			j.result.OK = false
 		}
 	}
-	publishBusy := s.busy != nil && s.busy.Load()
 	s.Live.RLock()
+	publishBusy := s.busy != nil && s.busy.Load()
 	m := s.Manifest()
 	live, _ := store.ReadFile(s.DataDir, "live/policy.yaml")
 	remoteChanged := s.Remote != nil && s.Remote.DraftChanged()

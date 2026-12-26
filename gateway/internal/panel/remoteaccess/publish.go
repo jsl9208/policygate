@@ -531,6 +531,7 @@ func (a *Service) Reconcile(ctx context.Context) {
 
 func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	fail := func() (M, *api.Failure) { return failure(409, "RA_PUBLISH_UNCERTAIN_LOCKED") }
+	a.Reconcile(ctx)
 	if !a.publishing.CompareAndSwap(false, true) {
 		return fail()
 	}
@@ -580,7 +581,7 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	}
 	ts, _ := LoadTailscale(a.SecretsDir)
 	raw, e = GatewayConfig(raw, ts, obj(m["singbox_compat"]))
-	if e != nil {
+	if e != nil || ctx.Err() != nil {
 		return fail()
 	}
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)

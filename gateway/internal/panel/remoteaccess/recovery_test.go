@@ -24,8 +24,11 @@ type fakeGatewayState struct {
 	applyCtxErr     error
 	statusCallsPost int
 	statusCtxErr    error
+	onValidate      func()
+	onPreStatus     func()
 	onApply         func()
 	applied         bool
+	applyCalls      atomic.Int32
 }
 
 func udsService(t *testing.T, st *fakeGatewayState) (*Service, string) {
@@ -43,7 +46,9 @@ func udsService(t *testing.T, st *fakeGatewayState) (*Service, string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/remote-access/status", func(w http.ResponseWriter, r *http.Request) {
 		st.mu.Lock()
-		if st.applied {
+		applied := st.applied
+		onPreStatus := st.onPreStatus
+		if applied {
 			st.statusCallsPost++
 			st.statusCtxErr = r.Context().Err()
 		}
@@ -57,12 +62,22 @@ func udsService(t *testing.T, st *fakeGatewayState) (*Service, string) {
 			"active_sha256":                   st.activeSHA,
 		}
 		st.mu.Unlock()
+		if !applied && onPreStatus != nil {
+			onPreStatus()
+		}
 		json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("POST /v1/validate", func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		onValidate := st.onValidate
+		st.mu.Unlock()
+		if onValidate != nil {
+			onValidate()
+		}
 		json.NewEncoder(w).Encode(M{"ok": true})
 	})
 	mux.HandleFunc("POST /v1/apply", func(w http.ResponseWriter, r *http.Request) {
+		st.applyCalls.Add(1)
 		var body M
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		sha := digest([]byte(str(body, "config_json")))
@@ -312,4 +327,108 @@ func TestReconcileSkipsCASWhenClean(t *testing.T) {
 	if failedCAS.Load() {
 		t.Fatal("clean Reconcile contended on publishing CAS flag")
 	}
+}
+
+func TestReapplyHealsUncertainIntentBeforeCAS(t *testing.T) {
+	gw := &fakeGatewayState{}
+	a, _ := udsService(t, gw)
+	gen, sha, cfg := seedPrivateGeneration(t, a)
+	gw.gen = gen
+	gw.activeSHA = sha
+
+	m := M{
+		"commit_sha":         "abcdef1234567890",
+		"short_sha":          "abcdef1",
+		"private_generation": gen,
+		"artifact_storage":   "private",
+		"singbox_compat":     M{},
+	}
+	if err := store.WriteJSON(filepath.Join(a.DataDir, "live/manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.save("intent", M{
+		"intent_id":                   "intent-uncertain-1",
+		"status":                      "uncertain",
+		"generation":                  generation(),
+		"candidate_sha256":            "deadbeef",
+		"gateway_sha256":              "deadbeef",
+		"gateway_previous_generation": gen,
+		"gateway_previous_sha256":     sha,
+		"gateway_first_managed":       false,
+		"base_revocation_version":     0,
+		"candidate_config":            cfg,
+		"created_at":                  now(),
+		"updated_at":                  now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	syncRes, fail := a.Reapply(context.Background(), m, defaults())
+	if fail != nil {
+		t.Fatalf("expected Reapply to heal uncertain intent before CAS, got %v", fail)
+	}
+	if syncRes["ok"] != true || gw.applyCalls.Load() != 1 {
+		t.Fatalf("expected successful single apply, got sync=%v calls=%d", syncRes, gw.applyCalls.Load())
+	}
+	if got := str(a.load("intent"), "status"); got != "aborted" {
+		t.Fatalf("expected healed intent status aborted, got %q", got)
+	}
+}
+
+func TestReapplyCancelsBeforeApply(t *testing.T) {
+	t.Run("during_validate", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gw := &fakeGatewayState{onValidate: cancel}
+		a, _ := udsService(t, gw)
+		gen, sha, _ := seedPrivateGeneration(t, a)
+		gw.gen = gen
+		gw.activeSHA = sha
+		m := M{
+			"commit_sha":         "abcdef1234567890",
+			"short_sha":          "abcdef1",
+			"private_generation": gen,
+			"artifact_storage":   "private",
+			"singbox_compat":     M{},
+		}
+		if err := store.WriteJSON(filepath.Join(a.DataDir, "live/manifest.json"), m); err != nil {
+			t.Fatal(err)
+		}
+		_, fail := a.Reapply(ctx, m, defaults())
+		if fail == nil || fail.Status != 409 || gw.applyCalls.Load() != 0 {
+			t.Fatalf("expected 409 without apply, got fail=%v calls=%d", fail, gw.applyCalls.Load())
+		}
+	})
+
+	t.Run("after_pre_status", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var validated atomic.Bool
+		gw := &fakeGatewayState{
+			onValidate: func() { validated.Store(true) },
+			onPreStatus: func() {
+				if validated.Load() {
+					cancel()
+				}
+			},
+		}
+		a, _ := udsService(t, gw)
+		gen, sha, _ := seedPrivateGeneration(t, a)
+		gw.gen = gen
+		gw.activeSHA = sha
+		m := M{
+			"commit_sha":         "abcdef1234567890",
+			"short_sha":          "abcdef1",
+			"private_generation": gen,
+			"artifact_storage":   "private",
+			"singbox_compat":     M{},
+		}
+		if err := store.WriteJSON(filepath.Join(a.DataDir, "live/manifest.json"), m); err != nil {
+			t.Fatal(err)
+		}
+		_, fail := a.Reapply(ctx, m, defaults())
+		if fail == nil || fail.Status != 409 || gw.applyCalls.Load() != 0 {
+			t.Fatalf("expected 409 without apply after pre-status cancel, got fail=%v calls=%d", fail, gw.applyCalls.Load())
+		}
+	})
 }

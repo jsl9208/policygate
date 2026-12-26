@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ApiError, streamPublishSSE } from "../src/api/client.ts";
 import {
   hasEnteredPublishStep5,
+  settlePublishStream,
   shouldRecoverPublishDisconnect,
   waitForPublishRecovery,
 } from "../src/utils/publishRecovery.ts";
@@ -213,4 +215,151 @@ test("waitForPublishRecovery marks reloaded false when committed and idle withou
   });
   assert.equal(outcome.status, "committed");
   assert.equal(outcome.reloaded, false);
+});
+
+test("streamPublishSSE throws non-ApiError on clean EOF without result event", async (t) => {
+  const encoder = new TextEncoder();
+  const makeSSEResponse = (chunks) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } }
+    );
+
+  // Step 5 entered before clean EOF: must trigger recovery.
+  const step5Bytes = encoder.encode(
+    'event: step\ndata: {"step":5,"title":"发布与生效","status":"running","detail":"正在发布"}\n\n'
+  );
+  const splitAt = step5Bytes.length - 8;
+  let call = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    call += 1;
+    if (call === 1) {
+      return makeSSEResponse([step5Bytes.slice(0, splitAt), step5Bytes.slice(splitAt)]);
+    }
+    return makeSSEResponse([
+      encoder.encode(
+        'event: step\ndata: {"step":3,"title":"校验","status":"running","detail":"校验中"}\n\n'
+      ),
+    ]);
+  });
+
+  let enteredStep5 = false;
+  let eofErr;
+  try {
+    await streamPublishSSE(
+      "/api/publish/apply",
+      {},
+      {
+        onStep: (st) => {
+          if (hasEnteredPublishStep5(st, true)) enteredStep5 = true;
+        },
+      }
+    );
+  } catch (err) {
+    eofErr = err;
+  }
+  assert.equal(enteredStep5, true);
+  assert.ok(eofErr instanceof Error);
+  assert.equal(eofErr instanceof ApiError, false);
+  assert.match(eofErr.message, /未收到服务端结果/);
+  assert.equal(
+    shouldRecoverPublishDisconnect({
+      endpoint: "/api/publish/apply",
+      error: eofErr,
+      isApiError: eofErr instanceof ApiError,
+      receivedResult: false,
+      enteredStep5,
+    }),
+    true
+  );
+
+  // Before step 5: must NOT trigger step 5 recovery.
+  let earlyEntered = false;
+  let earlyErr;
+  try {
+    await streamPublishSSE(
+      "/api/publish/apply",
+      {},
+      {
+        onStep: (st) => {
+          if (hasEnteredPublishStep5(st, true)) earlyEntered = true;
+        },
+      }
+    );
+  } catch (err) {
+    earlyErr = err;
+  }
+  assert.equal(earlyEntered, false);
+  assert.ok(earlyErr instanceof Error);
+  assert.equal(earlyErr instanceof ApiError, false);
+  assert.equal(
+    shouldRecoverPublishDisconnect({
+      endpoint: "/api/publish/apply",
+      error: earlyErr,
+      isApiError: earlyErr instanceof ApiError,
+      receivedResult: false,
+      enteredStep5: earlyEntered,
+    }),
+    false
+  );
+});
+
+test("settlePublishStream preserves delivered result when trailing stream read fails", async (t) => {
+  const encoder = new TextEncoder();
+  const payload = { passed: true, applied: true, short_sha: "abc1234" };
+  const makeTrailingErrorResponse = () => {
+    let pulls = 0;
+    return new Response(
+      new ReadableStream({
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(
+              encoder.encode(`event: result\ndata: ${JSON.stringify(payload)}\n\n`)
+            );
+            return;
+          }
+          controller.error(new TypeError("network error"));
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } }
+    );
+  };
+
+  t.mock.method(globalThis, "fetch", async () => makeTrailingErrorResponse());
+
+  let delivered = null;
+  const settled = await settlePublishStream(
+    () =>
+      streamPublishSSE(
+        "/api/publish/apply",
+        {},
+        {
+          onResult: (r) => {
+            delivered = r;
+          },
+        }
+      ),
+    () => delivered
+  );
+  assert.deepEqual(delivered, payload);
+  assert.deepEqual(settled, payload);
+  assert.equal(
+    shouldRecoverPublishDisconnect({
+      endpoint: "/api/publish/apply",
+      error: new TypeError("network error"),
+      isApiError: false,
+      receivedResult: delivered !== null,
+      enteredStep5: true,
+    }),
+    false
+  );
+
+  // Confirm raw streamPublishSSE still surfaces the trailing error when unwrapped.
+  await assert.rejects(streamPublishSSE("/api/publish/apply", {}, {}), TypeError);
 });

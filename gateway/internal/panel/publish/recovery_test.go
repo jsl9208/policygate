@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/remoteaccess"
+	"policygate/gateway/internal/panel/store"
 )
 
 type validatorFunc func(context.Context, []byte) error
@@ -213,5 +217,110 @@ func TestStatusAndDiffReconcileOnlyWhenIdle(t *testing.T) {
 	}
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("Reconcile must not run while publish busy, got %d", got)
+	}
+}
+
+func TestPrivateReapplyPreservesCancelableContext(t *testing.T) {
+	s := fixture(t)
+	s.Config.AdminToken = "fixture-admin"
+	if res := s.Auto(context.Background(), "initial"); res["applied"] != true {
+		t.Fatalf("seed publish failed: %v", res["errors"])
+	}
+	sha := api.S(s.Manifest(), "commit_sha")
+	if err := os.MkdirAll(filepath.Join(s.SecretsDir, "remote-access"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteJSON(filepath.Join(s.SecretsDir, "remote-access/active.json"), api.M{"migrated": true}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.PrivateIsolation() {
+		t.Fatal("expected private isolation enabled")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var gotErr error
+	var called atomic.Bool
+	s.Controller = controllerFunc(func(context.Context, string, []byte) error {
+		t.Fatal("direct controller Apply must not run in private isolation")
+		return nil
+	})
+	s.Remote = &stubRemoteHook{
+		reapplyFn: func(callCtx context.Context, _, _ api.M) (api.M, *api.Failure) {
+			called.Store(true)
+			cancel()
+			gotErr = callCtx.Err()
+			return api.M{"ok": true}, nil
+		},
+	}
+
+	mux := http.NewServeMux()
+	s.Register(mux)
+	req := httptest.NewRequest("POST", "/api/publish/reapply?sha="+sha, bytes.NewBufferString(`{}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	if w.Code != 200 || !called.Load() {
+		t.Fatalf("expected private reapply hook called with 200, got code=%d called=%v body=%s", w.Code, called.Load(), w.Body.String())
+	}
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("expected cancelable request context in Remote.Reapply, got %v", gotErr)
+	}
+}
+
+func TestStatusPublishBusyAtomicWithManifest(t *testing.T) {
+	s := fixture(t)
+	if res := s.Auto(context.Background(), "initial"); res["applied"] != true {
+		t.Fatalf("seed publish failed: %v", res["errors"])
+	}
+	const newSHA = "newcommitsha0000000000000000000000000000"
+	enteredReconcile := make(chan struct{})
+	s.Remote = &stubRemoteHook{
+		reconcileFn: func(context.Context) {
+			close(enteredReconcile)
+		},
+	}
+
+	mux := http.NewServeMux()
+	s.Register(mux)
+	if s.busy.Load() {
+		t.Fatal("expected initial publish_busy false")
+	}
+
+	s.Live.Lock()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/status", nil))
+		done <- w
+	}()
+
+	<-enteredReconcile
+	s.busy.Store(true)
+	defer s.busy.Store(false)
+	m := s.Manifest()
+	m["commit_sha"] = newSHA
+	m["short_sha"] = newSHA[:7]
+	m["gateway_sync"] = nil
+	if err := store.WriteJSON(filepath.Join(s.DataDir, "live/manifest.json"), m); err != nil {
+		s.Live.Unlock()
+		t.Fatal(err)
+	}
+	s.Live.Unlock()
+
+	w := <-done
+	if w.Code != 200 {
+		t.Fatalf("GET /api/status returned %d: %s", w.Code, w.Body.String())
+	}
+	var body api.M
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.S(api.Obj(body["live"]), "commit_sha"); got != newSHA {
+		t.Fatalf("expected live commit_sha %q, got %q", newSHA, got)
+	}
+	if body["publish_busy"] != true {
+		t.Fatalf("expected publish_busy=true paired with new commit_sha, got %v", body["publish_busy"])
 	}
 }
