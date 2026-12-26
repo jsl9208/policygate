@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronRight, Cpu, FileCode2, History, Play, RotateCcw, Rocket, Undo2 } from "lucide-react";
-import { api, streamPublishSSE } from "../api/client";
+import { ApiError, api, streamPublishSSE } from "../api/client";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { Modal } from "../components/Modal";
 import { SmoothCollapse } from "../components/SmoothCollapse";
@@ -11,6 +11,12 @@ import {
   formatArtifactDeltaBytes,
   formatRenderTargetName,
 } from "../utils/uiHelpers";
+import {
+  PUBLISH_RECONNECT_DETAIL,
+  hasEnteredPublishStep5,
+  shouldRecoverPublishDisconnect,
+  waitForPublishRecovery,
+} from "../utils/publishRecovery";
 import type {
   HistoryCommit,
   PipelineDegradation,
@@ -122,9 +128,20 @@ export function PublishHistory({
   const requestGeneration = useRef(0);
   const historyGeneration = useRef(0);
   const previewEpochRef = useRef(0);
+  const publishEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      publishEpochRef.current += 1;
+    };
+  }, []);
 
   const invalidatePreview = (clearDiff = false) => {
     previewEpochRef.current += 1;
+    publishEpochRef.current += 1;
     setPreviewPassed(false);
     if (clearDiff) {
       requestGeneration.current += 1;
@@ -191,6 +208,7 @@ export function PublishHistory({
   const reapplyLive = async () => {
     if (!status.live) return;
     ++requestGeneration.current;
+    publishEpochRef.current += 1;
     setRunning(true);
     try {
       const sync = await api.reapplyLive(status.live.commit_sha);
@@ -214,6 +232,7 @@ export function PublishHistory({
       return;
     }
     ++requestGeneration.current;
+    publishEpochRef.current += 1;
     const myPreviewEpoch = ++previewEpochRef.current;
     setRunning(true);
     setPreviewPassed(false);
@@ -275,6 +294,13 @@ export function PublishHistory({
       return;
     }
     ++requestGeneration.current;
+    const myPublishEpoch = ++publishEpochRef.current;
+    const isCancelled = () => !mountedRef.current || myPublishEpoch !== publishEpochRef.current;
+    const previousCommitSha = status.live?.commit_sha ?? null;
+    const expectReload = !isClientOnly && reloadMomo && Boolean(gatewayControlAvailable);
+    const hadChanges = hasChanges;
+    let enteredStep5 = false;
+    let receivedResult = false;
     setRunning(true);
     setLogs([]);
     setDegradations([]);
@@ -289,10 +315,18 @@ export function PublishHistory({
           reload_momo: isClientOnly ? false : reloadMomo,
         },
         {
-          onStep: (st) =>
-            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p))),
-          onLog: (lg) => setLogs((prev) => [...prev, lg]),
+          onStep: (st) => {
+            if (isCancelled()) return;
+            if (hasEnteredPublishStep5(st, hadChanges)) enteredStep5 = true;
+            setSteps((prev) => prev.map((p) => (p.step === st.step ? st : p)));
+          },
+          onLog: (lg) => {
+            if (isCancelled()) return;
+            setLogs((prev) => [...prev, lg]);
+          },
           onResult: (r) => {
+            if (isCancelled()) return;
+            receivedResult = true;
             ++requestGeneration.current;
             if (r.diff) setDiff(r.diff);
             if (r.target_kernel) setLastTargetKernel(r.target_kernel);
@@ -300,6 +334,7 @@ export function PublishHistory({
           },
         }
       );
+      if (isCancelled()) return;
       if (res?.applied) {
         setPreviewPassed(false);
         setCommitMessage("");
@@ -316,9 +351,75 @@ export function PublishHistory({
         flash("error", `发布中止：${res?.errors?.[0] || "校验未通过"}`);
       }
     } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
+      if (isCancelled()) return;
+      if (
+        shouldRecoverPublishDisconnect({
+          endpoint: "/api/publish/apply",
+          error: ex,
+          isApiError: ex instanceof ApiError,
+          receivedResult,
+          enteredStep5,
+        })
+      ) {
+        setSteps((prev) =>
+          prev.map((p) =>
+            p.step === 5
+              ? { ...p, status: "running", detail: PUBLISH_RECONNECT_DETAIL }
+              : p
+          )
+        );
+        const outcome = await waitForPublishRecovery({
+          previousCommitSha,
+          expectReload,
+          pollStatus: () => api.getStatus(),
+          pollDiff: () => api.getPublishDiff(),
+          isCancelled,
+        });
+        if (outcome.status === "cancelled" || isCancelled()) return;
+        if (outcome.status === "committed") {
+          const shortSha =
+            outcome.nextStatus.live?.short_sha ||
+            outcome.nextStatus.live?.commit_sha?.slice(0, 7) ||
+            "";
+          const needsSyncHint = expectReload && !outcome.reloaded;
+          setSteps((prev) =>
+            prev.map((p) =>
+              p.step === 5
+                ? {
+                    ...p,
+                    status: needsSyncHint ? "warn" : "ok",
+                    detail: needsSyncHint ? `已发布 ${shortSha}（网关待同步）` : `已发布 ${shortSha}`,
+                  }
+                : p
+            )
+          );
+          setDiff(outcome.nextDiff.diff);
+          setPreviewPassed(false);
+          setCommitMessage("");
+          flash(
+            needsSyncHint ? "warn" : "ok",
+            needsSyncHint
+              ? `已发布版本 ${shortSha}，但代理网关尚未确认同步，请检查或重新下发。`
+              : `已发布版本 ${shortSha}，线上订阅已切换至最新版本${outcome.reloaded ? "，代理网关已重载" : ""}。`
+          );
+          await onRefreshAll();
+          await loadDiffAndHistory();
+        } else {
+          setSteps((prev) =>
+            prev.map((p) =>
+              p.step === 5 ? { ...p, status: "error", detail: outcome.detail } : p
+            )
+          );
+          if (outcome.nextDiff) setDiff(outcome.nextDiff.diff);
+          flash("error", outcome.detail);
+          await onRefreshAll();
+          await loadDiffAndHistory();
+        }
+      } else {
+        flash("error", ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setRunning(false);
+      if (!isCancelled()) setRunning(false);
     }
   };
 

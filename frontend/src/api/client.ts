@@ -1071,8 +1071,11 @@ export async function streamPublishSSE(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok || !res.body) {
-    throw new Error(`SSE 请求失败：HTTP ${res.status}`);
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  if (!res.body) {
+    throw new ApiError(`SSE 响应体为空：HTTP ${res.status}`, { status: res.status });
   }
 
   const reader = res.body.getReader();
