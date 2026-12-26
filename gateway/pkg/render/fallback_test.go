@@ -137,3 +137,54 @@ func TestSingboxSceneAndRegionFallbackDefaultsAndSpec(t *testing.T) {
 		t.Fatalf("unexpected scene group spec: %+v", scene)
 	}
 }
+
+func TestFallbackDurationParsingCompound(t *testing.T) {
+	cases := []struct {
+		raw      any
+		fallback int
+		want     int
+	}{
+		{raw: "1m30s", fallback: 60, want: 90},
+		{raw: "2m15s", fallback: 60, want: 135},
+		{raw: "1h30m", fallback: 60, want: 5400},
+		{raw: "1d", fallback: 60, want: 86400},
+		{raw: "45s", fallback: 60, want: 45},
+		{raw: 45, fallback: 60, want: 45},
+		{raw: "500ms", fallback: 60, want: 1},
+		{raw: "", fallback: 60, want: 60},
+		{raw: "invalid", fallback: 60, want: 60},
+	}
+	for _, tc := range cases {
+		if got := seconds(tc.raw, tc.fallback); got != tc.want {
+			t.Errorf("seconds(%v, %d) = %d, want %d", tc.raw, tc.fallback, got, tc.want)
+		}
+	}
+
+	// Verify ExtractFallbackSpec preserves compound durations (e.g. 1m30s -> 90s).
+	sbRaw := []byte(`{"outbounds":[{"type":"selector","tag":"us-group","outbounds":["n1","n2"],"default":"n1"}]}`)
+	rules := map[string]any{
+		"fallback": map[string]any{
+			"switch_cooldown": "1m30s",
+		},
+		"regions": []any{
+			map[string]any{
+				"id":       "us-group",
+				"type":     "fallback",
+				"interval": "1m30s",
+			},
+		},
+	}
+	spec, err := ExtractFallbackSpec(rules, sbRaw, "https://probe.example.test/generate_204")
+	if err != nil {
+		t.Fatalf("ExtractFallbackSpec failed: %v", err)
+	}
+	if spec == nil || len(spec.Groups) != 1 {
+		t.Fatalf("expected 1 group, got %+v", spec)
+	}
+	if spec.Groups[0].IntervalSec != 90 {
+		t.Fatalf("IntervalSec = %d, want 90", spec.Groups[0].IntervalSec)
+	}
+	if spec.Groups[0].SwitchCooldownSec != 90 {
+		t.Fatalf("SwitchCooldownSec = %d, want 90", spec.Groups[0].SwitchCooldownSec)
+	}
+}
