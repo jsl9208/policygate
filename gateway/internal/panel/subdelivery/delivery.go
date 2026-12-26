@@ -41,6 +41,20 @@ func Filename(key string) string {
 	return key + "." + ext[key]
 }
 
+// downloadFilename 生成订阅下发给客户端的默认文件名（如 PolicyGate.conf / PolicyGate-iphone.conf），
+// 让 Surge / Mihomo / Clash 等客户端导入后默认展示 PolicyGate 名称而非回退为 URL 路径段 sub。
+// 仅当目标支持并实际下发设备专属制品（Clash / Surge）时才附加设备名后缀；sing-box 统一返回通用名。
+func downloadFilename(target, device string) string {
+	suffix := ext[target]
+	if suffix == "" {
+		return ""
+	}
+	if device != "" && (target == "clash" || target == "surge") && api.Device(device) {
+		return "PolicyGate-" + device + "." + suffix
+	}
+	return "PolicyGate." + suffix
+}
+
 func Verified(s *api.State, m api.M, key string) []byte {
 	file := Filename(key)
 	digest := api.S(api.Obj(m["digests"]), key)
@@ -85,6 +99,9 @@ func serve(s *api.State, w http.ResponseWriter, r *http.Request, prefix string) 
 		return
 	}
 	w.Header().Set("Content-Type", media[snapshot.target]+"; charset=utf-8")
+	if name := downloadFilename(snapshot.target, snapshot.device); name != "" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	}
 	w.Header().Set("X-Policy-Commit", snapshot.commit)
 	w.Header().Set("X-Policy-Target", snapshot.target)
 	if snapshot.generation != "" {
@@ -307,8 +324,8 @@ func hasUnsafeURLChar(s string) bool {
 }
 
 type artifact struct {
-	target, commit, generation string
-	body                       []byte
+	target, device, commit, generation string
+	body                               []byte
 }
 
 // Resolve and verify one generation while locked, then release it before
@@ -382,12 +399,17 @@ func resolve(s *api.State, r *http.Request, prefix string) (artifact, int, strin
 	}
 	if isolated {
 		body, gen, status, msg := remoteaccess.Deliver(s, m, target, dev, token, valid, legacy)
-		return artifact{target, api.S(m, "short_sha"), gen, body}, status, msg
+		artDev := ""
+		if target == "clash" || target == "surge" {
+			artDev = dev
+		}
+		return artifact{target, artDev, api.S(m, "short_sha"), gen, body}, status, msg
 	}
 	if m == nil {
 		return artifact{}, 503, "尚无已发布配置"
 	}
 	key := target
+	artDev := ""
 	if dev != "" {
 		sizes := api.Obj(m["device_sizes"])
 		if target == "singbox" {
@@ -399,6 +421,7 @@ func resolve(s *api.State, r *http.Request, prefix string) (artifact, int, strin
 				return artifact{}, 404, "未发布该设备的订阅"
 			}
 			key = "device:" + dev + ":" + target
+			artDev = dev
 		}
 	}
 	b := Verified(s, m, key)
@@ -412,5 +435,5 @@ func resolve(s *api.State, r *http.Request, prefix string) (artifact, int, strin
 			return artifact{}, 503, "临时加速配置无效"
 		}
 	}
-	return artifact{target, api.S(m, "short_sha"), "", b}, http.StatusOK, ""
+	return artifact{target, artDev, api.S(m, "short_sha"), "", b}, http.StatusOK, ""
 }
