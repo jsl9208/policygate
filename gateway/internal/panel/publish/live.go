@@ -19,6 +19,7 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
+	"policygate/gateway/pkg/render"
 )
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -217,12 +218,35 @@ func (s *Service) loadLiveFallbackSpec(finalBytes []byte) *fallbackspec.Spec {
 	}
 	s.Live.RLock()
 	raw, err := store.ReadFile(s.DataDir, "live/fallback_spec.json")
+	var liveRules api.M
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(raw) == 0) {
+		_ = store.ReadJSON(s.DataDir, "live/rules.json", &liveRules)
+	}
 	s.Live.RUnlock()
-	if err != nil || len(raw) == 0 {
+	if err == nil && len(raw) > 0 {
+		var spec fallbackspec.Spec
+		if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+			return nil
+		}
+		bound := spec.BindConfig(finalBytes)
+		bound.Normalize()
+		if bound.Validate() != nil {
+			return nil
+		}
+		return bound
+	}
+	if len(liveRules) == 0 || len(finalBytes) == 0 {
 		return nil
 	}
-	var spec fallbackspec.Spec
-	if json.Unmarshal(raw, &spec) != nil || len(spec.Groups) == 0 {
+	// Legacy published artifacts created before fallback_spec.json existed can be
+	// deterministically reconstructed from the same-generation live/rules.json
+	// and verified sing-box artifact (never from draft).
+	delayURL := ""
+	if s.Settings != nil {
+		delayURL = s.Runtime().DelayTestURL
+	}
+	spec, extractErr := render.ExtractFallbackSpec(liveRules, finalBytes, delayURL)
+	if extractErr != nil || spec == nil || len(spec.Groups) == 0 {
 		return nil
 	}
 	bound := spec.BindConfig(finalBytes)

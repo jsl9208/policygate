@@ -378,11 +378,17 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			g[k] = x
 		}
 		if g["type"] != "selector" {
-			if raw, exists := m["interval"]; exists && raw != nil && api.Str(raw) != "" {
-				if iv, ok := parseBoundedDuration(raw, 10*time.Second, time.Hour); ok {
-					g["interval"] = iv
-				} else {
+			if raw, exists := m["interval"]; exists && raw != nil {
+				if str, ok := raw.(string); !ok {
 					c.bad("区域 %s interval 无效，须在 10s 到 1h 之间", api.S(m, "name"))
+				} else if strings.TrimSpace(str) != "" {
+					if iv, ok := parseBoundedDuration(str, 10*time.Second, time.Hour); ok {
+						g["interval"] = iv
+					} else {
+						c.bad("区域 %s interval 无效，须在 10s 到 1h 之间", api.S(m, "name"))
+					}
+				} else {
+					g["interval"] = api.Default(reg["probe_interval"], "60s")
 				}
 			} else {
 				g["interval"] = api.Default(reg["probe_interval"], "60s")
@@ -405,11 +411,15 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 			c.bad("regions.fallback_recover_times 必须是 1 到 10 的整数")
 		}
 	}
-	if v, exists := reg["fallback_cooldown"]; exists && v != nil && api.Str(v) != "" {
-		if cd, ok := parseBoundedDuration(v, time.Second, time.Hour); ok {
-			fallbackCfg["switch_cooldown"] = cd
-		} else {
+	if v, exists := reg["fallback_cooldown"]; exists && v != nil {
+		if str, ok := v.(string); !ok {
 			c.bad("regions.fallback_cooldown 必须是 1s 到 1h 的有效时长")
+		} else if strings.TrimSpace(str) != "" {
+			if cd, ok := parseBoundedDuration(str, time.Second, time.Hour); ok {
+				fallbackCfg["switch_cooldown"] = cd
+			} else {
+				c.bad("regions.fallback_cooldown 必须是 1s 到 1h 的有效时长")
+			}
 		}
 	}
 	if v, exists := reg["fallback_auto_failback"]; exists && v != nil {
@@ -446,11 +456,17 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		graph[n] = opts
 		g["children"] = opts
 		if g["type"] != "selector" {
-			if raw, exists := m["interval"]; exists && raw != nil && api.Str(raw) != "" {
-				if iv, ok := parseBoundedDuration(raw, 10*time.Second, time.Hour); ok {
-					g["interval"] = iv
-				} else {
+			if raw, exists := m["interval"]; exists && raw != nil {
+				if str, ok := raw.(string); !ok {
 					c.bad("场景 %s interval 无效，须在 10s 到 1h 之间", n)
+				} else if strings.TrimSpace(str) != "" {
+					if iv, ok := parseBoundedDuration(str, 10*time.Second, time.Hour); ok {
+						g["interval"] = iv
+					} else {
+						c.bad("场景 %s interval 无效，须在 10s 到 1h 之间", n)
+					}
+				} else if g["type"] == "fallback" {
+					g["interval"] = api.Default(reg["probe_interval"], "60s")
 				}
 			} else if g["type"] == "fallback" {
 				g["interval"] = api.Default(reg["probe_interval"], "60s")

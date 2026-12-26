@@ -371,7 +371,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	}
 	step(4, "running", "正在计算差异")
 	manifest := s.Manifest()
-	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp)
+	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp, j.fallbackSpec)
 	if j.compat["tailscale_fingerprint"] != api.Obj(manifest["singbox_compat"])["tailscale_fingerprint"] || j.plan != nil && j.plan.Changed(manifest) {
 		delta["has_changes"] = true
 		delta["remote_access_changed"] = true

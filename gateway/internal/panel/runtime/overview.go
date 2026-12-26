@@ -409,8 +409,17 @@ func (s *Service) resumeFallback(r *http.Request, b api.M) (api.M, *api.Failure)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	payload := api.M{}
-	if group := strings.TrimSpace(api.S(b, "group")); group != "" {
-		payload["group"] = group
+	for k := range b {
+		if k != "group" {
+			return api.Fail(422, "包含未知参数："+k)
+		}
+	}
+	if rawGroup, exists := b["group"]; exists {
+		str, ok := rawGroup.(string)
+		if !ok || strings.TrimSpace(str) == "" {
+			return api.Fail(422, "group 参数必须为非空字符串")
+		}
+		payload["group"] = strings.TrimSpace(str)
 	}
 	out, err := d.Call(ctx, "POST", "/v1/fallback/resume", payload)
 	if err != nil {

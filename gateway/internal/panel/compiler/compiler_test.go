@@ -463,4 +463,34 @@ func TestFallbackPolicyCompilationAndValidation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("non-string interval and fallback_cooldown rejected", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"fallback_cooldown": 30,
+				"list": []any{
+					api.M{"name": "hk-num", "filter": "^HK", "type": "fallback", "interval": 45},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-bool", "type": "fallback", "interval": true, "options": []any{"hk-num"}},
+			},
+			"routes": []any{},
+			"final":  "scene-bool",
+		}
+		res := Compile(p)
+		if res.OK {
+			t.Fatalf("expected compile errors for non-string interval/fallback_cooldown")
+		}
+		joined := strings.Join(res.Errors, "\n")
+		for _, want := range []string{
+			"regions.fallback_cooldown",
+			"区域 hk-num interval 无效",
+			"场景 scene-bool interval 无效",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected error %q in %q", want, joined)
+			}
+		}
+	})
 }

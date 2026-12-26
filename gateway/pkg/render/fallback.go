@@ -102,8 +102,16 @@ func ExtractFallbackSpec(rules map[string]any, singboxJSON []byte, defaultDelayU
 			}
 			seen[tag] = true
 			probeURL := fallbackspec.DefaultProbeURL
-			if raw := item.or("url", j.cfg.or("delayTestUrl", defaultURL)); strings.TrimSpace(raw) != "" {
-				probeURL = strings.TrimSpace(raw)
+			if raw := strings.TrimSpace(item.or("url", j.cfg.s("delayTestUrl"))); raw != "" {
+				// sing-box 1.14.9 Clash API /proxies/{node}/delay rewrites plain HTTP
+				// default probe URLs to www.gstatic.com:443; upgrade the legacy HTTP
+				// default to HTTPS for native gateway fallback probes while leaving
+				// Clash/Surge client configs untouched.
+				if strings.EqualFold(raw, defaultURL) {
+					probeURL = fallbackspec.DefaultProbeURL
+				} else {
+					probeURL = raw
+				}
 			}
 			intervalSec := defaultInterval
 			if item.has("interval") {

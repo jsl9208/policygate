@@ -274,6 +274,11 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 		}
 		return diagnostic(out), ErrUnavailable
 	}
+	if path == "/v1/fallback/resume" && err == nil && (resp.StatusCode == 400 || resp.StatusCode == 404 || resp.StatusCode == 409 || resp.StatusCode == 422) {
+		defer resp.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
+		return nil, ErrInvalid
+	}
 	if path == "/v1/dns/upstreams" && err == nil && (resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422) {
 		defer resp.Body.Close()
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)

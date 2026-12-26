@@ -88,3 +88,102 @@ func TestLiveFallbackSpecRebindAndApplyPropagation(t *testing.T) {
 		t.Fatalf("unexpected propagated spec: %+v", ctrl.lastSpec)
 	}
 }
+
+func TestDiffDetectsMissingOrChangedFallbackSpecOnUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	liveDir := filepath.Join(dir, "live")
+	if err := os.MkdirAll(filepath.Join(liveDir, "artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	policyYAML := "final: \"🇺🇸 美国\"\n"
+	rules := api.M{
+		"regions": []any{api.M{"id": "🇺🇸 美国", "type": "fallback", "interval": "30s"}},
+		"groups":  []any{},
+		"rules":   []any{},
+		"final":   "🇺🇸 美国",
+	}
+	sbJSON := `{"outbounds":[{"type":"selector","tag":"🇺🇸 美国","outbounds":["US-1","US-2"],"default":"US-1"}]}`
+	sbHash := digest([]byte(sbJSON))
+	manifest := api.M{
+		"commit_sha": "11111112222222",
+		"digests":    api.M{"singbox": sbHash},
+		"sizes":      api.M{"singbox": len(sbJSON)},
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "policy.yaml"), []byte(policyYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteJSON(filepath.Join(liveDir, "rules.json"), rules); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "artifacts", sbHash), []byte(sbJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &api.State{PolicyStore: &store.PolicyStore{DataDir: dir}}
+	candSpec := &fallbackspec.Spec{
+		Version:      fallbackspec.SchemaVersion,
+		ConfigSHA256: fallbackspec.ConfigDigest([]byte(sbJSON)),
+		Groups: []fallbackspec.GroupSpec{
+			{Tag: "🇺🇸 美国", Kind: "region", Members: []string{"US-1", "US-2"}, IntervalSec: 30, AutoFailback: true},
+		},
+	}
+	candSpec.Normalize()
+
+	// 1. Legacy upgrade: rendered singbox matches live, but live/fallback_spec.json is missing.
+	d1 := diff(st, policyYAML, rules, manifest, map[string]string{"singbox": sbJSON}, "", candSpec)
+	if d1["has_changes"] != true || d1["fallback_spec_changed"] != true {
+		t.Fatalf("expected upgrade diff to detect missing live/fallback_spec.json, got %+v", d1)
+	}
+
+	// 2. Once live/fallback_spec.json is written and matches candidate, has_changes becomes false.
+	if err := store.WriteJSON(filepath.Join(liveDir, "fallback_spec.json"), candSpec); err != nil {
+		t.Fatal(err)
+	}
+	d2 := diff(st, policyYAML, rules, manifest, map[string]string{"singbox": sbJSON}, "", candSpec)
+	if d2["has_changes"] != false || d2["fallback_spec_changed"] != false {
+		t.Fatalf("expected matching fallback_spec to report no changes, got %+v", d2)
+	}
+}
+
+func TestLegacyLiveArtifactReapplyReconstructsFallbackSpecFromLiveRules(t *testing.T) {
+	dir := t.TempDir()
+	liveDir := filepath.Join(dir, "live")
+	if err := os.MkdirAll(liveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Draft has a DIFFERENT region name ("Draft-Only"); live/rules.json has "🇺🇸 美国".
+	if err := os.WriteFile(filepath.Join(dir, "policy.yaml"), []byte("regions:\n  list:\n    - name: Draft-Only\n      type: fallback\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveRules := api.M{
+		"regions": []any{
+			api.M{"id": "🇺🇸 美国", "type": "fallback", "interval": "45s"},
+		},
+		"groups": []any{},
+		"rules":  []any{},
+		"final":  "🇺🇸 美国",
+	}
+	if err := store.WriteJSON(filepath.Join(liveDir, "rules.json"), liveRules); err != nil {
+		t.Fatal(err)
+	}
+	// Note: live/fallback_spec.json is intentionally absent (legacy artifact).
+	liveSingbox := []byte(`{"outbounds":[{"type":"selector","tag":"🇺🇸 美国","outbounds":["US-1","US-2"],"default":"US-1"}]}`)
+
+	svc := &Service{
+		State: &api.State{PolicyStore: &store.PolicyStore{DataDir: dir}},
+	}
+	reconstructed := svc.loadLiveFallbackSpec(liveSingbox)
+	if reconstructed == nil || len(reconstructed.Groups) != 1 {
+		t.Fatalf("expected reconstructed fallback spec from live/rules.json, got %+v", reconstructed)
+	}
+	if reconstructed.Groups[0].Tag != "🇺🇸 美国" || reconstructed.Groups[0].IntervalSec != 45 {
+		t.Fatalf("unexpected reconstructed group: %+v", reconstructed.Groups[0])
+	}
+	if reconstructed.Groups[0].URL != fallbackspec.DefaultProbeURL {
+		t.Fatalf("expected HTTPS default probe URL, got %q", reconstructed.Groups[0].URL)
+	}
+	if reconstructed.ConfigSHA256 != fallbackspec.ConfigDigest(liveSingbox) {
+		t.Fatalf("expected SHA256 bound to live sing-box artifact")
+	}
+}

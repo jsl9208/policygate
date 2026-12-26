@@ -25,7 +25,7 @@ const (
 	DefaultSwitchCooldownSec   = 30
 	MinSwitchCooldownSec       = 1
 	MaxSwitchCooldownSec       = 3600
-	DefaultProbeURL            = "http://cp.cloudflare.com/generate_204"
+	DefaultProbeURL            = "https://cp.cloudflare.com/generate_204"
 
 	ManualOverrideRescue = "rescue"
 	ManualOverrideStrict = "strict"
@@ -101,7 +101,8 @@ func (s *Spec) Normalize() {
 		if g.Kind != "region" && g.Kind != "scene" {
 			g.Kind = "region"
 		}
-		if strings.TrimSpace(g.URL) == "" {
+		g.URL = strings.TrimSpace(g.URL)
+		if g.URL == "" {
 			g.URL = DefaultProbeURL
 		}
 		if g.IntervalSec <= 0 {
@@ -162,6 +163,9 @@ func (s *Spec) Validate() error {
 		if g.ManualOverrideMode != "" && g.ManualOverrideMode != ManualOverrideRescue && g.ManualOverrideMode != ManualOverrideStrict {
 			return fmt.Errorf("fallback group %q has invalid manual_override_mode %q", tag, g.ManualOverrideMode)
 		}
+	}
+	if _, err := s.TopologicalOrder(); err != nil {
+		return err
 	}
 	return nil
 }

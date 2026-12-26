@@ -188,3 +188,29 @@ func TestFallbackDurationParsingCompound(t *testing.T) {
 		t.Fatalf("SwitchCooldownSec = %d, want 90", spec.Groups[0].SwitchCooldownSec)
 	}
 }
+
+func TestExtractFallbackSpecUpgradesDefaultHTTPProbeToHTTPS(t *testing.T) {
+	sbRaw := []byte(`{"outbounds":[{"type":"selector","tag":"us-group","outbounds":["n1","n2"],"default":"n1"}]}`)
+	rules := map[string]any{
+		"regions": []any{
+			map[string]any{"id": "us-group", "type": "fallback", "interval": "30s"},
+		},
+	}
+	for _, defaultURLInput := range []string{"", "http://cp.cloudflare.com/generate_204"} {
+		spec, err := ExtractFallbackSpec(rules, sbRaw, defaultURLInput)
+		if err != nil || spec == nil || len(spec.Groups) != 1 {
+			t.Fatalf("ExtractFallbackSpec(%q) failed: spec=%+v err=%v", defaultURLInput, spec, err)
+		}
+		if spec.Groups[0].URL != "https://cp.cloudflare.com/generate_204" {
+			t.Fatalf("ExtractFallbackSpec(%q) URL = %q, want %q", defaultURLInput, spec.Groups[0].URL, fallbackspec.DefaultProbeURL)
+		}
+	}
+	// Custom HTTPS URL must be preserved verbatim.
+	customSpec, err := ExtractFallbackSpec(rules, sbRaw, "https://probe.example.test/204")
+	if err != nil || customSpec == nil || len(customSpec.Groups) != 1 {
+		t.Fatalf("ExtractFallbackSpec(custom) failed: %v", err)
+	}
+	if customSpec.Groups[0].URL != "https://probe.example.test/204" {
+		t.Fatalf("expected custom HTTPS probe URL preserved, got %q", customSpec.Groups[0].URL)
+	}
+}

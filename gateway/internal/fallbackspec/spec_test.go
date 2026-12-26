@@ -42,15 +42,57 @@ func TestSpecNormalizeAndTopologicalOrder(t *testing.T) {
 	if spec.Groups[0].MaxFailedTimes != DefaultMaxFailedTimes || spec.Groups[0].RecoverSuccessTimes != DefaultRecoverSuccessTimes {
 		t.Fatalf("defaults not applied: %+v", spec.Groups[0])
 	}
+	if spec.Groups[0].URL != "https://cp.cloudflare.com/generate_204" {
+		t.Fatalf("expected HTTPS default probe URL, got %q", spec.Groups[0].URL)
+	}
 	order, err := spec.TopologicalOrder()
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
+	if len(order) != len(spec.Groups) {
+		t.Fatalf("expected order len=%d, got %d (%v)", len(spec.Groups), len(order), order)
+	}
+	seen := make([]int, len(order))
+	copy(seen, order)
+	slices.Sort(seen)
+	if !slices.Equal(seen, []int{0, 1, 2}) {
+		t.Fatalf("expected exact index set [0 1 2], got %v", order)
+	}
 	usPos := slices.Index(order, 1)
 	jpPos := slices.Index(order, 2)
 	scenePos := slices.Index(order, 0)
+	if usPos < 0 || jpPos < 0 || scenePos < 0 {
+		t.Fatalf("missing expected group indices in order %v", order)
+	}
 	if usPos > scenePos || jpPos > scenePos {
 		t.Fatalf("expected child regions before parent scene, got order %v", order)
+	}
+}
+
+func TestSpecNormalizeTrimURLAndRejectCycle(t *testing.T) {
+	trimmed := &Spec{
+		Groups: []GroupSpec{
+			{Tag: "G1", Kind: "region", Members: []string{"n1"}, URL: "  https://probe.example.test/204  "},
+		},
+	}
+	trimmed.Normalize()
+	if trimmed.Groups[0].URL != "https://probe.example.test/204" {
+		t.Fatalf("expected trimmed URL, got %q", trimmed.Groups[0].URL)
+	}
+	if err := trimmed.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+
+	cyclic := &Spec{
+		Version: SchemaVersion,
+		Groups: []GroupSpec{
+			{Tag: "A", Kind: "scene", Members: []string{"B"}},
+			{Tag: "B", Kind: "scene", Members: []string{"A"}},
+		},
+	}
+	cyclic.Normalize()
+	if err := cyclic.Validate(); err == nil {
+		t.Fatalf("expected Validate to reject cyclic fallback groups")
 	}
 }
 
