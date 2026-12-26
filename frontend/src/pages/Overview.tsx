@@ -86,9 +86,55 @@ const LATENCY_COLORS = {
   untested: "color-mix(in srgb, var(--text-muted) 42%, transparent)",
 };
 
+function formatFallbackReason(reason?: string): string {
+  const raw = (reason || "").trim();
+  if (!raw) return "";
+  const failMatch = /^primary_probe_failed_(\d+)_of_(\d+)$/.exec(raw);
+  if (failMatch) {
+    return `主节点连续探测失败 ${failMatch[1]}/${failMatch[2]} 次`;
+  }
+  switch (raw) {
+    case "initialized":
+      return "已初始化";
+    case "reconciled_primary":
+      return "启动对齐主节点";
+    case "reconciled_new_config":
+      return "新配置已重置至主节点";
+    case "reconciled_cached_backup":
+      return "沿用缓存中的备用节点";
+    case "startup_primary_unhealthy":
+      return "启动时主节点不可用，已切换备用";
+    case "primary_healthy":
+      return "主节点探测正常";
+    case "primary_failed":
+      return "主节点连续失败，已切换备用";
+    case "backup_failed":
+      return "当前备用节点不可用，已切换下一候选";
+    case "primary_recovered":
+      return "主节点恢复，已自动回切";
+    case "higher_priority_backup_recovered":
+      return "更高优先级备用节点恢复，已回切";
+    case "all_members_unhealthy":
+      return "候选节点均不可用";
+    case "recovered_from_degraded":
+      return "主节点已从全组不可用恢复";
+    case "recovered_to_backup":
+      return "备用节点已从全组不可用恢复";
+    case "manual_override":
+      return "检测到手动切换节点";
+    case "manual_override_rescue":
+      return "手动选中节点不可用，已自动兜底";
+    case "manual_resumed":
+      return "已恢复自动故障转移";
+    default:
+      return raw;
+  }
+}
+
 function formatFallbackBadge(fb?: RuntimeFallbackState): { label: string; color: string; bg: string; title: string } | null {
   if (!fb) return null;
-  const reason = fb.last_reason ? ` · ${fb.last_reason}` : "";
+  const reasonText = formatFallbackReason(fb.last_reason);
+  const reason = reasonText ? ` · ${reasonText}` : "";
   switch (fb.mode) {
     case "auto":
       return {
@@ -116,7 +162,7 @@ function formatFallbackBadge(fb?: RuntimeFallbackState): { label: string; color:
         label: "手动接管",
         color: "var(--accent)",
         bg: "color-mix(in srgb, var(--accent) 14%, transparent)",
-        title: `已手动接管为 ${fb.actual_now}（主节点不可用时仍会兜底救援，点击「恢复自动」切回自动故障转移）`,
+        title: `已手动接管为 ${fb.actual_now}（当前手动选中节点不可用时自动兜底，点击「恢复自动」切回自动故障转移）`,
       };
     default:
       return null;
