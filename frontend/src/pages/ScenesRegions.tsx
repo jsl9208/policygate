@@ -47,7 +47,7 @@ interface ScenesRegionsProps {
 }
 
 const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
-  { value: "fallback", label: "故障转移 · 默认 (fallback)", shortLabel: "故障转移" },
+  { value: "fallback", label: "故障转移 · 默认 (fallback · 支持原生 sing-box 自动切备)", shortLabel: "故障转移" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
   { value: "selector", label: "手动选择 (selector)", shortLabel: "手动选择" },
 ];
@@ -55,7 +55,7 @@ const REGION_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: 
 const SCENE_TYPE_OPTIONS: { value: RegionGroupType; label: string; shortLabel: string }[] = [
   { value: "selector", label: "手动选择 · 默认 (selector)", shortLabel: "手动选择" },
   { value: "urltest", label: "自动测速 (urltest)", shortLabel: "自动测速" },
-  { value: "fallback", label: "故障转移 (fallback)", shortLabel: "故障转移" },
+  { value: "fallback", label: "故障转移 (fallback · 支持原生 sing-box 自动切备)", shortLabel: "故障转移" },
 ];
 
 const CARD_VISIBLE_OPTIONS = 4;
