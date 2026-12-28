@@ -50,13 +50,19 @@ test("Drawer base unifies portal, backdrop, and Escape dismissal across panel dr
   const connInspectorSource = readSrc("components/ConnectionInspectorDrawer.tsx");
   const dashboardDrawerSource = readSrc("components/DashboardDrawer.tsx");
 
-  // Shared Drawer base provides portal, Escape key dismissal, dialog/complementary roles, and backdrop modes.
+  // Shared Drawer base provides portal, modal focus containment, top-most Escape guard, dialog/complementary roles, and backdrop modes.
   assert.match(drawerSource, /export function Drawer\(/);
   assert.match(drawerSource, /createPortal\(content, document\.body\)/);
   assert.match(drawerSource, /e\.key !== "Escape"/);
   assert.match(drawerSource, /window\.addEventListener\("keydown", onKeyDown\)/);
   assert.match(drawerSource, /aria-modal=\{isDialog \? "true" : undefined\}/);
   assert.match(drawerSource, /data-pg-drawer-backdrop="true"/);
+  assert.match(drawerSource, /function getFocusableElements\(/);
+  assert.match(drawerSource, /function hasHigherOpenDialog\(/);
+  assert.match(drawerSource, /DOCUMENT_POSITION_FOLLOWING/);
+  assert.match(drawerSource, /document\.addEventListener\("focusin", onFocusIn, true\)/);
+  assert.match(drawerSource, /e\.key !== "Tab"/);
+  assert.match(drawerSource, /previousActive\.focus\(\)/);
 
   // All three console drawers consume Drawer and no longer duplicate createPortal shells.
   for (const [name, src] of [
@@ -115,17 +121,26 @@ test("ui primitives barrel exports all six flat primitives with accessible seman
   }
   assert.match(statusBannerSource, /tone === "critical" \|\| tone === "warning" \? "alert" : "status"/);
 
-  // SegmentedControl tablist/tab semantics + keyboard navigation
+  // SegmentedControl tablist/tab semantics + keyboard navigation with roving focus
   assert.match(segmentedSource, /role="tablist"/);
   assert.match(segmentedSource, /role="tab"/);
   assert.match(segmentedSource, /aria-selected=\{active\}/);
   assert.match(segmentedSource, /ArrowLeft/);
   assert.match(segmentedSource, /ArrowRight/);
+  assert.match(segmentedSource, /Home/);
+  assert.match(segmentedSource, /End/);
+  assert.match(segmentedSource, /buttonRefs\.current\[nextEntry\.index\]\?\.focus\(\)/);
 
-  // OptionCardGrid radiogroup/radio semantics + L2 accent selection border
+  // OptionCardGrid radiogroup/radio semantics + roving tabIndex + arrow key navigation with focus sync
   assert.match(optionGridSource, /role="radiogroup"/);
   assert.match(optionGridSource, /role="radio"/);
   assert.match(optionGridSource, /aria-checked=\{selected\}/);
+  assert.match(optionGridSource, /tabIndex=\{tabStop \? 0 : -1\}/);
+  assert.match(optionGridSource, /ArrowLeft/);
+  assert.match(optionGridSource, /ArrowUp/);
+  assert.match(optionGridSource, /ArrowRight/);
+  assert.match(optionGridSource, /ArrowDown/);
+  assert.match(optionGridSource, /buttonRefs\.current\[nextEntry\.index\]\?\.focus\(\)/);
   assert.match(optionGridSource, /1\.5px solid var\(--accent\)/);
 
   // SecretInput password/text toggle with Eye/EyeOff and accessible labels

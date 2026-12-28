@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type React from "react";
 
 export interface SegmentedOption<T extends string> {
@@ -27,18 +28,56 @@ export function SegmentedControl<T extends string>({
   size = "md",
   className = "",
 }: SegmentedControlProps<T>) {
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const padClass = size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-[13px]";
 
+  const firstEnabled = options.find((opt) => !opt.disabled);
+  const hasActiveEnabled = options.some((opt) => !opt.disabled && opt.value === value);
+  const rovingValue = hasActiveEnabled ? value : firstEnabled?.value;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    const enabled = options.filter((opt) => !opt.disabled);
-    if (enabled.length < 2) return;
-    const idx = enabled.findIndex((opt) => opt.value === value);
-    if (idx < 0) return;
+    if (
+      e.key !== "ArrowLeft" &&
+      e.key !== "ArrowRight" &&
+      e.key !== "Home" &&
+      e.key !== "End"
+    ) {
+      return;
+    }
+    const enabled = options
+      .map((opt, index) => ({ opt, index }))
+      .filter(({ opt }) => !opt.disabled);
+    if (enabled.length === 0) return;
+
+    const focusedPos =
+      typeof document !== "undefined"
+        ? enabled.findIndex(({ index }) => buttonRefs.current[index] === document.activeElement)
+        : -1;
+    const selectedPos = enabled.findIndex(({ opt }) => opt.value === value);
+    const currentPos = focusedPos >= 0 ? focusedPos : selectedPos;
+
+    let nextEntry = enabled[0];
+    if (e.key === "Home") {
+      nextEntry = enabled[0];
+    } else if (e.key === "End") {
+      nextEntry = enabled[enabled.length - 1];
+    } else if (e.key === "ArrowRight") {
+      nextEntry =
+        currentPos >= 0
+          ? enabled[(currentPos + 1) % enabled.length]
+          : enabled[0];
+    } else {
+      nextEntry =
+        currentPos >= 0
+          ? enabled[(currentPos - 1 + enabled.length) % enabled.length]
+          : enabled[enabled.length - 1];
+    }
+
     e.preventDefault();
-    const delta = e.key === "ArrowRight" ? 1 : -1;
-    const next = enabled[(idx + delta + enabled.length) % enabled.length];
-    onChange(next.value);
+    if (nextEntry.opt.value !== value) {
+      onChange(nextEntry.opt.value);
+    }
+    buttonRefs.current[nextEntry.index]?.focus();
   };
 
   return (
@@ -49,15 +88,19 @@ export function SegmentedControl<T extends string>({
       className={`${fullWidth ? "flex w-full" : "inline-flex"} items-center gap-1 rounded-lg p-1 ${className}`.trim()}
       style={{ background: "var(--surface-2)" }}
     >
-      {options.map((opt) => {
+      {options.map((opt, index) => {
         const active = opt.value === value;
+        const tabStop = !opt.disabled && opt.value === rovingValue;
         return (
           <button
             key={opt.value}
+            ref={(el) => {
+              buttonRefs.current[index] = el;
+            }}
             type="button"
             role="tab"
             aria-selected={active}
-            tabIndex={active ? 0 : -1}
+            tabIndex={tabStop ? 0 : -1}
             disabled={opt.disabled}
             onClick={() => {
               if (!opt.disabled && opt.value !== value) {

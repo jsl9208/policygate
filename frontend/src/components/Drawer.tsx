@@ -1,6 +1,65 @@
-import React, { useEffect } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]',
+].join(", ");
+
+function setMergedRef<T>(ref: React.Ref<T> | undefined, value: T | null) {
+  if (!ref) return;
+  if (typeof ref === "function") {
+    ref(value);
+  } else {
+    (ref as React.MutableRefObject<T | null>).current = value;
+  }
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  return candidates.filter((el) => {
+    if (el.hasAttribute("hidden") || el.closest("[hidden]")) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (typeof window !== "undefined") {
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return el.getClientRects().length > 0;
+  });
+}
+
+function hasHigherOpenDialog(
+  currentEl: HTMLElement | null,
+  role: "dialog" | "complementary"
+): boolean {
+  if (typeof document === "undefined") return false;
+  if (role === "complementary") {
+    return Boolean(document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]'));
+  }
+  const dialogs = document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"]');
+  for (const el of dialogs) {
+    if (el === currentEl) continue;
+    if (currentEl && el.contains(currentEl)) continue;
+    if (el.tagName === "DIALOG") return true;
+    if (
+      !currentEl ||
+      (currentEl.compareDocumentPosition(el) &
+        (Node.DOCUMENT_POSITION_FOLLOWING | Node.DOCUMENT_POSITION_CONTAINED_BY)) !==
+        0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface DrawerProps {
   open: boolean;
@@ -57,26 +116,96 @@ export function Drawer({
   closeTitle,
   children,
 }: DrawerProps) {
+  const internalPanelRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const isDialog = role === "dialog";
+
+  const mergedPanelRef = useCallback(
+    (node: HTMLElement | null) => {
+      internalPanelRef.current = node;
+      setMergedRef(panelRef, node);
+    },
+    [panelRef]
+  );
+
+  // Modal focus containment: enter drawer on open, trap Tab/Shift+Tab & focusin, restore focus on close
+  useEffect(() => {
+    if (!open || !isDialog) return;
+    const panelEl = internalPanelRef.current;
+    if (!panelEl) return;
+
+    const previousActive =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    if (!panelEl.contains(document.activeElement)) {
+      const focusables = getFocusableElements(panelEl);
+      (focusables[0] ?? panelEl).focus();
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      if (hasHigherOpenDialog(panelEl, "dialog")) return;
+      const focusables = getFocusableElements(panelEl);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        panelEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (!active || !panelEl.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey) {
+        if (active === first || active === panelEl) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (hasHigherOpenDialog(panelEl, "dialog")) return;
+      const target = e.target;
+      if (target instanceof Node && !panelEl.contains(target)) {
+        const focusables = getFocusableElements(panelEl);
+        (focusables[0] ?? panelEl).focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      if (previousActive && previousActive.isConnected) {
+        previousActive.focus();
+      }
+    };
+  }, [open, isDialog]);
+
+  // Escape closes only the top-most drawer/dialog
   useEffect(() => {
     if (!open || !closeOnEscape) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (
-        role === "complementary" &&
-        typeof document !== "undefined" &&
-        document.querySelector('[role="dialog"], [aria-modal="true"]')
-      ) {
-        return;
-      }
-      onClose();
+      if (hasHigherOpenDialog(internalPanelRef.current, role)) return;
+      e.preventDefault();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, closeOnEscape, role, onClose]);
+  }, [open, closeOnEscape, role]);
 
   if (!open) return null;
-
-  const isDialog = role === "dialog";
   const defaultHeader = (title !== undefined || subtitle !== undefined || headerExtra !== undefined) ? (
     <div
       className={headerClassName ?? "px-5 py-4 shrink-0"}
@@ -117,12 +246,13 @@ export function Drawer({
 
   const panel = (
     <aside
-      ref={panelRef}
+      ref={mergedPanelRef}
+      tabIndex={isDialog ? -1 : undefined}
       role={role}
       aria-modal={isDialog ? "true" : undefined}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
-      className={panelClassName ?? `w-full ${widthClass} h-full flex flex-col`}
+      className={panelClassName ?? `w-full ${widthClass} h-full flex flex-col focus:outline-none`}
       style={
         panelStyle ??
         (panelClassName
