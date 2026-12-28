@@ -610,3 +610,34 @@ export function computeBearingTether(
 
   return { ax, ay, ex: ax, ey: ay, d: null };
 }
+
+export interface GlobeLayoutMetrics {
+  w: number;
+  h: number;
+  cx: number;
+  inset: number;
+}
+
+export interface GlobeProjectionMetrics {
+  r: number;
+  cy: number;
+  globalR: number;
+  focusR: number;
+}
+
+export function computeGlobeProjectionFrame(
+  layout: GlobeLayoutMetrics,
+  zoom: number,
+): GlobeProjectionMetrics {
+  const { w, h, cx, inset } = layout;
+  const space = Math.max(0, cx - inset);
+  const side = Math.min(w, h);
+  const railPad = w < 580 ? 0 : clamp((space - 440) * 0.25, 0, 56);
+  const globalR = Math.min((w < 580 ? 0.66 : 0.79) * side, space * 0.98 - railPad, 980);
+  const focusR = Math.min(0.89 * side, space - railPad * 0.5, 1100);
+  const r = globalR + (focusR - globalR) * zoom;
+  const topClearance = Math.max(42, Math.round(globalR * 0.075));
+  const globalY = w < 580 ? globalR + 32 : Math.max(globalR + topClearance, 0.51 * h + 0.43 * globalR);
+  const cy = globalY * (1 - zoom) + 0.58 * h * zoom;
+  return { r, cy, globalR, focusR };
+}
