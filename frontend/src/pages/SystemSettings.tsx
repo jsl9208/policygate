@@ -176,6 +176,13 @@ export function SystemSettings({
   const [savingGateway, setSavingGateway] = useState(false);
   const [testingGateway, setTestingGateway] = useState(false);
   const [gatewayTestRes, setGatewayTestRes] = useState<GatewayTestResponse | null>(null);
+  const [savedGatewayEndpoints, setSavedGatewayEndpoints] = useState<{
+    httpControl: boolean;
+    ctlSocket: string;
+    ctlUrl: string;
+    apiUrl: string;
+    routerSsh: string;
+  } | null>(null);
 
   const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>("native_gateway");
   const [tproxyPort, setTproxyPort] = useState(7895);
@@ -302,6 +309,13 @@ export function SystemSettings({
       setShowMonitorTray(nextDriver !== "native_agent" || !(data.gateway_api_url || "").trim());
     }
     setRouterSsh(data.router_ssh || "");
+    setSavedGatewayEndpoints({
+      httpControl: data.gateway_ctl_socket === "",
+      ctlSocket: data.gateway_ctl_socket ?? DEFAULT_GATEWAY_CTL_SOCKET,
+      ctlUrl: data.gateway_ctl_url || "",
+      apiUrl: data.gateway_api_url || "",
+      routerSsh: data.router_ssh || "",
+    });
     setReloadCmd(nextReloadCmd);
     setCustomReloadMode(!RELOAD_CMD_PRESETS.some((p) => p.value === nextReloadCmd));
     setLocalCheckUrl(data.gateway_local_check_url || "http://127.0.0.1:9095/version");
@@ -1473,20 +1487,36 @@ export function SystemSettings({
               ? "OpenWrt momo"
               : "通用 Linux sing-box";
           const ctlGwSub = gatewayDriver === "native_agent" ? "原生控制守护进程" : "远程重载服务";
+          const ctlMatchesSaved = Boolean(
+            savedGatewayEndpoints &&
+              savedGatewayEndpoints.httpControl === httpControl &&
+              (httpControl
+                ? savedGatewayEndpoints.ctlUrl.trim() === gatewayCtlUrl.trim()
+                : savedGatewayEndpoints.ctlSocket.trim() === gatewayCtlSocket.trim()) &&
+              !gatewayCtlToken &&
+              !clearGatewayCtlToken
+          );
+          const sshMatchesSaved = Boolean(
+            savedGatewayEndpoints && savedGatewayEndpoints.routerSsh.trim() === routerSsh.trim()
+          );
           const ctlHealthy =
             gatewayDriver === "native_agent"
-              ? Boolean(nativeProbe?.ok || kernelCaps?.source === "native_agent_live")
-              : Boolean(sshTestRes?.ok || kernelCaps?.source === "legacy_ssh_live");
+              ? Boolean(nativeProbe?.ok || (!nativeProbe && ctlMatchesSaved && kernelCaps?.source === "native_agent_live"))
+              : Boolean(sshTestRes?.ok || (!sshTestRes && sshMatchesSaved && kernelCaps?.source === "legacy_ssh_live"));
           const ctlFailed = gatewayDriver === "native_agent" ? nativeProbe?.ok === false : sshTestRes?.ok === false;
 
           const monPanelAddr = gatewayApiUrl.trim() || "未配置监控地址";
+          const monMatchesSaved = Boolean(
+            savedGatewayEndpoints &&
+              savedGatewayEndpoints.apiUrl.trim() === gatewayApiUrl.trim() &&
+              !gatewaySecret &&
+              !clearGatewaySecret
+          );
           const monHealthy =
             gatewayTestRes?.ok === true ||
             (!gatewayTestRes &&
-              Boolean(
-                gatewayApiUrl.trim() &&
-                  (kernelCaps?.source === "clash_api_version" || kernelCaps?.source === "native_agent_live")
-              ));
+              monMatchesSaved &&
+              Boolean(gatewayApiUrl.trim() && kernelCaps?.source === "clash_api_version"));
           const monFailed = gatewayTestRes?.ok === false;
 
           const driverShortCopy: Record<GatewayAccessType, { title: string; sub: string }> = {
@@ -1757,7 +1787,10 @@ export function SystemSettings({
                               placeholder={DEFAULT_GATEWAY_CTL_SOCKET}
                               disabled={httpControl}
                               value={gatewayCtlSocket}
-                              onChange={(e) => setGatewayCtlSocket(e.target.value)}
+                              onChange={(e) => {
+                                setGatewayCtlSocket(e.target.value);
+                                setNativeProbe(null);
+                              }}
                             />
                           </div>
 
@@ -1772,7 +1805,10 @@ export function SystemSettings({
                               placeholder="https://gateway.example.test"
                               disabled={!httpControl}
                               value={gatewayCtlUrl}
-                              onChange={(e) => setGatewayCtlUrl(e.target.value)}
+                              onChange={(e) => {
+                                setGatewayCtlUrl(e.target.value);
+                                setNativeProbe(null);
+                              }}
                             />
                           </div>
                         </div>
@@ -1800,6 +1836,7 @@ export function SystemSettings({
                             value={gatewayCtlToken}
                             onChange={(e) => {
                               setGatewayCtlToken(e.target.value);
+                              setNativeProbe(null);
                               if (e.target.value) setClearGatewayCtlToken(false);
                             }}
                           />
@@ -1813,6 +1850,7 @@ export function SystemSettings({
                                 checked={clearGatewayCtlToken}
                                 onChange={(e) => {
                                   setClearGatewayCtlToken(e.target.checked);
+                                  setNativeProbe(null);
                                   if (e.target.checked) setGatewayCtlToken("");
                                 }}
                               />
@@ -1920,7 +1958,10 @@ export function SystemSettings({
                               className="pp-input w-full mono"
                               placeholder={gatewayDriver === "native_agent" ? "http://host.docker.internal:9095" : "http://192.168.1.2:9095"}
                               value={gatewayApiUrl}
-                              onChange={(e) => setGatewayApiUrl(e.target.value)}
+                              onChange={(e) => {
+                                setGatewayApiUrl(e.target.value);
+                                setGatewayTestRes(null);
+                              }}
                             />
                           </div>
 
@@ -1941,6 +1982,7 @@ export function SystemSettings({
                               value={gatewaySecret}
                               onChange={(e) => {
                                 setGatewaySecret(e.target.value);
+                                setGatewayTestRes(null);
                                 if (e.target.value) setClearGatewaySecret(false);
                               }}
                             />
@@ -1955,6 +1997,7 @@ export function SystemSettings({
                                 checked={clearGatewaySecret}
                                 onChange={(e) => {
                                   setClearGatewaySecret(e.target.checked);
+                                  setGatewayTestRes(null);
                                   if (e.target.checked) setGatewaySecret("");
                                 }}
                               />
@@ -2121,7 +2164,10 @@ export function SystemSettings({
               className="pp-input w-full mono"
               placeholder={gatewayHost ? `root@${gatewayHost}` : "root@192.168.1.2"}
               value={routerSsh}
-              onChange={(e) => setRouterSsh(e.target.value)}
+              onChange={(e) => {
+                setRouterSsh(e.target.value);
+                setSshTestRes(null);
+              }}
             />
           </div>
           <div className="space-y-1">

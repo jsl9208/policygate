@@ -434,6 +434,9 @@ export function deriveControlChannelBridge(opts: {
     return { label: "Unix Socket", forwarded: false };
   }
   const { protocol } = parseEffectiveUrlPort(opts.gatewayCtlUrl);
+  if (!protocol) {
+    return { label: "未配置", forwarded: false };
+  }
   return { label: protocol === "https" ? "HTTPS" : "HTTP", forwarded: false };
 }
 

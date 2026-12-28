@@ -306,6 +306,22 @@ test("gateway connection bridge derivation stays deterministic across UDS/HTTP/H
   );
   assert.deepEqual(
     deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "not-a-valid-url",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
       gatewayDriver: "legacy_ssh",
       httpControl: false,
       gatewayCtlUrl: "https://gw.example.test",

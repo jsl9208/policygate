@@ -1434,7 +1434,13 @@ samp {
   .pg-conn-sort-btn,
   .pg-conn-sort-icon,
   .pg-source-chip,
-  .pg-inline-action {
+  .pg-inline-action,
+  .pg-driver-option,
+  .pg-radio-dot,
+  .pg-matrix-row-wrap,
+  .pg-port-cell,
+  .pg-text-btn,
+  .pg-life-bar-fill {
     transition-duration: 0.01ms !important;
   }
 
