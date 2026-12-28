@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import type React from "react";
+import { resolveSegmentedNextIndex } from "./helpers";
 
 export interface SegmentedOption<T extends string> {
   value: T;
@@ -36,48 +37,19 @@ export function SegmentedControl<T extends string>({
   const rovingValue = hasActiveEnabled ? value : firstEnabled?.value;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (
-      e.key !== "ArrowLeft" &&
-      e.key !== "ArrowRight" &&
-      e.key !== "Home" &&
-      e.key !== "End"
-    ) {
-      return;
-    }
-    const enabled = options
-      .map((opt, index) => ({ opt, index }))
-      .filter(({ opt }) => !opt.disabled);
-    if (enabled.length === 0) return;
-
-    const focusedPos =
+    const focusedIndex =
       typeof document !== "undefined"
-        ? enabled.findIndex(({ index }) => buttonRefs.current[index] === document.activeElement)
+        ? buttonRefs.current.findIndex((el) => el === document.activeElement)
         : -1;
-    const selectedPos = enabled.findIndex(({ opt }) => opt.value === value);
-    const currentPos = focusedPos >= 0 ? focusedPos : selectedPos;
+    const nextIndex = resolveSegmentedNextIndex(options, value, focusedIndex, e.key);
+    if (nextIndex < 0) return;
 
-    let nextEntry = enabled[0];
-    if (e.key === "Home") {
-      nextEntry = enabled[0];
-    } else if (e.key === "End") {
-      nextEntry = enabled[enabled.length - 1];
-    } else if (e.key === "ArrowRight") {
-      nextEntry =
-        currentPos >= 0
-          ? enabled[(currentPos + 1) % enabled.length]
-          : enabled[0];
-    } else {
-      nextEntry =
-        currentPos >= 0
-          ? enabled[(currentPos - 1 + enabled.length) % enabled.length]
-          : enabled[enabled.length - 1];
-    }
-
+    const nextOpt = options[nextIndex];
     e.preventDefault();
-    if (nextEntry.opt.value !== value) {
-      onChange(nextEntry.opt.value);
+    if (nextOpt.value !== value) {
+      onChange(nextOpt.value);
     }
-    buttonRefs.current[nextEntry.index]?.focus();
+    buttonRefs.current[nextIndex]?.focus();
   };
 
   return (

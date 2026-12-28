@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import type React from "react";
+import { resolveOptionCardNextIndex } from "./helpers";
 
 export interface OptionCardItem<T extends string> {
   value: T;
@@ -42,33 +43,19 @@ export function OptionCardGrid<T extends string>({
   const rovingValue = hasSelectedEnabled ? value : firstEnabled?.value;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (
-      e.key !== "ArrowLeft" &&
-      e.key !== "ArrowUp" &&
-      e.key !== "ArrowRight" &&
-      e.key !== "ArrowDown"
-    ) {
-      return;
-    }
-    const enabled = options
-      .map((opt, index) => ({ opt, index }))
-      .filter(({ opt }) => !opt.disabled);
-    if (enabled.length === 0) return;
-
-    const focusedPos =
+    const focusedIndex =
       typeof document !== "undefined"
-        ? enabled.findIndex(({ index }) => buttonRefs.current[index] === document.activeElement)
+        ? buttonRefs.current.findIndex((el) => el === document.activeElement)
         : -1;
-    const selectedPos = enabled.findIndex(({ opt }) => opt.value === value);
-    const currentPos = focusedPos >= 0 ? focusedPos : selectedPos >= 0 ? selectedPos : 0;
-    const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
-    const nextEntry = enabled[(currentPos + delta + enabled.length) % enabled.length];
+    const nextIndex = resolveOptionCardNextIndex(options, value, focusedIndex, e.key);
+    if (nextIndex < 0) return;
 
+    const nextOpt = options[nextIndex];
     e.preventDefault();
-    if (nextEntry.opt.value !== value) {
-      onChange(nextEntry.opt.value);
+    if (nextOpt.value !== value) {
+      onChange(nextOpt.value);
     }
-    buttonRefs.current[nextEntry.index]?.focus();
+    buttonRefs.current[nextIndex]?.focus();
   };
 
   return (
@@ -104,8 +91,8 @@ export function OptionCardGrid<T extends string>({
               color: "var(--text-primary)",
             }}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
+            <span className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 min-w-0">
                 {opt.icon && (
                   <span
                     className="inline-flex shrink-0"
@@ -115,13 +102,13 @@ export function OptionCardGrid<T extends string>({
                   </span>
                 )}
                 <span className="text-[13px] font-semibold truncate">{opt.title}</span>
-              </div>
+              </span>
               {opt.badge}
-            </div>
+            </span>
             {opt.description !== undefined && (
-              <div className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              <span className="block text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                 {opt.description}
-              </div>
+              </span>
             )}
           </button>
         );

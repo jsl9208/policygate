@@ -18,7 +18,7 @@ export interface StatusBannerProps {
 const TONE_STYLES: Record<StatusBannerTone, React.CSSProperties> = {
   info: {
     background: "var(--accent-soft)",
-    color: "var(--accent)",
+    color: "color-mix(in srgb, var(--accent) 68%, var(--text-primary))",
     border: "1px solid color-mix(in srgb, var(--accent) 26%, transparent)",
   },
   good: {

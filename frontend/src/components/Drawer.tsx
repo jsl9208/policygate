@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { isDrawerModal, MOBILE_DRAWER_MEDIA_QUERY } from "./ui/helpers";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -120,7 +121,32 @@ export function Drawer({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const isDialog = role === "dialog";
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia(MOBILE_DRAWER_MEDIA_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (role === "dialog" || backdrop !== "mobile") return;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      setIsMobileViewport(false);
+      return;
+    }
+    const mq = window.matchMedia(MOBILE_DRAWER_MEDIA_QUERY);
+    const update = () => setIsMobileViewport(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    mq.addListener(update);
+    return () => mq.removeListener(update);
+  }, [role, backdrop]);
+
+  const isModal = isDrawerModal(role, backdrop, isMobileViewport);
+  const effectiveRole: "dialog" | "complementary" = isModal ? "dialog" : role;
 
   const mergedPanelRef = useCallback(
     (node: HTMLElement | null) => {
@@ -132,21 +158,21 @@ export function Drawer({
 
   // Modal focus containment: enter drawer on open, trap Tab/Shift+Tab & focusin, restore focus on close
   useEffect(() => {
-    if (!open || !isDialog) return;
+    if (!open || !isModal) return;
     const panelEl = internalPanelRef.current;
     if (!panelEl) return;
 
     const previousActive =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    if (!panelEl.contains(document.activeElement)) {
+    if (!hasHigherOpenDialog(panelEl, effectiveRole) && !panelEl.contains(document.activeElement)) {
       const focusables = getFocusableElements(panelEl);
       (focusables[0] ?? panelEl).focus();
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Tab") return;
-      if (hasHigherOpenDialog(panelEl, "dialog")) return;
+      if (hasHigherOpenDialog(panelEl, effectiveRole)) return;
       const focusables = getFocusableElements(panelEl);
       if (focusables.length === 0) {
         e.preventDefault();
@@ -173,7 +199,7 @@ export function Drawer({
     };
 
     const onFocusIn = (e: FocusEvent) => {
-      if (hasHigherOpenDialog(panelEl, "dialog")) return;
+      if (hasHigherOpenDialog(panelEl, effectiveRole)) return;
       const target = e.target;
       if (target instanceof Node && !panelEl.contains(target)) {
         const focusables = getFocusableElements(panelEl);
@@ -190,20 +216,20 @@ export function Drawer({
         previousActive.focus();
       }
     };
-  }, [open, isDialog]);
+  }, [open, isModal, effectiveRole]);
 
   // Escape closes only the top-most drawer/dialog
   useEffect(() => {
     if (!open || !closeOnEscape) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (hasHigherOpenDialog(internalPanelRef.current, role)) return;
+      if (hasHigherOpenDialog(internalPanelRef.current, effectiveRole)) return;
       e.preventDefault();
       onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, closeOnEscape, role]);
+  }, [open, closeOnEscape, effectiveRole]);
 
   if (!open) return null;
   const defaultHeader = (title !== undefined || subtitle !== undefined || headerExtra !== undefined) ? (
@@ -247,9 +273,9 @@ export function Drawer({
   const panel = (
     <aside
       ref={mergedPanelRef}
-      tabIndex={isDialog ? -1 : undefined}
-      role={role}
-      aria-modal={isDialog ? "true" : undefined}
+      tabIndex={isModal ? -1 : undefined}
+      role={effectiveRole}
+      aria-modal={isModal ? "true" : undefined}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
       className={panelClassName ?? `w-full ${widthClass} h-full flex flex-col focus:outline-none`}

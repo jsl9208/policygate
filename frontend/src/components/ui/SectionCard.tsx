@@ -1,4 +1,5 @@
 import type React from "react";
+import { hasRenderableNode } from "./helpers";
 
 export interface SectionCardProps {
   id?: string;
@@ -27,12 +28,12 @@ export function SectionCard({
   bodyClassName = "space-y-4",
   children,
 }: SectionCardProps) {
-  const hasHeader =
-    icon !== undefined ||
-    title !== undefined ||
-    subtitle !== undefined ||
-    badges !== undefined ||
-    actions !== undefined;
+  const showIcon = hasRenderableNode(icon);
+  const showTitle = hasRenderableNode(title);
+  const showSubtitle = hasRenderableNode(subtitle);
+  const showBadges = hasRenderableNode(badges);
+  const showActions = hasRenderableNode(actions);
+  const hasHeader = showIcon || showTitle || showSubtitle || showBadges || showActions;
 
   return (
     <section
@@ -42,28 +43,28 @@ export function SectionCard({
       {hasHeader && (
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            {(icon !== undefined || title !== undefined || badges !== undefined) && (
+            {(showIcon || showTitle || showBadges) && (
               <div className="flex items-center gap-2 flex-wrap">
-                {icon !== undefined && (
+                {showIcon && (
                   <span className="inline-flex shrink-0" style={{ color: "var(--accent)" }}>
                     {icon}
                   </span>
                 )}
-                {title !== undefined && (
+                {showTitle && (
                   <h2 className="m-0 text-[15px] font-semibold leading-snug">
                     {title}
                   </h2>
                 )}
-                {badges}
+                {showBadges && badges}
               </div>
             )}
-            {subtitle !== undefined && (
+            {showSubtitle && (
               <p className="m-0 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                 {subtitle}
               </p>
             )}
           </div>
-          {actions !== undefined && (
+          {showActions && (
             <div className="flex items-center gap-2 flex-wrap shrink-0">{actions}</div>
           )}
         </header>
@@ -95,7 +96,10 @@ export function SubSection({
   className = "",
   children,
 }: SubSectionProps) {
-  const hasHeader = title !== undefined || subtitle !== undefined || actions !== undefined;
+  const showTitle = hasRenderableNode(title);
+  const showSubtitle = hasRenderableNode(subtitle);
+  const showActions = hasRenderableNode(actions);
+  const hasHeader = showTitle || showSubtitle || showActions;
   const variantClass =
     variant === "tinted"
       ? "rounded-xl p-3.5 space-y-3"
@@ -110,18 +114,18 @@ export function SubSection({
       {hasHeader && (
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 space-y-0.5">
-            {title !== undefined && (
+            {showTitle && (
               <h3 className="m-0 text-[13px] font-semibold leading-snug">
                 {title}
               </h3>
             )}
-            {subtitle !== undefined && (
+            {showSubtitle && (
               <p className="m-0 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                 {subtitle}
               </p>
             )}
           </div>
-          {actions !== undefined && (
+          {showActions && (
             <div className="flex items-center gap-2 flex-wrap shrink-0">{actions}</div>
           )}
         </div>

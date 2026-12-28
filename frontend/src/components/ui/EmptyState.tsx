@@ -19,7 +19,7 @@ export function EmptyState({
 }: EmptyStateProps) {
   return (
     <div
-      className={`rounded-xl text-center flex flex-col items-center justify-center ${
+      className={`rounded-xl text-center flex flex-col items-center justify-center [overflow-wrap:anywhere] ${
         compact ? "px-4 py-5 gap-1.5" : "px-5 py-8 gap-2"
       } ${className}`.trim()}
       style={{ background: "var(--surface-2)", color: "var(--text-secondary)" }}
