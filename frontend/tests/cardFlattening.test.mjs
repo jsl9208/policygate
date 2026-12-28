@@ -109,15 +109,35 @@ test("all main business pages adopt flat UI primitives and cover all six primiti
 
   const observed = new Set();
   for (const [rel, expectedSymbols] of Object.entries(requiredPagePrimitives)) {
-    const src = fs.readFileSync(path.join(SRC_DIR, rel), "utf8");
-    const importMatch = src.match(/import\s*\{([^}]+)\}\s*from\s*["']\.\.\/components\/ui["']/);
-    assert.ok(importMatch, `${rel} must import from ../components/ui`);
-    const imported = importMatch[1]
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const fullPath = path.join(SRC_DIR, rel);
+    const src = fs.readFileSync(fullPath, "utf8");
+    const sf = ts.createSourceFile(fullPath, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+    const imported = new Set();
+    const usedJsxTags = new Set();
+
+    function collect(node) {
+      if (
+        ts.isImportDeclaration(node) &&
+        ts.isStringLiteral(node.moduleSpecifier) &&
+        node.moduleSpecifier.text === "../components/ui" &&
+        node.importClause?.namedBindings &&
+        ts.isNamedImports(node.importClause.namedBindings)
+      ) {
+        for (const el of node.importClause.namedBindings.elements) {
+          imported.add(el.name.getText(sf));
+        }
+      } else if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        usedJsxTags.add(node.tagName.getText(sf));
+      }
+      ts.forEachChild(node, collect);
+    }
+    collect(sf);
+
+    assert.ok(imported.size > 0, `${rel} must import primitives from ../components/ui`);
     for (const sym of expectedSymbols) {
-      assert.ok(imported.includes(sym), `${rel} must import ${sym} from ../components/ui`);
+      assert.ok(imported.has(sym), `${rel} must import ${sym} from ../components/ui`);
+      assert.ok(usedJsxTags.has(sym), `${rel} must render <${sym}> in JSX`);
       observed.add(sym);
     }
   }
@@ -132,6 +152,55 @@ test("all main business pages adopt flat UI primitives and cover all six primiti
     "SecretInput",
   ]) {
     assert.ok(observed.has(primitive), `Primitive ${primitive} must be actively adopted`);
+  }
+});
+
+test("SecretInput supports controlled visibility and every SystemSettings usage binds controlled reset", () => {
+  const secretSrc = fs.readFileSync(path.join(SRC_DIR, "components/ui/SecretInput.tsx"), "utf8");
+  assert.match(secretSrc, /visible\?: boolean/);
+  assert.match(secretSrc, /onVisibleChange\?: \(visible: boolean\) => void/);
+  assert.match(secretSrc, /const isControlled = visible !== undefined;/);
+  assert.match(secretSrc, /const revealed = isControlled \? visible : internalRevealed;/);
+  assert.match(secretSrc, /onVisibleChange\?\.\(next\);/);
+
+  const settingsPath = path.join(SRC_DIR, "pages/SystemSettings.tsx");
+  const settingsSrc = fs.readFileSync(settingsPath, "utf8");
+  const sf = ts.createSourceFile(settingsPath, settingsSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+  const secretInputNodes = [];
+  function visit(node) {
+    if (
+      (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+      node.tagName.getText(sf) === "SecretInput"
+    ) {
+      const propNames = new Set(
+        node.attributes.properties
+          .filter((attr) => ts.isJsxAttribute(attr))
+          .map((attr) => attr.name.getText(sf))
+      );
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      secretInputNodes.push({ line, propNames });
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+
+  assert.equal(secretInputNodes.length, 5, "Expected 5 SecretInput usages in SystemSettings.tsx");
+  for (const node of secretInputNodes) {
+    assert.ok(node.propNames.has("visible"), `SecretInput at L${node.line} must bind controlled visible prop`);
+    assert.ok(
+      node.propNames.has("onVisibleChange"),
+      `SecretInput at L${node.line} must bind controlled onVisibleChange prop`
+    );
+  }
+
+  for (const resetCall of [
+    "setShowAghPassword(false)",
+    "setShowUnifiApiKey(false)",
+    "setShowIkuaiToken(false)",
+    "setShowIkuaiPassword(false)",
+  ]) {
+    assert.ok(settingsSrc.includes(resetCall), `SystemSettings.tsx must reset visibility via ${resetCall}`);
   }
 });
 

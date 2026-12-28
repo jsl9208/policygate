@@ -218,6 +218,7 @@ export function SystemSettings({
   const [aghUrl, setAghUrl] = useState("");
   const [aghUsername, setAghUsername] = useState("");
   const [aghPassword, setAghPassword] = useState("");
+  const [showAghPassword, setShowAghPassword] = useState(false);
   const [aghClearPassword, setAghClearPassword] = useState(false);
   const [aghPasswordSet, setAghPasswordSet] = useState(false);
   const [aghConfigured, setAghConfigured] = useState(false);
@@ -235,6 +236,7 @@ export function SystemSettings({
 
   const [unifiUrl, setUnifiUrl] = useState("");
   const [unifiApiKey, setUnifiApiKey] = useState("");
+  const [showUnifiApiKey, setShowUnifiApiKey] = useState(false);
   const [unifiHasKey, setUnifiHasKey] = useState(false);
   const [unifiConfigured, setUnifiConfigured] = useState(false);
   const [unifiSite, setUnifiSite] = useState("default");
@@ -250,10 +252,12 @@ export function SystemSettings({
   const [ikuaiUrl, setIkuaiUrl] = useState("");
   const [ikuaiSavedUrl, setIkuaiSavedUrl] = useState("");
   const [ikuaiApiToken, setIkuaiApiToken] = useState("");
+  const [showIkuaiToken, setShowIkuaiToken] = useState(false);
   const [ikuaiHasToken, setIkuaiHasToken] = useState(false);
   const [ikuaiUsername, setIkuaiUsername] = useState("");
   const [ikuaiSavedUsername, setIkuaiSavedUsername] = useState("");
   const [ikuaiPassword, setIkuaiPassword] = useState("");
+  const [showIkuaiPassword, setShowIkuaiPassword] = useState(false);
   const [ikuaiHasPassword, setIkuaiHasPassword] = useState(false);
   const [ikuaiConfigured, setIkuaiConfigured] = useState(false);
   const [ikuaiVerifySsl, setIkuaiVerifySsl] = useState(false);
@@ -373,6 +377,7 @@ export function SystemSettings({
     setAghUrl(dnsCfg.url || "");
     setAghUsername(dnsCfg.username || "");
     setAghPassword("");
+    setShowAghPassword(false);
     setAghClearPassword(false);
     setAghPasswordSet(dnsCfg.password_set);
     setAghConfigured(dnsCfg.configured);
@@ -410,6 +415,8 @@ export function SystemSettings({
       applyDnsConfig(dnsCfg);
 
       setUnifiUrl(unifiCfg.url || "");
+      setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       setUnifiHasKey(unifiCfg.has_api_key);
       setUnifiConfigured(unifiCfg.configured);
       setUnifiSite(unifiCfg.site || "default");
@@ -421,9 +428,13 @@ export function SystemSettings({
       setIkuaiSavedAuthMode(ikMode);
       setIkuaiUrl(ikuaiCfg.url || "");
       setIkuaiSavedUrl(ikuaiCfg.url || "");
+      setIkuaiApiToken("");
+      setShowIkuaiToken(false);
       setIkuaiHasToken(Boolean(ikuaiCfg.has_token));
       setIkuaiUsername(ikuaiCfg.username || "");
       setIkuaiSavedUsername(ikuaiCfg.username || "");
+      setIkuaiPassword("");
+      setShowIkuaiPassword(false);
       setIkuaiHasPassword(Boolean(ikuaiCfg.has_password));
       setIkuaiConfigured(ikuaiCfg.configured);
       setIkuaiVerifySsl(Boolean(ikuaiCfg.verify_ssl));
@@ -985,6 +996,7 @@ export function SystemSettings({
       setUnifiConfigured(res.configured);
       setUnifiHasKey(res.has_api_key);
       setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       await onSettingsChanged();
       flash("ok", "UniFi 设备同步配置已保存");
     } catch (ex) {
@@ -1001,6 +1013,7 @@ export function SystemSettings({
       setUnifiConfigured(res.configured);
       setUnifiUrl("");
       setUnifiApiKey("");
+      setShowUnifiApiKey(false);
       setUnifiHasKey(false);
       setUnifiSyncedCount(0);
       setUnifiTestRes(null);
@@ -1111,6 +1124,8 @@ export function SystemSettings({
       setIkuaiSyncedCount(res.synced_count || 0);
       setIkuaiApiToken("");
       setIkuaiPassword("");
+      setShowIkuaiToken(false);
+      setShowIkuaiPassword(false);
       setIkuaiTestRes(null);
       await onSettingsChanged();
       if (res.configured) {
@@ -1148,10 +1163,12 @@ export function SystemSettings({
       setIkuaiUrl("");
       setIkuaiSavedUrl("");
       setIkuaiApiToken("");
+      setShowIkuaiToken(false);
       setIkuaiHasToken(false);
       setIkuaiUsername("");
       setIkuaiSavedUsername("");
       setIkuaiPassword("");
+      setShowIkuaiPassword(false);
       setIkuaiHasPassword(false);
       setIkuaiSyncedCount(0);
       setIkuaiTestRes(null);
@@ -2519,6 +2536,8 @@ export function SystemSettings({
                           : "选填"
                       }
                       value={aghPassword}
+                      visible={showAghPassword}
+                      onVisibleChange={setShowAghPassword}
                       disabled={aghClearPassword}
                       showLabel="显示 AGH 密码"
                       hideLabel="隐藏 AGH 密码"
@@ -2541,7 +2560,10 @@ export function SystemSettings({
                       checked={aghClearPassword}
                       onChange={(e) => {
                         setAghClearPassword(e.target.checked);
-                        if (e.target.checked) setAghPassword("");
+                        if (e.target.checked) {
+                          setAghPassword("");
+                          setShowAghPassword(false);
+                        }
                         setAghDirty(true);
                       }}
                     />
@@ -2674,6 +2696,8 @@ export function SystemSettings({
               className="mono"
               placeholder={unifiHasKey ? "已保存 API Key（留空保留）" : "UniFi API Key"}
               value={unifiApiKey}
+              visible={showUnifiApiKey}
+              onVisibleChange={setShowUnifiApiKey}
               showLabel="显示 API Key"
               hideLabel="隐藏 API Key"
               onChange={(e) => setUnifiApiKey(e.target.value)}
@@ -2779,6 +2803,8 @@ export function SystemSettings({
                   value={ikuaiAuthMode}
                   onChange={(next) => {
                     setIkuaiAuthMode(next);
+                    setShowIkuaiToken(false);
+                    setShowIkuaiPassword(false);
                     setIkuaiTestRes(null);
                   }}
                   options={[
@@ -2830,7 +2856,6 @@ export function SystemSettings({
                     onChange={(e) => setIkuaiUrl(e.target.value)}
                   />
                   <SecretInput
-                    key={`ikuai-token-${ikuaiAuthMode}-${ikuaiConfigured}`}
                     className="mono"
                     wrapperClassName="sm:col-span-7"
                     placeholder={
@@ -2839,6 +2864,8 @@ export function SystemSettings({
                         : "粘贴爱快 4.0 个人 API 令牌（Bearer Token）"
                     }
                     value={ikuaiApiToken}
+                    visible={showIkuaiToken}
+                    onVisibleChange={setShowIkuaiToken}
                     showLabel="显示令牌"
                     hideLabel="隐藏令牌"
                     onChange={(e) => setIkuaiApiToken(e.target.value)}
@@ -2868,6 +2895,8 @@ export function SystemSettings({
                         : "爱快登录密码"
                     }
                     value={ikuaiPassword}
+                    visible={showIkuaiPassword}
+                    onVisibleChange={setShowIkuaiPassword}
                     showLabel="显示爱快密码"
                     hideLabel="隐藏爱快密码"
                     onChange={(e) => setIkuaiPassword(e.target.value)}
@@ -3152,7 +3181,6 @@ export function SystemSettings({
               ) : (
                 <div className="space-y-1.5">
                   <SecretInput
-                    key={`ow-pass-${owForm.authMode}-${owForm.configured}`}
                     className="mono"
                     placeholder={
                       owForm.hasPassword && owForm.savedAuthMode === "password" && !owForm.clearPassword
@@ -3160,6 +3188,10 @@ export function SystemSettings({
                         : "OpenWrt SSH 登录密码"
                     }
                     value={owForm.password}
+                    visible={owForm.showPassword}
+                    onVisibleChange={(next) =>
+                      setOwForm((prev) => updateOpenWrtFormField(prev, { showPassword: next }))
+                    }
                     showLabel="显示密码"
                     hideLabel="隐藏密码"
                     onChange={(e) => setOwForm((prev) => updateOpenWrtFormField(prev, { password: e.target.value }))}
@@ -3177,6 +3209,7 @@ export function SystemSettings({
                             updateOpenWrtFormField(prev, {
                               clearPassword: !prev.clearPassword,
                               password: !prev.clearPassword ? "" : prev.password,
+                              showPassword: !prev.clearPassword ? false : prev.showPassword,
                             })
                           )
                         }
