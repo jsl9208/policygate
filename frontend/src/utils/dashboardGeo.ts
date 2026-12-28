@@ -641,6 +641,8 @@ export function computeGlobeProjectionFrame(
   const r = globalR + (focusR - globalR) * zoom;
   const topClearance = Math.max(42, Math.round(globalR * 0.075));
   const globalY = safeW < 580 ? globalR + 32 : Math.max(globalR + topClearance, 0.51 * safeH + 0.43 * globalR);
-  const cy = globalY * (1 - zoom) + 0.58 * safeH * zoom;
+  const focusTopClearance = focusR > 0 ? Math.max(36, Math.ceil((27 * focusR) / 418) + 8) : 0;
+  const focusY = safeW < 580 ? focusR + 28 : Math.max(focusR + focusTopClearance, 0.58 * safeH);
+  const cy = globalY * (1 - zoom) + focusY * zoom;
   return { r, cy, globalR, focusR };
 }

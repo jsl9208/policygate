@@ -12,7 +12,43 @@ function readSrc(rel) {
   return readFileSync(resolve(srcRoot, rel), "utf8");
 }
 
-test("computeGlobeProjectionFrame scales cleanly across standard and ultrawide viewports without overlapping side rails", () => {
+function extractClassTokenSets(source) {
+  const sets = [];
+  for (const m of source.matchAll(/className\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? "").replace(/\$\{[^}]*\}/g, " ");
+    const tokens = new Set(raw.split(/\s+/).filter(Boolean));
+    if (tokens.size > 0) sets.push(tokens);
+  }
+  return sets;
+}
+
+function hasElementWithClasses(source, requiredTokens, forbiddenTokens = []) {
+  return extractClassTokenSets(source).some(
+    (tokens) =>
+      requiredTokens.every((t) => tokens.has(t)) &&
+      forbiddenTokens.every((t) => !tokens.has(t))
+  );
+}
+
+function extractCssRuleDeclarations(css, selectorFragment) {
+  const results = [];
+  for (const m of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const selector = m[1].replace(/\s+/g, " ").trim();
+    if (!selector.includes(selectorFragment)) continue;
+    const decls = new Map();
+    for (const part of m[2].split(";")) {
+      const idx = part.indexOf(":");
+      if (idx <= 0) continue;
+      const prop = part.slice(0, idx).trim();
+      const val = part.slice(idx + 1).replace(/\s+/g, "").trim();
+      if (prop) decls.set(prop, val);
+    }
+    results.push({ selector, decls });
+  }
+  return results;
+}
+
+test("computeGlobeProjectionFrame scales cleanly across standard and ultrawide viewports without overlapping side rails or clipping focus top", () => {
   const cases = [
     { name: "1440x900", w: 1440, h: 530, inset: 285 },
     { name: "1920x1080", w: 1920, h: 710, inset: 373 },
@@ -33,9 +69,12 @@ test("computeGlobeProjectionFrame scales cleanly across standard and ultrawide v
     // Never collide with left/right rails.
     assert.ok(cx - global.r >= c.inset, `${c.name} global globe overlaps rail`);
     assert.ok(cx - focus.r >= c.inset, `${c.name} focus globe overlaps rail`);
-    // Top ticks stay inside the viewport without clipping.
-    const tickReach = 27 * (global.r / 418);
-    assert.ok(global.cy - global.r > tickReach, `${c.name} top ticks clip outside scene`);
+    // Top ticks stay inside the viewport without clipping in both global and focus states.
+    const globalTickReach = 27 * (global.r / 418);
+    assert.ok(global.cy - global.r > globalTickReach, `${c.name} global top ticks clip outside scene`);
+    const focusTopTickY = focus.cy - focus.r - 20 * (focus.r / 418);
+    assert.ok(focusTopTickY >= 0, `${c.name} focus top tick clips outside scene: ${focusTopTickY}`);
+    assert.ok(focus.r > global.r, `${c.name} focus mode should stay zoomed in beyond global radius`);
   }
 
   // Ultrawide high-res displays expand beyond the old 660/720 caps.
@@ -50,11 +89,13 @@ test("computeGlobeProjectionFrame scales cleanly across standard and ultrawide v
   assert.ok(mobile.r > 0 && mobile.r <= 210);
   assert.equal(mobile.cy, mobile.globalR + 32);
 
-  // Focus mode on 4K expands beyond global radius while staying within side rail bounds and cap.
+  // Focus mode on 4K expands beyond global radius while staying within side rail bounds and top viewport bounds.
   const uhdFocus = byName.get("3840x2160").focus;
   const uhdGlobal = byName.get("3840x2160").global;
   assert.ok(uhdFocus.r > uhdGlobal.r && uhdFocus.r <= 1100);
   assert.ok(1920 - uhdFocus.r >= 464);
+  const uhdFocusTopTickY = uhdFocus.cy - uhdFocus.r - 20 * (uhdFocus.r / 418);
+  assert.ok(uhdFocusTopTickY >= 0, `4K focus top tick clipped: ${uhdFocusTopTickY}`);
 
   // Non-negative lower bound protection against negative or zero dimensions.
   for (const edge of [
@@ -85,51 +126,104 @@ test("TrafficDashboard StackedTrendChart observes persistent container across em
 test("Dashboard.css uses fluid full-width widescreen container while preserving compact breakpoints", () => {
   const css = readSrc("pages/Dashboard.css");
 
-  assert.match(css, /--pgd-max-w:100%/);
-  assert.doesNotMatch(css, /--pgd-max-w:2160px/);
-  assert.match(css, /--pgd-edge-x:var\(--pgd-pad\)/);
-  assert.match(css, /--pgd-panel-h:clamp\(270px,20svh,340px\)/);
-  assert.match(css, /\.pg-dashboard \.rail\{[^}]*width:clamp\(240px,16\.5vw,390px\)/);
-  assert.match(css, /\.pg-dashboard \.summary\.summary-2col\{[^}]*760px/);
+  const rootRules = extractCssRuleDeclarations(css, ".pg-dashboard");
+  const hasDecl = (prop, expected) => rootRules.some((r) => r.decls.get(prop) === expected);
 
-  // Existing responsive breakpoints remain intact.
+  assert.ok(hasDecl("--pgd-max-w", "100%"), "Dashboard root must set --pgd-max-w: 100%");
+  assert.ok(!hasDecl("--pgd-max-w", "2160px"), "Dashboard root must not hard-lock --pgd-max-w to 2160px");
+  assert.ok(hasDecl("--pgd-edge-x", "var(--pgd-pad)"), "Dashboard root must set fluid --pgd-edge-x");
+  assert.ok(
+    hasDecl("--pgd-panel-h", "clamp(270px,20svh,340px)"),
+    "Dashboard root must set fluid --pgd-panel-h"
+  );
+
+  const railRules = extractCssRuleDeclarations(css, ".pg-dashboard .rail");
+  assert.ok(
+    railRules.some((r) => r.decls.get("width") === "clamp(240px,16.5vw,390px)"),
+    "Dashboard rail must use fluid clamp width"
+  );
+
+  const summaryRules = extractCssRuleDeclarations(css, ".pg-dashboard .summary.summary-2col");
+  assert.ok(
+    summaryRules.some((r) => (r.decls.get("grid-template-columns") || "").includes("760px")),
+    "Dashboard 2-col summary must expand to 760px"
+  );
+
+  // Existing responsive breakpoints remain intact (whitespace-normalized).
+  const normalizedCss = css.replace(/\s+/g, " ");
   for (const bp of [
-    "@media (max-width:1280px)",
-    "@media (max-width:1120px)",
-    "@media (max-width:970px)",
-    "@media (max-width:760px)",
-    "@media (max-width:580px)",
-    "@media (max-width:380px)",
-    "@media(min-width:971px) and (max-height:899px)",
+    /@media\s*\(max-width:\s*1280px\)/,
+    /@media\s*\(max-width:\s*1120px\)/,
+    /@media\s*\(max-width:\s*970px\)/,
+    /@media\s*\(max-width:\s*760px\)/,
+    /@media\s*\(max-width:\s*580px\)/,
+    /@media\s*\(max-width:\s*380px\)/,
+    /@media\s*\(min-width:\s*971px\)\s*and\s*\(max-height:\s*899px\)/,
   ]) {
-    assert.ok(css.includes(bp), `missing preserved breakpoint: ${bp}`);
+    assert.match(normalizedCss, bp, `missing preserved breakpoint: ${bp}`);
   }
 });
 
 test("Main console layout and key pages expand cleanly on widescreen while keeping compact auth and comfortable settings", () => {
   const app = readSrc("App.tsx");
-  assert.match(app, /w-full max-w-\[2400px\] mx-auto/);
-  assert.doesNotMatch(app, /<div className="max-w-6xl mx-auto">/);
+  assert.ok(
+    hasElementWithClasses(app, ["w-full", "max-w-[2400px]", "mx-auto"]),
+    "App main container must expand to max-w-[2400px]"
+  );
+  assert.ok(
+    !hasElementWithClasses(app, ["max-w-6xl", "mx-auto"]),
+    "App main container must no longer be capped at max-w-6xl"
+  );
   // Login & startup loading cards stay compact.
-  assert.match(app, /pp-card pg-page-enter p-6 text-center text-sm max-w-sm w-full/);
-  assert.match(app, /pp-card pg-page-enter p-8 space-y-5 w-full max-w-sm/);
+  assert.ok(
+    hasElementWithClasses(app, ["pp-card", "max-w-sm", "w-full"]),
+    "Auth/startup cards must stay compact at max-w-sm"
+  );
 
   const topbar = readSrc("components/Topbar.tsx");
-  assert.match(topbar, /max-w-md xl:max-w-lg 2xl:max-w-2xl/);
+  assert.ok(
+    hasElementWithClasses(topbar, ["max-w-md", "xl:max-w-lg", "2xl:max-w-2xl"]),
+    "Topbar search/title container must scale across xl and 2xl"
+  );
 
   const indexCss = readSrc("index.css");
   assert.match(indexCss, /--breakpoint-3xl:\s*131\.25rem/);
 
   const overview = readSrc("pages/Overview.tsx");
-  assert.match(overview, /lg:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5/);
+  assert.ok(
+    hasElementWithClasses(overview, ["grid", "lg:grid-cols-3", "2xl:grid-cols-4", "3xl:grid-cols-5"]),
+    "Overview scene/region grids must expand to 5 columns at 3xl"
+  );
+  assert.ok(
+    hasElementWithClasses(overview, ["grid", "xl:grid-cols-3", "2xl:grid-cols-4", "3xl:grid-cols-5"]),
+    "Overview utility groups grid must align at 5 columns at 3xl"
+  );
 
   const scenes = readSrc("pages/ScenesRegions.tsx");
-  assert.match(scenes, /xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5/);
+  assert.ok(
+    hasElementWithClasses(scenes, ["grid", "xl:grid-cols-3", "2xl:grid-cols-4", "3xl:grid-cols-5"]),
+    "ScenesRegions grid must expand to 5 columns at 3xl"
+  );
 
   const nodes = readSrc("pages/NodesManager.tsx");
-  assert.match(nodes, /lg:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4/);
-  assert.match(nodes, /md:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4/);
+  assert.ok(
+    hasElementWithClasses(nodes, ["grid", "lg:grid-cols-2", "2xl:grid-cols-3", "3xl:grid-cols-4"]),
+    "NodesManager grid must expand to 4 columns at 3xl"
+  );
+  assert.ok(
+    hasElementWithClasses(nodes, ["grid", "md:grid-cols-2", "2xl:grid-cols-3", "3xl:grid-cols-4"]),
+    "NodesManager secondary grid must expand to 4 columns at 3xl"
+  );
+
+  const rules = readSrc("pages/RulesWorkbench.tsx");
+  assert.ok(
+    hasElementWithClasses(rules, ["truncate", "max-w-[16rem]", "lg:max-w-md", "xl:max-w-xl", "2xl:max-w-xl"], ["2xl:max-w-3xl"]),
+    "RulesWorkbench detail cell must remain bounded at 2xl:max-w-xl"
+  );
 
   const settings = readSrc("pages/SystemSettings.tsx");
-  assert.match(settings, /space-y-5 w-full max-w-\[1680px\] mx-auto/);
+  assert.ok(
+    hasElementWithClasses(settings, ["space-y-5", "w-full", "max-w-[1680px]", "mx-auto"]),
+    "SystemSettings must preserve comfortable max-w-[1680px] reading cap"
+  );
 });

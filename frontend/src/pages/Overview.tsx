@@ -1818,7 +1818,7 @@ export function Overview({
               <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                 手动与自动选择组 ({visibleUtilities.length})
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 items-start gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 items-start gap-2.5">
                 {visibleUtilities.map(renderGroupCard)}
               </div>
             </div>

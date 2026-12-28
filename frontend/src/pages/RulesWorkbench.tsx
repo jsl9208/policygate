@@ -3698,7 +3698,7 @@ export function RulesWorkbench({
                           )}
                         </div>
                         {getRuleDetail(rule) && (
-                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md xl:max-w-xl 2xl:max-w-3xl" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
+                          <div className="text-[11px] mono mt-0.5 truncate max-w-[16rem] lg:max-w-md xl:max-w-xl 2xl:max-w-xl" title={getRuleDetail(rule)} style={{ color: "var(--text-secondary)" }}>
                             {getRuleDetail(rule)}
                           </div>
                         )}
