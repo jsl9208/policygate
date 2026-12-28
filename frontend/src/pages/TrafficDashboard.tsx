@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -93,8 +93,23 @@ function StackedTrendChart({
   bucketSec: number;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(760);
 
-  const width = 760;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      if (next > 0) setContainerWidth((prev) => (Math.abs(prev - next) >= 4 ? next : prev));
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const width = Math.max(480, containerWidth);
   const height = 190;
   const padL = 54;
   const padR = 14;
@@ -131,13 +146,13 @@ function StackedTrendChart({
   }
 
   const slotW = plotW / points.length;
-  const barW = Math.max(4, Math.min(26, slotW * 0.68));
-  const labelEvery = Math.max(1, Math.ceil(points.length / 8));
+  const barW = Math.max(4, Math.min(28, slotW * 0.68));
+  const labelEvery = Math.max(1, Math.ceil(points.length / Math.max(6, Math.floor(plotW / 85))));
   const activeHoverIdx = resolveTrendHoverIndex(points, hoverIdx);
   const hovered = activeHoverIdx !== null ? points[activeHoverIdx] : null;
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="w-full h-48 select-none"
