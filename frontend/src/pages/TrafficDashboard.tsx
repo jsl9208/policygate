@@ -101,7 +101,9 @@ function StackedTrendChart({
     if (!el || typeof ResizeObserver === "undefined") return;
     const sync = () => {
       const next = Math.round(el.getBoundingClientRect().width);
-      if (next > 0) setContainerWidth((prev) => (Math.abs(prev - next) >= 4 ? next : prev));
+      if (Number.isFinite(next) && next > 0) {
+        setContainerWidth((prev) => (Math.abs(prev - next) >= 4 ? next : prev));
+      }
     };
     sync();
     const ro = new ResizeObserver(sync);
@@ -109,7 +111,7 @@ function StackedTrendChart({
     return () => ro.disconnect();
   }, []);
 
-  const width = Math.max(480, containerWidth);
+  const width = Math.max(480, Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 760);
   const height = 190;
   const padL = 54;
   const padR = 14;
@@ -135,19 +137,23 @@ function StackedTrendChart({
 
   if (points.length === 0) {
     return (
-      <div
-        className="h-44 rounded-lg flex flex-col items-center justify-center text-xs gap-1.5"
-        style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
-      >
-        <Activity size={18} />
-        <span>暂无该筛选条件下的趋势样本（采集器每 30 秒落盘一次）</span>
+      <div ref={containerRef} className="relative">
+        <div
+          className="h-44 rounded-lg flex flex-col items-center justify-center text-xs gap-1.5"
+          style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+        >
+          <Activity size={18} />
+          <span>暂无该筛选条件下的趋势样本（采集器每 30 秒落盘一次）</span>
+        </div>
       </div>
     );
   }
 
   const slotW = plotW / points.length;
   const barW = Math.max(4, Math.min(28, slotW * 0.68));
-  const labelEvery = Math.max(1, Math.ceil(points.length / Math.max(6, Math.floor(plotW / 85))));
+  const minLabelGapPx = 72;
+  const labelEvery = Math.max(1, Math.ceil(minLabelGapPx / Math.max(1, slotW)));
+  const lastIdx = points.length - 1;
   const activeHoverIdx = resolveTrendHoverIndex(points, hoverIdx);
   const hovered = activeHoverIdx !== null ? points[activeHoverIdx] : null;
 
@@ -267,7 +273,8 @@ function StackedTrendChart({
                   )}
                 </g>
               )}
-              {(idx % labelEvery === 0 || idx === points.length - 1) && (
+              {(idx === lastIdx ||
+                (idx % labelEvery === 0 && (lastIdx - idx) * slotW >= minLabelGapPx)) && (
                 <text
                   x={cx}
                   y={height - 7}
