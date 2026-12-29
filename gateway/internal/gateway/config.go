@@ -26,8 +26,9 @@ const (
 	defaultValidateTimeout  = 15 * time.Second
 	defaultStopGraceTimeout = 5 * time.Second
 	defaultVerifyTimeout    = 10 * time.Second
-	defaultStabilityWindow  = 1 * time.Second
-	defaultProbeInterval    = 200 * time.Millisecond
+	defaultStabilityWindow        = 1 * time.Second
+	defaultProbeInterval          = 200 * time.Millisecond
+	defaultDataplaneWatchInterval = 5 * time.Second
 )
 
 // Config holds runtime configuration for gateway-ctl.
@@ -57,6 +58,7 @@ type Config struct {
 	VerifyTimeout          time.Duration
 	StabilityWindow        time.Duration
 	ProbeInterval          time.Duration
+	DataplaneWatchInterval time.Duration
 	CertPollInterval       time.Duration
 	CertHotReloadWindow    time.Duration
 	WANProbeMark           int
@@ -108,6 +110,13 @@ func LoadConfig() Config {
 		}
 	}
 
+	dataplaneWatchInterval := defaultDataplaneWatchInterval
+	if raw := strings.TrimSpace(os.Getenv("GATEWAY_DATAPLANE_WATCH_INTERVAL_SEC")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec >= 0 {
+			dataplaneWatchInterval = time.Duration(sec) * time.Second
+		}
+	}
+
 	wanProbeMark := defaultWANProbeMark
 	if raw := strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_MARK")); raw != "" {
 		if parsed, err := strconv.ParseInt(raw, 0, 32); err == nil && parsed >= 0 {
@@ -143,6 +152,7 @@ func LoadConfig() Config {
 		VerifyTimeout:          verifyTimeout,
 		StabilityWindow:        stabilityWindow,
 		ProbeInterval:          probeInterval,
+		DataplaneWatchInterval: dataplaneWatchInterval,
 		CertPollInterval:       60 * time.Second,
 		CertHotReloadWindow:    1500 * time.Millisecond,
 		WANProbeMark:           wanProbeMark,
