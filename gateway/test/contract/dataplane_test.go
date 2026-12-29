@@ -339,7 +339,13 @@ ip() {
       echo "IP:$*" >&3
       return 0 ;;
     "-4 -o addr show")
-      echo "2: lan0 inet 198.51.100.2/24 scope global lan0"
+      n=0
+      [ -f "$STATE_DIR/lan_addr_n" ] && n="$(cat "$STATE_DIR/lan_addr_n")"
+      n=$((n + 1))
+      printf '%s\n' "$n" > "$STATE_DIR/lan_addr_n"
+      if [ "$n" -gt "${FAIL_LAN_ADDR:-0}" ]; then
+        echo "2: lan0 inet 198.51.100.2/24 scope global lan0"
+      fi
       echo "3: transit0 inet 192.0.2.2/24 scope global transit0"
       return 0 ;;
     *)
@@ -411,6 +417,26 @@ nft() {
 		}
 	})
 
+	t.Run("auto lan waits using shared pbr retry budget", func(t *testing.T) {
+		state := t.TempDir()
+		out, err := runDataplaneWithStubs(t, "apply", stubs,
+			"STATE_DIR="+state,
+			"FAIL_ROUTE_GET=1",
+			"FAIL_LAN_ADDR=2",
+			"GATEWAY_TRANSIT_IFACE=auto",
+			"GATEWAY_LAN_IFACE=auto",
+			"GATEWAY_PBR_READY_RETRIES=5",
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+		)
+		if err != nil {
+			t.Fatalf("expected auto lan retry success, got %v\n%s", err, out)
+		}
+		if got := strings.Count(out, "SLEEP:1"); got != 3 {
+			t.Fatalf("expected 3 total sleeps (1 transit + 2 lan), got %d:\n%s", got, out)
+		}
+	})
+
 	t.Run("retries exhausted fails closed with real error", func(t *testing.T) {
 		out, err := runDataplaneWithStubs(t, "apply", stubs,
 			"STATE_DIR="+dir,
@@ -454,7 +480,28 @@ exec 3>&1
 apply_sysctls() { echo "SYSCTL" >&3; }
 ip() {
   case "$*" in
-    *"rule del"*) echo "No such process" >&2; return 1 ;;
+    "-4 -N rule show"|"-4 rule show")
+      [ -n "${RULES_V4:-}" ] && printf '%s\n' "$RULES_V4"
+      return 0 ;;
+    "-6 -N rule show"|"-6 rule show")
+      [ -n "${RULES_V6:-}" ] && printf '%s\n' "$RULES_V6"
+      return 0 ;;
+    "-4 route show table 90")
+      [ -n "${ROUTE_90:-}" ] && printf '%s\n' "$ROUTE_90"
+      return 0 ;;
+    "-4 route show table 100")
+      [ -n "${ROUTE_100_V4:-}" ] && printf '%s\n' "$ROUTE_100_V4"
+      return 0 ;;
+    "-6 route show table 100")
+      [ -n "${ROUTE_100_V6:-}" ] && printf '%s\n' "$ROUTE_100_V6"
+      return 0 ;;
+    "-4 route show table 101")
+      [ -n "${ROUTE_101:-}" ] && printf '%s\n' "$ROUTE_101"
+      return 0 ;;
+    *"rule del"*)
+      echo "IP:$*" >&3
+      echo "No such process" >&2
+      return 1 ;;
     "link show tun0")
       [ "${HAS_TUN_LINK:-1}" = "1" ] && return 0 || return 1 ;;
     *)
@@ -480,7 +527,40 @@ nft() {
 }
 `
 
-	t.Run("pbr_return tables present restores routes and rules without rebuilding nft", func(t *testing.T) {
+	t.Run("pbr_return only missing table 90 route leaves healthy tproxy rule and route untouched", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "reconcile", stubs,
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+			"GATEWAY_ENABLE_IPV6=1",
+			"HAS_PBR_TABLE=1",
+			"HAS_TPROXY_TABLE=1",
+			"ROUTE_90=",
+			"ROUTE_100_V4=local default dev lo scope host",
+			"ROUTE_100_V6=local default dev lo metric 1024 pref medium",
+			"RULES_V4=1000: from all fwmark 0x1/0x1 lookup 100\n2000: from all fwmark 0x1000/0x1000 lookup 90",
+			"RULES_V6=1000: from all fwmark 0x1/0x1 lookup 100",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "NFT_APPLY_BEGIN") || strings.Contains(out, "delete table") || strings.Contains(out, "SYSCTL") {
+			t.Fatalf("reconcile must not rebuild nftables or sysctls when tables exist:\n%s", out)
+		}
+		if !strings.Contains(out, "IP:-4 route replace default via 192.0.2.1 dev transit0 table 90") {
+			t.Fatalf("expected missing table 90 route to be restored:\n%s", out)
+		}
+		for _, forbidden := range []string{
+			"rule del",
+			"rule add",
+			"table 100",
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("reconcile must not touch healthy rules/routes (%q found):\n%s", forbidden, out)
+			}
+		}
+	})
+
+	t.Run("pbr_return tables present restores all missing routes and rules without deleting rules", func(t *testing.T) {
 		out, err := runDataplaneWithStubs(t, "reconcile", stubs,
 			"GATEWAY_NETWORK_MODE=pbr_return",
 			"GATEWAY_PROXY_ENGINE=tproxy",
@@ -491,8 +571,8 @@ nft() {
 		if err != nil {
 			t.Fatalf("unexpected error: %v\n%s", err, out)
 		}
-		if strings.Contains(out, "NFT_APPLY_BEGIN") || strings.Contains(out, "delete table") || strings.Contains(out, "SYSCTL") {
-			t.Fatalf("reconcile must not rebuild nftables or sysctls when tables exist:\n%s", out)
+		if strings.Contains(out, "NFT_APPLY_BEGIN") || strings.Contains(out, "delete table") || strings.Contains(out, "SYSCTL") || strings.Contains(out, "rule del") {
+			t.Fatalf("reconcile must not rebuild nftables or delete absent rules:\n%s", out)
 		}
 		for _, want := range []string{
 			"IP:-4 route replace default via 192.0.2.1 dev transit0 table 90",

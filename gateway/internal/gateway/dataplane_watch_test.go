@@ -302,3 +302,128 @@ echo "$1" >> "`+actionsPath+`"
 		}
 	}
 }
+
+func TestDataplaneWatcherPostReconcileNotReadyBacksOff(t *testing.T) {
+	dir := t.TempDir()
+	attemptsPath := filepath.Join(dir, "attempts.log")
+	hookPath := filepath.Join(dir, "hook.sh")
+	// Simulate reconcile exiting 0 while kernel route remains linkdown.
+	writeTestFile(t, hookPath, `#!/bin/sh
+if [ "$1" = "reconcile" ]; then
+  echo "reconcile" >> "`+attemptsPath+`"
+fi
+exit 0
+`, 0o755)
+
+	logs := NewLogBuffer(128)
+	hook := NewDataplaneHook(hookPath, logs)
+	hook.NetworkMode = "pbr_return"
+	cfg := Config{
+		SingBoxBin:             writeFakeSingBox(t, dir),
+		ConfigPath:             filepath.Join(dir, "config.json"),
+		BootstrapConfig:        "../../bootstrap-config.json",
+		NetworkMode:            "pbr_return",
+		ProxyEngine:            "tproxy",
+		StabilityWindow:        20 * time.Millisecond,
+		ProbeInterval:          10 * time.Millisecond,
+		DataplaneWatchInterval: 60 * time.Millisecond,
+	}
+	sup := NewSupervisor(cfg, logs, hook)
+	var ready atomic.Bool
+	ready.Store(false)
+	sup.dataplaneReadyFn = func(_ context.Context, _ Config) bool {
+		return ready.Load()
+	}
+
+	if err := sup.Initialize(context.Background()); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if err := sup.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer sup.Shutdown(context.Background())
+
+	initialPID := sup.CurrentPID()
+	sup.StartDataplaneWatcher()
+
+	// Schedule with backoff for 60ms base: initial 60ms -> attempt 1 (wait 60ms) ->
+	// attempt 2 (wait 120ms) -> attempt 3 (wait 240ms). Within 300ms, exponential backoff
+	// yields at most 3 attempts (whereas flat 60ms polling without backoff would run ~5).
+	time.Sleep(300 * time.Millisecond)
+
+	raw, err := os.ReadFile(attemptsPath)
+	if err != nil {
+		t.Fatalf("read attempts: %v", err)
+	}
+	attempts := strings.Count(string(raw), "reconcile")
+	if attempts < 2 || attempts > 3 {
+		t.Fatalf("expected 2-3 backed-off reconcile attempts within 300ms, got %d", attempts)
+	}
+
+	entries := logs.Query("", "", 0)
+	sawNotReadyWarn := false
+	for _, entry := range entries {
+		if strings.Contains(entry.Message, "reconciled routes and rules") {
+			t.Fatalf("must not log recovery success while post-reconcile probe is still false: %q", entry.Message)
+		}
+		if entry.Level == "warn" && strings.Contains(entry.Message, "still not ready after reconcile") {
+			sawNotReadyWarn = true
+		}
+	}
+	if !sawNotReadyWarn {
+		t.Fatalf("expected warn log indicating dataplane still not ready after reconcile")
+	}
+	if gotPID := sup.CurrentPID(); gotPID != initialPID {
+		t.Fatalf("sing-box pid changed during linkdown backoff: %d -> %d", initialPID, gotPID)
+	}
+
+	// Simulate link coming back up; watcher should stop calling reconcile.
+	ready.Store(true)
+	time.Sleep(150 * time.Millisecond)
+	rawAfter, _ := os.ReadFile(attemptsPath)
+	if after := strings.Count(string(rawAfter), "reconcile"); after > attempts+1 {
+		t.Fatalf("unexpected reconcile calls after link recovered: before=%d after=%d", attempts, after)
+	}
+}
+
+func TestDataplaneWatcherDisabledOutsidePBRReturn(t *testing.T) {
+	for _, mode := range []string{"side_router", "none", ""} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			actionsPath := filepath.Join(dir, "actions.log")
+			hookPath := filepath.Join(dir, "hook.sh")
+			writeTestFile(t, hookPath, `#!/bin/sh
+echo "$1" >> "`+actionsPath+`"
+`, 0o755)
+
+			logs := NewLogBuffer(32)
+			hook := NewDataplaneHook(hookPath, logs)
+			hook.NetworkMode = mode
+			cfg := Config{
+				SingBoxBin:             writeFakeSingBox(t, dir),
+				ConfigPath:             filepath.Join(dir, "config.json"),
+				BootstrapConfig:        "../../bootstrap-config.json",
+				NetworkMode:            mode,
+				ProxyEngine:            "tproxy",
+				DataplaneWatchInterval: 20 * time.Millisecond,
+			}
+			sup := NewSupervisor(cfg, logs, hook)
+			sup.dataplaneReadyFn = func(_ context.Context, _ Config) bool { return false }
+
+			if err := sup.Initialize(context.Background()); err != nil {
+				t.Fatalf("initialize: %v", err)
+			}
+			if err := sup.Start(); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			defer sup.Shutdown(context.Background())
+
+			sup.StartDataplaneWatcher()
+			time.Sleep(70 * time.Millisecond)
+
+			if raw, err := os.ReadFile(actionsPath); err == nil && strings.Contains(string(raw), "reconcile") {
+				t.Fatalf("watcher must stay disabled for mode=%q, got %q", mode, string(raw))
+			}
+		})
+	}
+}

@@ -39,7 +39,7 @@ func (s *Supervisor) canWatchDataplane() bool {
 // sing-box. Safe to call more than once.
 func (s *Supervisor) StartDataplaneWatcher() {
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.NetworkMode))
-	if mode == "" || mode == "none" {
+	if mode != "pbr_return" {
 		return
 	}
 	if s.cfg.DataplaneWatchInterval <= 0 {
@@ -179,6 +179,16 @@ func (s *Supervisor) reconcileDataplaneOnce() error {
 	reconcileCancel()
 	if err != nil {
 		return err
+	}
+
+	verifyCtx, verifyCancel := context.WithTimeout(s.lifecycle, dataplaneWatchProbeTimeout)
+	recovered := s.checkDataplaneReady(verifyCtx)
+	verifyCancel()
+	if !recovered {
+		if s.lifecycle.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("dataplane still not ready after reconcile (mode=%s engine=%s)", s.cfg.NetworkMode, s.cfg.ProxyEngine)
 	}
 	if s.logs != nil {
 		s.logs.Append("agent", "info", fmt.Sprintf(

@@ -181,15 +181,32 @@ resolve_transit_iface() {
   done
 }
 
-resolve_lan_iface() {
+resolve_lan_iface_once() {
   [ "$LAN_IFACE" = auto ] || return 0
-  LAN_IFACE="$(ip -4 -o addr show | awk -v transit="$TRANSIT_IFACE" -v lan="$LAN_IP" '
+  resolved="$(ip -4 -o addr show | awk -v transit="$TRANSIT_IFACE" -v lan="$LAN_IP" '
     $3 == "inet" {
       sub(/@.*/, "", $2)
       split($4, addr, "/")
       if ($2 != "lo" && $2 != transit && (!lan || addr[1] == lan)) { print $2; exit }
     }')"
-  [ -n "$LAN_IFACE" ] || { log_err "no matching IPv4 LAN interface"; return 1; }
+  [ -n "$resolved" ] || return 1
+  LAN_IFACE="$resolved"
+}
+
+resolve_lan_iface() {
+  [ "$LAN_IFACE" = auto ] || return 0
+  while :; do
+    if resolve_lan_iface_once; then
+      return 0
+    fi
+    if [ "$PBR_RETRY_ENABLED" -eq 1 ] && [ "$pbr_retries_left" -gt 0 ]; then
+      pbr_retries_left=$((pbr_retries_left - 1))
+      sleep "$PBR_READY_INTERVAL"
+      continue
+    fi
+    log_err "no matching IPv4 LAN interface"
+    return 1
+  done
 }
 
 format_bypass_cidrs() {
@@ -799,6 +816,54 @@ show_status() {
   nft list table inet policygate_ra_acl 2>/dev/null || true
 }
 
+route_present() {
+  family="$1"
+  table="$2"
+  prefix="$3"
+  routes="$(ip "$family" route show table "$table" 2>/dev/null || true)"
+  printf '%s\n' "$routes" | awk -v prefix="$prefix" '
+    {
+      gsub(/[[:space:]]+/, " ")
+      sub(/^ /, "")
+      sub(/ $/, "")
+      line = $0 " "
+      if (index(line, prefix " ") == 1 && index(" " line, " linkdown ") == 0) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }'
+}
+
+ensure_ip_rule() {
+  family="$1"
+  pref="$2"
+  mark="$3"
+  table="$4"
+  rules="$(ip "$family" -N rule show 2>/dev/null || ip "$family" rule show 2>/dev/null || true)"
+  count="$(printf '%s\n' "$rules" | awk -v pref="${pref}:" -v mark="$mark" -v table="$table" '
+    function norm_hex(s) {
+      s = tolower(s)
+      sub(/^0x/, "", s)
+      sub(/^0+/, "", s)
+      return s == "" ? "0" : s
+    }
+    BEGIN { want = norm_hex(mark); c = 0 }
+    $1 == pref && $2 == "from" && $3 == "all" && $4 == "fwmark" && $6 == "lookup" && $7 == table {
+      n = split($5, parts, "/")
+      if (n == 2 && norm_hex(parts[1]) == want && norm_hex(parts[2]) == want) c++
+    }
+    END { print c }')"
+  if [ "$count" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$count" -eq 0 ]; then
+    ip "$family" rule add pref "$pref" fwmark "${mark}/${mark}" lookup "$table"
+    return 0
+  fi
+  replace_ip_rule "$family" "$pref" "$mark" "$table"
+}
+
 reconcile_dataplane() {
   if [ "$MODE" = "none" ]; then
     return 0
@@ -808,13 +873,19 @@ reconcile_dataplane() {
   case "$MODE:$ENGINE" in
     pbr_return:tproxy)
       if nft list table inet policygate_pbr >/dev/null 2>&1 && nft list table inet policygate_tproxy >/dev/null 2>&1; then
-        ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
-        replace_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-        ip -4 route replace local default dev lo table "$TPROXY_TABLE"
-        replace_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+        if ! route_present -4 "$PBR_TABLE" "default via ${PBR_GW} dev ${TRANSIT_IFACE}"; then
+          ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
+        fi
+        ensure_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
+        if ! route_present -4 "$TPROXY_TABLE" "local default dev lo"; then
+          ip -4 route replace local default dev lo table "$TPROXY_TABLE"
+        fi
+        ensure_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
         if is_truthy "$ENABLE_IPV6"; then
-          ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
-          replace_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
+          if ! route_present -6 "$TPROXY_TABLE" "local default dev lo"; then
+            ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+          fi
+          ensure_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
         fi
         log_info "reconciled routes/rules engine=tproxy mode=${MODE} transit_iface=${TRANSIT_IFACE} ipv6=${ENABLE_IPV6}"
         return 0
@@ -825,11 +896,15 @@ reconcile_dataplane() {
       ;;
     side_router:tproxy)
       if nft list table inet policygate_tproxy >/dev/null 2>&1; then
-        ip -4 route replace local default dev lo table "$TPROXY_TABLE"
-        replace_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
+        if ! route_present -4 "$TPROXY_TABLE" "local default dev lo"; then
+          ip -4 route replace local default dev lo table "$TPROXY_TABLE"
+        fi
+        ensure_ip_rule -4 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE"
         if is_truthy "$ENABLE_IPV6"; then
-          ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
-          replace_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
+          if ! route_present -6 "$TPROXY_TABLE" "local default dev lo"; then
+            ip -6 route replace local default dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+          fi
+          ensure_ip_rule -6 "$TPROXY_PREF" "$TPROXY_MARK" "$TPROXY_TABLE" 2>/dev/null || true
         fi
         log_info "reconciled routes/rules engine=tproxy mode=${MODE} lan_iface=${LAN_IFACE} ipv6=${ENABLE_IPV6}"
         return 0
@@ -840,9 +915,11 @@ reconcile_dataplane() {
       ;;
     side_router:tun)
       if nft list table inet policygate_tun >/dev/null 2>&1; then
-        replace_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
+        ensure_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
         if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
-          ip -4 route replace default dev "$TUN_IFACE" table "$TUN_TABLE"
+          if ! route_present -4 "$TUN_TABLE" "default dev ${TUN_IFACE}"; then
+            ip -4 route replace default dev "$TUN_IFACE" table "$TUN_TABLE"
+          fi
         fi
         log_info "reconciled routes/rules engine=tun mode=${MODE} tun_iface=${TUN_IFACE}"
         return 0

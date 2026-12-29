@@ -12,20 +12,20 @@ import (
 )
 
 const (
-	defaultSocketPath       = "/run/policygate/gateway-ctl.sock"
-	defaultTokenFile        = "/run/secrets/gateway-ctl/token"
-	defaultConfigPath       = "/var/lib/policygate-gateway/config.json"
-	defaultBootstrapConfig  = "/etc/policygate-gateway/bootstrap-config.json"
-	defaultCertSourceDir    = "/run/policygate-cert-source"
-	defaultSingBoxBin       = "/usr/local/bin/sing-box"
-	defaultDataplaneScript  = "/usr/local/libexec/policygate-dataplane.sh"
-	defaultNetworkMode      = "pbr_return"
-	defaultProxyEngine      = "tproxy"
-	defaultTunIface         = "tun0"
-	defaultMaxRequestBytes  = 8 * 1024 * 1024 // 8 MiB
-	defaultValidateTimeout  = 15 * time.Second
-	defaultStopGraceTimeout = 5 * time.Second
-	defaultVerifyTimeout    = 10 * time.Second
+	defaultSocketPath             = "/run/policygate/gateway-ctl.sock"
+	defaultTokenFile              = "/run/secrets/gateway-ctl/token"
+	defaultConfigPath             = "/var/lib/policygate-gateway/config.json"
+	defaultBootstrapConfig        = "/etc/policygate-gateway/bootstrap-config.json"
+	defaultCertSourceDir          = "/run/policygate-cert-source"
+	defaultSingBoxBin             = "/usr/local/bin/sing-box"
+	defaultDataplaneScript        = "/usr/local/libexec/policygate-dataplane.sh"
+	defaultNetworkMode            = "pbr_return"
+	defaultProxyEngine            = "tproxy"
+	defaultTunIface               = "tun0"
+	defaultMaxRequestBytes        = 8 * 1024 * 1024 // 8 MiB
+	defaultValidateTimeout        = 15 * time.Second
+	defaultStopGraceTimeout       = 5 * time.Second
+	defaultVerifyTimeout          = 10 * time.Second
 	defaultStabilityWindow        = 1 * time.Second
 	defaultProbeInterval          = 200 * time.Millisecond
 	defaultDataplaneWatchInterval = 5 * time.Second
