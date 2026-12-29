@@ -773,7 +773,41 @@ func (s *Service) transientRetryDelay() time.Duration {
 	return defaultTransientRetryDelay
 }
 
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		522, // Connection Timed Out (CDN transient)
+		524: // A Timeout Occurred (CDN transient)
+		return true
+	default:
+		return false
+	}
+}
+
 func isRetryableError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var nonRetry *nonRetryableError
+	if errors.As(err, &nonRetry) {
+		return false
+	}
+	var proxyStatusErr *fetchproxy.ProxyStatusError
+	if errors.As(err, &proxyStatusErr) {
+		return isRetryableHTTPStatus(proxyStatusErr.StatusCode)
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableHTTPStatus(statusErr.code)
+	}
+	return true
+}
+
+func shouldFallbackDirect(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
@@ -783,16 +817,7 @@ func isRetryableError(ctx context.Context, err error) bool {
 	}
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
-		switch statusErr.code {
-		case http.StatusRequestTimeout,
-			http.StatusInternalServerError,
-			http.StatusBadGateway,
-			http.StatusServiceUnavailable,
-			http.StatusGatewayTimeout:
-			return true
-		default:
-			return false
-		}
+		return isRetryableHTTPStatus(statusErr.code)
 	}
 	return true
 }
@@ -882,10 +907,10 @@ func (s *Service) fetchReleasesWithFallback(ctx context.Context) ([]ReleaseInfo,
 		if err == nil {
 			return list, nil
 		}
-		if ctx.Err() != nil {
+		if !shouldFallbackDirect(ctx, err) {
 			return nil, err
 		}
-		// 代理临时不可用时静默回退直连再试一次
+		// 代理临时不可用或拒绝转发时静默回退直连再试一次
 		directList, directErr := FetchStableReleases(ctx, s.httpClient("", 15*time.Second), s.releasesAPIURL(), ua)
 		if directErr == nil {
 			return directList, nil
@@ -1392,7 +1417,7 @@ func (s *Service) downloadBytesWithFallback(ctx context.Context, rawURL string, 
 		if err == nil {
 			return data, nil
 		}
-		if ctx.Err() != nil {
+		if !shouldFallbackDirect(ctx, err) {
 			return nil, err
 		}
 		if direct, directErr := do(""); directErr == nil {
@@ -1450,7 +1475,7 @@ func (s *Service) downloadFileWithFallback(ctx context.Context, rawURL, dstPath 
 		if err == nil {
 			return sum, nil
 		}
-		if ctx.Err() != nil {
+		if !shouldFallbackDirect(ctx, err) {
 			return "", err
 		}
 		if direct, directErr := do(""); directErr == nil {

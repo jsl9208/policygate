@@ -1234,3 +1234,430 @@ func TestHTTPClientTimeoutsAndKeepAlives(t *testing.T) {
 			tr15.DisableKeepAlives, tr15.ResponseHeaderTimeout)
 	}
 }
+
+func configureProxyModeService(t *testing.T, mode string, proxy *testConnectProxy) (*Service, string) {
+	t.Helper()
+	svc := newStateService(t, config.Settings{
+		Embedded: true,
+		Runtime:  config.Runtime{GatewayDriver: "native_agent"},
+	}, true)
+	switch mode {
+	case "auto_local_proxy":
+		if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+			api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": proxy.port},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	case "explicit_sub_fetch_proxy":
+		if err := svc.State.Settings.SavePanelData(api.M{"sub_fetch_proxy": proxy.url}); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown proxy mode %q", mode)
+	}
+	if got := svc.proxyURL(); got == "" {
+		t.Fatalf("mode %s resolved empty proxyURL", mode)
+	}
+	return svc, svc.State.DataDir
+}
+
+func TestProxyPermanentErrorsSkipRetryAndDirectFallback(t *testing.T) {
+	modes := []string{"auto_local_proxy", "explicit_sub_fetch_proxy"}
+
+	statusCases := []struct {
+		name   string
+		status int
+	}{
+		{"http_403", http.StatusForbidden},
+		{"http_429", http.StatusTooManyRequests},
+		{"http_404", http.StatusNotFound},
+		{"http_501", http.StatusNotImplemented},
+		{"http_505", http.StatusHTTPVersionNotSupported},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			for _, tc := range statusCases {
+				t.Run(tc.name, func(t *testing.T) {
+					var relHits, sumHits, pkgHits atomic.Int32
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch r.URL.Path {
+						case "/releases":
+							relHits.Add(1)
+							http.Error(w, "permanent", tc.status)
+						case "/sums":
+							sumHits.Add(1)
+							http.Error(w, "permanent", tc.status)
+						case "/pkg":
+							pkgHits.Add(1)
+							http.Error(w, "permanent", tc.status)
+						}
+					}))
+					defer upstream.Close()
+
+					proxy := startTestConnectProxy(t, connectProxyOpts{})
+					svc, root := configureProxyModeService(t, mode, proxy)
+					svc.ReleasesAPIURL = upstream.URL + "/releases"
+
+					if _, err := svc.fetchReleasesWithFallback(context.Background()); err == nil {
+						t.Fatal("expected fetchReleasesWithFallback error")
+					}
+					if _, err := svc.downloadBytesWithFallback(context.Background(), upstream.URL+"/sums", 128); err == nil {
+						t.Fatal("expected downloadBytesWithFallback error")
+					}
+					dst := filepath.Join(root, "pkg-status.tar.gz")
+					if _, err := svc.downloadFileWithFallback(context.Background(), upstream.URL+"/pkg", dst, 128); err == nil {
+						t.Fatal("expected downloadFileWithFallback error")
+					}
+
+					// Each of the 3 paths must hit proxy exactly once and direct zero times.
+					if relHits.Load() != 1 || sumHits.Load() != 1 || pkgHits.Load() != 1 {
+						t.Fatalf("permanent HTTP %d must hit upstream once per path (no retry, no direct fallback): rel=%d sum=%d pkg=%d",
+							tc.status, relHits.Load(), sumHits.Load(), pkgHits.Load())
+					}
+					if proxy.hits.Load() != 3 {
+						t.Fatalf("expected exactly 3 proxy connects across 3 paths, got %d", proxy.hits.Load())
+					}
+				})
+			}
+
+			t.Run("oversize_invalid_json_untrusted_redirect_and_unwritable_file", func(t *testing.T) {
+				var relJSONHits, relOversizeHits, relRedirHits, sumOversizeHits, pkgOversizeHits, pkgUnwritableHits atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/releases-bad-json":
+						relJSONHits.Add(1)
+						_, _ = w.Write([]byte("{not-valid-json"))
+					case "/releases-oversize":
+						relOversizeHits.Add(1)
+						_, _ = w.Write(bytes.Repeat([]byte("x"), maxReleaseAPIBytes+16))
+					case "/releases-redirect":
+						relRedirHits.Add(1)
+						http.Redirect(w, r, "https://untrusted.example/releases", http.StatusFound)
+					case "/sums-oversize":
+						sumOversizeHits.Add(1)
+						_, _ = w.Write(bytes.Repeat([]byte("s"), 128))
+					case "/pkg-oversize":
+						pkgOversizeHits.Add(1)
+						_, _ = w.Write(bytes.Repeat([]byte("p"), 128))
+					case "/pkg-ok":
+						pkgUnwritableHits.Add(1)
+						_, _ = w.Write([]byte("archive-bytes"))
+					}
+				}))
+				defer upstream.Close()
+
+				proxy := startTestConnectProxy(t, connectProxyOpts{})
+				svc, root := configureProxyModeService(t, mode, proxy)
+
+				svc.ReleasesAPIURL = upstream.URL + "/releases-bad-json"
+				if _, err := svc.fetchReleasesWithFallback(context.Background()); err == nil {
+					t.Fatal("expected invalid JSON error")
+				}
+
+				svc.ReleasesAPIURL = upstream.URL + "/releases-oversize"
+				if _, err := svc.fetchReleasesWithFallback(context.Background()); err == nil {
+					t.Fatal("expected oversize releases error")
+				}
+
+				svc.ReleasesAPIURL = upstream.URL + "/releases-redirect"
+				if _, err := svc.fetchReleasesWithFallback(context.Background()); err == nil {
+					t.Fatal("expected untrusted redirect error")
+				}
+
+				if _, err := svc.downloadBytesWithFallback(context.Background(), upstream.URL+"/sums-oversize", 64); err == nil {
+					t.Fatal("expected oversize sums error")
+				}
+
+				dstOversize := filepath.Join(root, "pkg-oversize.tar.gz")
+				if _, err := svc.downloadFileWithFallback(context.Background(), upstream.URL+"/pkg-oversize", dstOversize, 64); err == nil {
+					t.Fatal("expected oversize archive error")
+				}
+				if _, err := os.Stat(dstOversize); !os.IsNotExist(err) {
+					t.Fatalf("oversize archive must not remain on disk: %s", dstOversize)
+				}
+
+				// Non-empty directory cannot be removed by os.Remove and causes os.OpenFile to fail with EISDIR even under root.
+				unwritablePath := filepath.Join(root, "cannot-write-dir")
+				if err := os.MkdirAll(unwritablePath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(unwritablePath, "keep"), []byte("1"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.downloadFileWithFallback(context.Background(), upstream.URL+"/pkg-ok", unwritablePath, 1024); err == nil {
+					t.Fatal("expected unwritable destination error")
+				}
+
+				if relJSONHits.Load() != 1 || relOversizeHits.Load() != 1 || relRedirHits.Load() != 1 ||
+					sumOversizeHits.Load() != 1 || pkgOversizeHits.Load() != 1 || pkgUnwritableHits.Load() != 1 {
+					t.Fatalf("local/permanent errors must hit upstream strictly once: json=%d relOver=%d redir=%d sumOver=%d pkgOver=%d unwritable=%d",
+						relJSONHits.Load(), relOversizeHits.Load(), relRedirHits.Load(),
+						sumOversizeHits.Load(), pkgOversizeHits.Load(), pkgUnwritableHits.Load())
+				}
+				if proxy.hits.Load() != 6 {
+					t.Fatalf("expected 6 proxy connects (1 per sub-operation), got %d", proxy.hits.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestConnectProxyPermanentRejectionFallsBackOnceWithoutRetry(t *testing.T) {
+	pkgBytes := []byte("direct-fallback-after-connect-reject")
+	sumBytes := sha256.Sum256(pkgBytes)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	for _, status := range []int{http.StatusForbidden, http.StatusProxyAuthRequired, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprintf("connect_%d", status), func(t *testing.T) {
+			var relHits, sumHits, pkgHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases":
+					relHits.Add(1)
+					_ = json.NewEncoder(w).Encode([]ghRelease{
+						{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z"},
+					})
+				case "/sums":
+					sumHits.Add(1)
+					_, _ = fmt.Fprintf(w, "%s  policygate-v2.1.0-linux-amd64.tar.gz\n", validHash)
+				case "/pkg":
+					pkgHits.Add(1)
+					_, _ = w.Write(pkgBytes)
+				}
+			}))
+			defer upstream.Close()
+
+			rejectProxy := startTestConnectProxy(t, connectProxyOpts{failStatus: status})
+			svc, root := configureProxyModeService(t, "auto_local_proxy", rejectProxy)
+			svc.ReleasesAPIURL = upstream.URL + "/releases"
+
+			list, err := svc.fetchReleasesWithFallback(context.Background())
+			if err != nil || len(list) != 1 {
+				t.Fatalf("fetchReleasesWithFallback should fall back to direct after CONNECT %d: list=%v err=%v", status, list, err)
+			}
+			if rejectProxy.hits.Load() != 1 || relHits.Load() != 1 {
+				t.Fatalf("releases CONNECT %d: want proxy=1 direct=1, got proxy=%d direct=%d",
+					status, rejectProxy.hits.Load(), relHits.Load())
+			}
+
+			data, err := svc.downloadBytesWithFallback(context.Background(), upstream.URL+"/sums", 1024)
+			if err != nil || !strings.Contains(string(data), validHash) {
+				t.Fatalf("downloadBytesWithFallback should fall back to direct after CONNECT %d: err=%v", status, err)
+			}
+			if rejectProxy.hits.Load() != 2 || sumHits.Load() != 1 {
+				t.Fatalf("sums CONNECT %d: want cumulative proxy=2 direct=1, got proxy=%d direct=%d",
+					status, rejectProxy.hits.Load(), sumHits.Load())
+			}
+
+			gotHash, err := svc.downloadFileWithFallback(context.Background(), upstream.URL+"/pkg", filepath.Join(root, "pkg.tar.gz"), 1024)
+			if err != nil || gotHash != validHash {
+				t.Fatalf("downloadFileWithFallback should fall back to direct after CONNECT %d: hash=%q err=%v", status, gotHash, err)
+			}
+			if rejectProxy.hits.Load() != 3 || pkgHits.Load() != 1 {
+				t.Fatalf("pkg CONNECT %d: want cumulative proxy=3 direct=1, got proxy=%d direct=%d",
+					status, rejectProxy.hits.Load(), pkgHits.Load())
+			}
+		})
+	}
+
+	t.Run("connect_407_with_credentials_both_fail_zero_leak_and_single_proxy_hit", func(t *testing.T) {
+		const (
+			secretUser = "pg-connect-407-user"
+			secretPass = "pg-connect-407-pass"
+		)
+		var logBuf syncBuffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origOut)
+
+		rejectProxy := startTestConnectProxy(t, connectProxyOpts{
+			failStatus: http.StatusProxyAuthRequired,
+		})
+		deadAddr := closedLoopbackAddr(t)
+
+		svc := newStateService(t, config.Settings{
+			Embedded: true,
+			Runtime:  config.Runtime{GatewayDriver: "native_agent"},
+		}, true)
+		if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+			api.M{
+				"type":        "mixed",
+				"listen":      "127.0.0.1",
+				"listen_port": rejectProxy.port,
+				"users": []any{
+					api.M{"username": secretUser, "password": secretPass},
+				},
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		svc.ReleasesAPIURL = "http://" + deadAddr + "/releases"
+		svc.DownloadBaseURL = "http://" + deadAddr + "/download"
+
+		assertNoSecret := func(label, text string) {
+			t.Helper()
+			if strings.Contains(text, secretUser) || strings.Contains(text, secretPass) {
+				t.Fatalf("%s leaked credentials: %q", label, text)
+			}
+		}
+
+		view, err := svc.CheckNow(context.Background())
+		if err == nil {
+			t.Fatal("expected CheckNow error when proxy returns 407 and direct fails")
+		}
+		if rejectProxy.hits.Load() != 1 {
+			t.Fatalf("CONNECT 407 must not retry same proxy: want 1 hit, got %d", rejectProxy.hits.Load())
+		}
+		assertNoSecret("CheckNow err", err.Error())
+		assertNoSecret("ReleaseCache.LastError", svc.loadCache().LastError)
+		assertNoSecret("View.check_error", fmt.Sprint(view["check_error"]))
+		assertNoSecret("logs after CheckNow", logBuf.String())
+
+		_ = svc.saveCache(ReleaseCache{
+			Latest: &ReleaseInfo{Tag: "v2.1.0", Version: "2.1.0"},
+		})
+		if _, err := svc.StartUpgrade("v2.1.0", "manual"); err != nil {
+			t.Fatalf("StartUpgrade failed to launch: %v", err)
+		}
+		waitCondition(t, 3*time.Second, func() bool {
+			disk := svc.readDiskStatus()
+			return disk != nil && disk.State == "failed"
+		})
+		if rejectProxy.hits.Load() != 2 {
+			t.Fatalf("SHA256SUMS CONNECT 407 must hit proxy once (cumulative 2), got %d", rejectProxy.hits.Load())
+		}
+		task := svc.effectiveTask()
+		assertNoSecret("TaskStatus.Error", task.Error)
+		assertNoSecret("TaskStatus.Message", task.Message)
+		assertNoSecret("logs after StartUpgrade", logBuf.String())
+	})
+}
+
+func TestCDNTransient5xxRetriesAndPermanent5xxFailsFast(t *testing.T) {
+	pkgBytes := []byte("cdn-transient-522-524-payload")
+	sumBytes := sha256.Sum256(pkgBytes)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	for _, status := range []int{522, 524} {
+		t.Run(fmt.Sprintf("transient_%d", status), func(t *testing.T) {
+			svc, root := newTestService(t, true)
+			svc.retryDelay = time.Millisecond
+
+			var relHits, sumHits, pkgHits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases":
+					if relHits.Add(1) == 1 {
+						w.WriteHeader(status)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]ghRelease{
+						{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z"},
+					})
+				case "/sums":
+					if sumHits.Add(1) == 1 {
+						w.WriteHeader(status)
+						return
+					}
+					_, _ = fmt.Fprintf(w, "%s  policygate-v2.1.0-linux-amd64.tar.gz\n", validHash)
+				case "/pkg":
+					if pkgHits.Add(1) == 1 {
+						w.WriteHeader(status)
+						return
+					}
+					_, _ = w.Write(pkgBytes)
+				}
+			}))
+			defer ts.Close()
+			svc.ReleasesAPIURL = ts.URL + "/releases"
+
+			if _, err := svc.fetchReleasesWithFallback(context.Background()); err != nil {
+				t.Fatalf("HTTP %d releases retry failed: %v", status, err)
+			}
+			if _, err := svc.downloadBytesWithFallback(context.Background(), ts.URL+"/sums", 1024); err != nil {
+				t.Fatalf("HTTP %d sums retry failed: %v", status, err)
+			}
+			if gotHash, err := svc.downloadFileWithFallback(context.Background(), ts.URL+"/pkg", filepath.Join(root, "cdn.tar.gz"), 1024); err != nil || gotHash != validHash {
+				t.Fatalf("HTTP %d pkg retry failed: hash=%q err=%v", status, gotHash, err)
+			}
+			if relHits.Load() != 2 || sumHits.Load() != 2 || pkgHits.Load() != 2 {
+				t.Fatalf("HTTP %d expected 2 hits each, got rel=%d sum=%d pkg=%d",
+					status, relHits.Load(), sumHits.Load(), pkgHits.Load())
+			}
+		})
+	}
+
+	for _, status := range []int{http.StatusNotImplemented, http.StatusHTTPVersionNotSupported} {
+		t.Run(fmt.Sprintf("permanent_%d_direct", status), func(t *testing.T) {
+			svc, root := newTestService(t, true)
+			svc.retryDelay = time.Millisecond
+
+			var relHits, sumHits, pkgHits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases":
+					relHits.Add(1)
+					w.WriteHeader(status)
+				case "/sums":
+					sumHits.Add(1)
+					w.WriteHeader(status)
+				case "/pkg":
+					pkgHits.Add(1)
+					w.WriteHeader(status)
+				}
+			}))
+			defer ts.Close()
+			svc.ReleasesAPIURL = ts.URL + "/releases"
+
+			if _, err := svc.fetchReleasesWithFallback(context.Background()); err == nil {
+				t.Fatalf("expected HTTP %d releases error", status)
+			}
+			if _, err := svc.downloadBytesWithFallback(context.Background(), ts.URL+"/sums", 1024); err == nil {
+				t.Fatalf("expected HTTP %d sums error", status)
+			}
+			if _, err := svc.downloadFileWithFallback(context.Background(), ts.URL+"/pkg", filepath.Join(root, "perm5xx.tar.gz"), 1024); err == nil {
+				t.Fatalf("expected HTTP %d pkg error", status)
+			}
+			if relHits.Load() != 1 || sumHits.Load() != 1 || pkgHits.Load() != 1 {
+				t.Fatalf("HTTP %d must not retry (want 1 hit each), got rel=%d sum=%d pkg=%d",
+					status, relHits.Load(), sumHits.Load(), pkgHits.Load())
+			}
+		})
+	}
+}
+
+func TestConnectProxyTransientFailuresFallBackToDirect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failStatus int
+	}{
+		{"connect_502", http.StatusBadGateway},
+		{"connect_drop", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var directHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				directHits.Add(1)
+				_ = json.NewEncoder(w).Encode([]ghRelease{
+					{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z"},
+				})
+			}))
+			defer upstream.Close()
+
+			transientProxy := startTestConnectProxy(t, connectProxyOpts{failStatus: tc.failStatus})
+			svc, _ := configureProxyModeService(t, "auto_local_proxy", transientProxy)
+			svc.ReleasesAPIURL = upstream.URL + "/releases"
+
+			list, err := svc.fetchReleasesWithFallback(context.Background())
+			if err != nil || len(list) != 1 {
+				t.Fatalf("transient %s should fall back to direct: list=%v err=%v", tc.name, list, err)
+			}
+			// Transient proxy failure retries once (2 proxy attempts) then falls back to direct once.
+			if transientProxy.hits.Load() != 2 || directHits.Load() != 1 {
+				t.Fatalf("%s: want proxy=2 direct=1, got proxy=%d direct=%d",
+					tc.name, transientProxy.hits.Load(), directHits.Load())
+			}
+		})
+	}
+}
