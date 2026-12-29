@@ -1,17 +1,24 @@
 package sysupdate
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -508,6 +515,7 @@ func TestAutoUpdateAt0400GuardrailsAndAdminAuth(t *testing.T) {
 func TestPaginationAcrossPrereleasesAndFailureBackoff(t *testing.T) {
 	svc, _ := newTestService(t, true)
 	svc.CurrentVersion = "2.1.0"
+	svc.retryDelay = time.Millisecond
 
 	// 1. 分页测试：第 1 页全是 30 个预发布版，第 2 页才出现稳定版 v2.3.0
 	var failMode atomic.Bool
@@ -545,7 +553,8 @@ func TestPaginationAcrossPrereleasesAndFailureBackoff(t *testing.T) {
 		t.Fatalf("分页后应发现第 2 页稳定版 v2.3.0，实际: %+v", view)
 	}
 
-	// 2. 失败退避测试：失败检查应记录 LastAttemptAt，10 分钟后 RunTick 不应重复打 GitHub API
+	// 2. 失败退避测试：502 为瞬态错误，单次检查最多尝试 2 次（首试 + 1 次重试），
+	// 随后记录 LastAttemptAt，10 分钟后 RunTick 不应重复打 GitHub API
 	failMode.Store(true)
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.Local)
 	svc.Now = func() time.Time { return t0 }
@@ -553,12 +562,12 @@ func TestPaginationAcrossPrereleasesAndFailureBackoff(t *testing.T) {
 	_ = svc.saveCache(ReleaseCache{})
 	hits.Store(0)
 	svc.RunTick(context.Background())
-	if hits.Load() != 1 {
-		t.Fatalf("首次失败检查应请求 1 次上游，实际 %d", hits.Load())
+	if hits.Load() != 2 {
+		t.Fatalf("首次 502 失败检查应尝试 2 次（含 1 次瞬态重试），实际 %d", hits.Load())
 	}
 	svc.Now = func() time.Time { return t0.Add(10 * time.Minute) }
 	svc.RunTick(context.Background())
-	if hits.Load() != 1 {
+	if hits.Load() != 2 {
 		t.Fatalf("失败退避期间 10 分钟后不应重试，实际累计请求 %d 次", hits.Load())
 	}
 
@@ -592,4 +601,636 @@ func waitCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("等待异步更新状态超时")
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type connectProxyOpts struct {
+	authUser    string
+	authPass    string
+	failStatus  int // >0 returns HTTP error status; -1 closes connection immediately
+	rewriteAddr func(target string) string
+	onConnect   func()
+}
+
+type testConnectProxy struct {
+	ln   net.Listener
+	port int
+	url  string
+	hits atomic.Int32
+}
+
+func startTestConnectProxy(t *testing.T, opts connectProxyOpts) *testConnectProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &testConnectProxy{
+		ln:   ln,
+		port: ln.Addr().(*net.TCPAddr).Port,
+		url:  "http://" + ln.Addr().String(),
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				p.hits.Add(1)
+				if opts.onConnect != nil {
+					opts.onConnect()
+				}
+				if opts.failStatus == -1 {
+					return
+				}
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if opts.failStatus > 0 {
+					_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d Proxy Error\r\nContent-Length: 0\r\n\r\n", opts.failStatus)
+					return
+				}
+				if opts.authUser != "" {
+					want := "Basic " + base64.StdEncoding.EncodeToString([]byte(opts.authUser+":"+opts.authPass))
+					if req.Header.Get("Proxy-Authorization") != want {
+						_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Auth Required\r\nContent-Length: 0\r\n\r\n")
+						return
+					}
+				}
+				target := req.Host
+				if opts.rewriteAddr != nil {
+					target = opts.rewriteAddr(target)
+				}
+				up, err := net.DialTimeout("tcp", target, 2*time.Second)
+				if err != nil {
+					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				defer up.Close()
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() {
+					_, _ = io.Copy(up, br)
+					done <- struct{}{}
+				}()
+				go func() {
+					_, _ = io.Copy(conn, up)
+					done <- struct{}{}
+				}()
+				<-done
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return p
+}
+
+func closedLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func newStateService(t *testing.T, cfg config.Settings, systemdReady bool) *Service {
+	t.Helper()
+	svc, _ := newTestService(t, systemdReady)
+	cfg.DataDir = svc.State.DataDir
+	cfg.SecretsDir = svc.State.SecretsDir
+	if cfg.DNSProvider == "" {
+		cfg.DNSProvider = "auto"
+	}
+	svc.State = &api.State{
+		Config:      cfg,
+		PolicyStore: svc.State.PolicyStore,
+		Settings:    config.NewRuntimeSettingsStore(cfg, svc.State.PolicyStore),
+	}
+	svc.ProxyURL = nil
+	svc.retryDelay = time.Millisecond
+	return svc
+}
+
+func TestProxySelectionAndLocalGatewayAutoReuse(t *testing.T) {
+	pkgBytes := []byte("policygate-v2.1.0-archive-payload-via-local-proxy")
+	sumBytes := sha256.Sum256(pkgBytes)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z", Body: "## What's Changed\n* auto proxy"},
+			})
+		case "/download/v2.1.0/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  policygate-v2.1.0-linux-amd64.tar.gz\n", validHash)
+		case "/download/v2.1.0/policygate-v2.1.0-linux-amd64.tar.gz":
+			_, _ = w.Write(pkgBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamAddr := upstream.Listener.Addr().String()
+	deadAddr := closedLoopbackAddr(t)
+
+	// 1. Empty DataDir with unset SubFetchProxy must not synthesize a local proxy.
+	svc := newStateService(t, config.Settings{
+		Embedded: true,
+		Runtime:  config.Runtime{GatewayDriver: "native_agent"},
+	}, true)
+	if got := svc.proxyURL(); got != "" {
+		t.Fatalf("empty DataDir should yield empty proxyURL, got %q", got)
+	}
+
+	// 2. Explicit SubFetchProxy takes precedence over local gateway proxy.
+	explicitProxy := startTestConnectProxy(t, connectProxyOpts{
+		rewriteAddr: func(string) string { return upstreamAddr },
+	})
+	localMixedProxy := startTestConnectProxy(t, connectProxyOpts{
+		authUser:    "local-user",
+		authPass:    "local-pass",
+		rewriteAddr: func(string) string { return upstreamAddr },
+	})
+	if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+		api.M{
+			"type":        "mixed",
+			"listen":      "127.0.0.1",
+			"listen_port": localMixedProxy.port,
+			"users": []any{
+				api.M{"username": "local-user", "password": "local-pass"},
+			},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.State.Settings.SavePanelData(api.M{"sub_fetch_proxy": explicitProxy.url}); err != nil {
+		t.Fatal(err)
+	}
+	svc.ReleasesAPIURL = "http://" + deadAddr + "/releases"
+	svc.DownloadBaseURL = "http://" + deadAddr + "/download"
+
+	view, err := svc.CheckNow(context.Background())
+	if err != nil {
+		t.Fatalf("CheckNow via explicit SubFetchProxy failed: %v", err)
+	}
+	if view["latest_tag"] != "v2.1.0" {
+		t.Fatalf("unexpected latest_tag: %+v", view)
+	}
+	if explicitProxy.hits.Load() != 1 || localMixedProxy.hits.Load() != 0 {
+		t.Fatalf("explicit proxy must win: explicit=%d local=%d", explicitProxy.hits.Load(), localMixedProxy.hits.Load())
+	}
+
+	// 3. Clearing SubFetchProxy automatically reuses local gateway mixed proxy (with Basic Auth)
+	// for Releases, SHA256SUMS, and release archive (direct target deadAddr is unreachable).
+	if err := svc.State.Settings.SavePanelData(api.M{"sub_fetch_proxy": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CheckNow(context.Background()); err != nil {
+		t.Fatalf("CheckNow via auto local mixed proxy failed: %v", err)
+	}
+	if _, err := svc.StartUpgrade("v2.1.0", "manual"); err != nil {
+		t.Fatalf("StartUpgrade via auto local mixed proxy failed: %v", err)
+	}
+	waitCondition(t, 3*time.Second, func() bool {
+		_, err := os.Stat(svc.requestPath())
+		return err == nil
+	})
+	if localMixedProxy.hits.Load() < 3 {
+		t.Fatalf("expected Releases + SHA256SUMS + archive to flow through local proxy, got %d hits", localMixedProxy.hits.Load())
+	}
+
+	// 4. Auto-reuse also works with an http inbound when no mixed inbound is configured.
+	localHTTPProxy := startTestConnectProxy(t, connectProxyOpts{
+		rewriteAddr: func(string) string { return upstreamAddr },
+	})
+	if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "http", "listen": "127.0.0.1", "listen_port": localHTTPProxy.port},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CheckNow(context.Background()); err != nil {
+		t.Fatalf("CheckNow via auto local http proxy failed: %v", err)
+	}
+	if localHTTPProxy.hits.Load() != 1 {
+		t.Fatalf("expected 1 hit on local http proxy, got %d", localHTTPProxy.hits.Load())
+	}
+
+	// 5. Bridge split (UDS + non-loopback GatewayAPIURL) must NOT probe loopback local proxy.
+	bridgeSvc := newStateService(t, config.Settings{
+		Embedded: false,
+		Runtime: config.Runtime{
+			GatewayDriver:    "native_agent",
+			GatewayAPIURL:    "http://192.0.2.10:9095",
+			GatewayCtlSocket: "/run/policygate/gateway-ctl.sock",
+		},
+	}, true)
+	loopbackTrap := startTestConnectProxy(t, connectProxyOpts{
+		rewriteAddr: func(string) string { return upstreamAddr },
+	})
+	if err := bridgeSvc.State.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": loopbackTrap.port},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := bridgeSvc.proxyURL(); got != "" {
+		t.Fatalf("bridge split must not probe loopback local proxy, got %q", got)
+	}
+	bridgeSvc.ReleasesAPIURL = upstream.URL + "/releases"
+	if _, err := bridgeSvc.CheckNow(context.Background()); err != nil {
+		t.Fatalf("bridge split direct CheckNow failed: %v", err)
+	}
+	if loopbackTrap.hits.Load() != 0 {
+		t.Fatalf("bridge split unexpectedly dialed loopback proxy (%d hits)", loopbackTrap.hits.Load())
+	}
+}
+
+func TestLocalProxyUnavailableFallsBackToDirect(t *testing.T) {
+	pkgBytes := []byte("direct-fallback-archive-bytes")
+	sumBytes := sha256.Sum256(pkgBytes)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	var directHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		switch r.URL.Path {
+		case "/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z", Body: "## What's Changed\n* fallback"},
+			})
+		case "/download/v2.1.0/SHA256SUMS":
+			_, _ = fmt.Fprintf(w, "%s  policygate-v2.1.0-linux-amd64.tar.gz\n", validHash)
+		case "/download/v2.1.0/policygate-v2.1.0-linux-amd64.tar.gz":
+			_, _ = w.Write(pkgBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	// Closed local port simulates unavailable local gateway proxy.
+	closedAddr := closedLoopbackAddr(t)
+	_, portStr, err := net.SplitHostPort(closedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deadPort int
+	_, _ = fmt.Sscanf(portStr, "%d", &deadPort)
+
+	svc := newStateService(t, config.Settings{
+		Embedded: true,
+		Runtime:  config.Runtime{GatewayDriver: "native_agent"},
+	}, true)
+	if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+		api.M{"type": "mixed", "listen": "127.0.0.1", "listen_port": deadPort},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.ReleasesAPIURL = upstream.URL + "/releases"
+	svc.DownloadBaseURL = upstream.URL + "/download"
+
+	if _, err := svc.CheckNow(context.Background()); err != nil {
+		t.Fatalf("CheckNow should silently fall back to direct when local proxy refuses: %v", err)
+	}
+	if _, err := svc.StartUpgrade("v2.1.0", "manual"); err != nil {
+		t.Fatalf("StartUpgrade should start: %v", err)
+	}
+	waitCondition(t, 3*time.Second, func() bool {
+		_, err := os.Stat(svc.requestPath())
+		return err == nil
+	})
+	if directHits.Load() < 3 {
+		t.Fatalf("expected direct fallback hits >= 3, got %d", directHits.Load())
+	}
+}
+
+func TestLocalProxyFailureNeverLeaksCredentials(t *testing.T) {
+	const secretUser = "pg-proxy-user-secret"
+	const secretPass = "pg-proxy-pass-994-secret"
+
+	for _, tc := range []struct {
+		name       string
+		failStatus int
+	}{
+		{"connect_502", http.StatusBadGateway},
+		{"connect_drop", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf syncBuffer
+			origOut := log.Writer()
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(origOut)
+
+			badProxy := startTestConnectProxy(t, connectProxyOpts{
+				authUser:   secretUser,
+				authPass:   secretPass,
+				failStatus: tc.failStatus,
+			})
+			deadAddr := closedLoopbackAddr(t)
+
+			svc := newStateService(t, config.Settings{
+				Embedded: true,
+				Runtime:  config.Runtime{GatewayDriver: "native_agent"},
+			}, true)
+			if err := svc.State.SaveOverlay(api.M{"inbounds": []any{
+				api.M{
+					"type":        "mixed",
+					"listen":      "127.0.0.1",
+					"listen_port": badProxy.port,
+					"users": []any{
+						api.M{"username": secretUser, "password": secretPass},
+					},
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			svc.ReleasesAPIURL = "http://" + deadAddr + "/releases"
+			svc.DownloadBaseURL = "http://" + deadAddr + "/download"
+
+			assertNoSecret := func(label, text string) {
+				t.Helper()
+				if strings.Contains(text, secretUser) || strings.Contains(text, secretPass) {
+					t.Fatalf("%s leaked proxy credentials: %q", label, text)
+				}
+			}
+
+			view, err := svc.CheckNow(context.Background())
+			if err == nil {
+				t.Fatal("expected CheckNow to fail when both proxy and direct are unreachable")
+			}
+			assertNoSecret("CheckNow err", err.Error())
+			assertNoSecret("ReleaseCache.LastError", svc.loadCache().LastError)
+			assertNoSecret("View.check_error", fmt.Sprint(view["check_error"]))
+			assertNoSecret("logs after CheckNow", logBuf.String())
+
+			// Seed cache and verify StartUpgrade download failure never leaks credentials either.
+			_ = svc.saveCache(ReleaseCache{
+				Latest: &ReleaseInfo{Tag: "v2.1.0", Version: "2.1.0"},
+			})
+			if _, err := svc.StartUpgrade("v2.1.0", "manual"); err != nil {
+				t.Fatalf("StartUpgrade failed to launch: %v", err)
+			}
+			waitCondition(t, 3*time.Second, func() bool {
+				disk := svc.readDiskStatus()
+				return disk != nil && disk.State == "failed"
+			})
+			task := svc.effectiveTask()
+			assertNoSecret("TaskStatus.Error", task.Error)
+			assertNoSecret("TaskStatus.Message", task.Message)
+			assertNoSecret("logs after StartUpgrade", logBuf.String())
+		})
+	}
+}
+
+func TestTransientRetrySucceedsAcrossReleasesSumsAndArchive(t *testing.T) {
+	pkgBytes := []byte("transient-retry-valid-archive-bytes")
+	sumBytes := sha256.Sum256(pkgBytes)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	for _, mode := range []string{"http_502_503", "conn_drop"} {
+		t.Run(mode, func(t *testing.T) {
+			svc, _ := newTestService(t, true)
+			svc.retryDelay = time.Millisecond
+
+			var relHits, sumHits, pkgHits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases":
+					n := relHits.Add(1)
+					if n == 1 {
+						if mode == "http_502_503" {
+							http.Error(w, "bad gateway", http.StatusBadGateway)
+							return
+						}
+						if hj, ok := w.(http.Hijacker); ok {
+							if c, _, err := hj.Hijack(); err == nil {
+								_ = c.Close()
+								return
+							}
+						}
+					}
+					_ = json.NewEncoder(w).Encode([]ghRelease{
+						{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z", Body: "## What's Changed\n* retried"},
+					})
+				case "/download/v2.1.0/SHA256SUMS":
+					n := sumHits.Add(1)
+					if n == 1 {
+						if mode == "http_502_503" {
+							http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+							return
+						}
+						if hj, ok := w.(http.Hijacker); ok {
+							if c, bufw, err := hj.Hijack(); err == nil {
+								_, _ = bufw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\ntruncated")
+								_ = bufw.Flush()
+								_ = c.Close()
+								return
+							}
+						}
+					}
+					_, _ = fmt.Fprintf(w, "%s  policygate-v2.1.0-linux-amd64.tar.gz\n", validHash)
+				case "/download/v2.1.0/policygate-v2.1.0-linux-amd64.tar.gz":
+					n := pkgHits.Add(1)
+					if n == 1 {
+						if mode == "http_502_503" {
+							http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+							return
+						}
+						if hj, ok := w.(http.Hijacker); ok {
+							if c, bufw, err := hj.Hijack(); err == nil {
+								_, _ = bufw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\ncorrupt-partial-bytes")
+								_ = bufw.Flush()
+								_ = c.Close()
+								return
+							}
+						}
+					}
+					_, _ = w.Write(pkgBytes)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			svc.ReleasesAPIURL = ts.URL + "/releases"
+			svc.DownloadBaseURL = ts.URL + "/download"
+
+			if _, err := svc.CheckNow(context.Background()); err != nil {
+				t.Fatalf("CheckNow retry failed: %v", err)
+			}
+			if _, err := svc.StartUpgrade("v2.1.0", "manual"); err != nil {
+				t.Fatalf("StartUpgrade failed: %v", err)
+			}
+			waitCondition(t, 3*time.Second, func() bool {
+				_, err := os.Stat(svc.requestPath())
+				return err == nil
+			})
+			if relHits.Load() != 2 || sumHits.Load() != 2 || pkgHits.Load() != 2 {
+				t.Fatalf("expected 2 attempts each (1 initial + 1 retry), got rel=%d sum=%d pkg=%d",
+					relHits.Load(), sumHits.Load(), pkgHits.Load())
+			}
+		})
+	}
+}
+
+func TestPermanentErrorsDoNotRetry(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		oversize bool
+	}{
+		{"http_403_rate_limit", http.StatusForbidden, false},
+		{"http_429_rate_limit", http.StatusTooManyRequests, false},
+		{"http_404_not_found", http.StatusNotFound, false},
+		{"oversize_body", http.StatusOK, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, root := newTestService(t, true)
+			svc.retryDelay = time.Millisecond
+
+			var relHits, sumHits, pkgHits atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases":
+					relHits.Add(1)
+					if tc.oversize {
+						_, _ = w.Write(bytes.Repeat([]byte("a"), maxReleaseAPIBytes+16))
+						return
+					}
+					http.Error(w, "permanent", tc.status)
+				case "/sums":
+					sumHits.Add(1)
+					if tc.oversize {
+						_, _ = w.Write(bytes.Repeat([]byte("b"), 128))
+						return
+					}
+					http.Error(w, "permanent", tc.status)
+				case "/pkg":
+					pkgHits.Add(1)
+					if tc.oversize {
+						_, _ = w.Write(bytes.Repeat([]byte("c"), 128))
+						return
+					}
+					http.Error(w, "permanent", tc.status)
+				}
+			}))
+			defer ts.Close()
+			svc.ReleasesAPIURL = ts.URL + "/releases"
+
+			if _, err := svc.CheckNow(context.Background()); err == nil {
+				t.Fatal("expected CheckNow error")
+			}
+			if _, err := svc.downloadBytesWithFallback(context.Background(), ts.URL+"/sums", 64); err == nil {
+				t.Fatal("expected downloadBytesWithFallback error")
+			}
+			dst := filepath.Join(root, "pkg.tar.gz")
+			if _, err := svc.downloadFileWithFallback(context.Background(), ts.URL+"/pkg", dst, 64); err == nil {
+				t.Fatal("expected downloadFileWithFallback error")
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) {
+				t.Fatalf("failed download must not leave partial file %s", dst)
+			}
+			if relHits.Load() != 1 || sumHits.Load() != 1 || pkgHits.Load() != 1 {
+				t.Fatalf("permanent error must not retry (want 1 hit each), got rel=%d sum=%d pkg=%d",
+					relHits.Load(), sumHits.Load(), pkgHits.Load())
+			}
+		})
+	}
+}
+
+func TestContextCancelledSkipsRetryAndDirectFallback(t *testing.T) {
+	var directHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		_ = json.NewEncoder(w).Encode([]ghRelease{
+			{TagName: "v2.1.0", PublishedAt: "2026-12-26T00:00:00Z"},
+		})
+	}))
+	defer upstream.Close()
+
+	// Subcase 1: already-cancelled context makes 0 proxy and 0 direct requests.
+	proxy1 := startTestConnectProxy(t, connectProxyOpts{failStatus: http.StatusBadGateway})
+	svc, root := newTestService(t, true)
+	svc.ProxyURL = func() string { return proxy1.url }
+	svc.ReleasesAPIURL = upstream.URL + "/releases"
+	svc.retryDelay = 5 * time.Second
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := svc.fetchReleasesWithFallback(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from fetchReleasesWithFallback, got %v", err)
+	}
+	if _, err := svc.downloadBytesWithFallback(cancelledCtx, upstream.URL+"/sums", 1024); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from downloadBytesWithFallback, got %v", err)
+	}
+	if _, err := svc.downloadFileWithFallback(cancelledCtx, upstream.URL+"/pkg", filepath.Join(root, "c.tar.gz"), 1024); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from downloadFileWithFallback, got %v", err)
+	}
+	if proxy1.hits.Load() != 0 || directHits.Load() != 0 {
+		t.Fatalf("cancelled ctx must not dial proxy or direct: proxy=%d direct=%d", proxy1.hits.Load(), directHits.Load())
+	}
+
+	// Subcase 2: context cancelled during proxy attempt must skip retry and direct fallback immediately.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	proxy2 := startTestConnectProxy(t, connectProxyOpts{
+		failStatus: http.StatusBadGateway,
+		onConnect:  func() { cancel2() },
+	})
+	svc.ProxyURL = func() string { return proxy2.url }
+
+	start := time.Now()
+	if _, err := svc.fetchReleasesWithFallback(ctx2); err == nil {
+		t.Fatal("expected error when ctx cancelled during proxy attempt")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("cancelled ctx should not wait for retryDelay, took %v", time.Since(start))
+	}
+	if proxy2.hits.Load() != 1 || directHits.Load() != 0 {
+		t.Fatalf("ctx cancelled during proxy attempt must not retry or fallback: proxy=%d direct=%d",
+			proxy2.hits.Load(), directHits.Load())
+	}
+}
+
+func TestHTTPClientTimeoutsAndKeepAlives(t *testing.T) {
+	svc, _ := newTestService(t, true)
+
+	c45 := svc.httpClient("", 45*time.Second)
+	tr45 := c45.Transport.(*http.Transport)
+	if !tr45.DisableKeepAlives || tr45.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("45s client transport mismatch: keepAlivesDisabled=%v headerTimeout=%v",
+			tr45.DisableKeepAlives, tr45.ResponseHeaderTimeout)
+	}
+
+	c15 := svc.httpClient("", 15*time.Second)
+	tr15 := c15.Transport.(*http.Transport)
+	if !tr15.DisableKeepAlives || tr15.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("15s client transport should clamp header timeout: keepAlivesDisabled=%v headerTimeout=%v",
+			tr15.DisableKeepAlives, tr15.ResponseHeaderTimeout)
+	}
 }
