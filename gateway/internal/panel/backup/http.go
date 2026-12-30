@@ -95,10 +95,15 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		defer resume()
 	}
-	n, e := s.restore(req.Bundle, req.Secrets, req.Preserve)
+	n, syncErr, e := s.restoreWithContext(r.Context(), req.Bundle, req.Secrets, req.Preserve)
 	if e != nil {
 		fail(500, "恢复失败，请检查配置与目录权限")
 		return
 	}
-	auth.WriteJSON(w, 200, api.M{"ok": true, "restored_files": n, "needs_publish": true})
+	resp := api.M{"ok": true, "restored_files": n, "needs_publish": true}
+	if syncErr != nil {
+		resp["easytier_sync_ok"] = false
+		resp["easytier_sync_error"] = syncErr.Error()
+	}
+	auth.WriteJSON(w, 200, resp)
 }

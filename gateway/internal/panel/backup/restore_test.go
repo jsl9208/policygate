@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -167,6 +168,47 @@ func TestRouterSecretsSnapshotExportValidateAndRestore(t *testing.T) {
 	}
 	if _, err := s.validate(secBundle); err != nil {
 		t.Fatalf("exported secret bundle failed validate: %v", err)
+	}
+
+	// Verify EasyTier restore triggers SyncEasyTier without holding Remote lock.
+	etBundle := Bundle{
+		Schema: 1, Product: "policygate", Version: "test", Exported: time.Now().UTC(), Secrets: true,
+		Files: map[string]string{
+			"data/policy.yaml":                    "version: 1\n",
+			"secrets/remote-access/easytier.json": `{"enabled":true,"network_name":"home-mesh","network_secret":"mesh-secret-1234","dhcp":true,"dev_name":"et0","rpc_port":15888}`,
+		},
+	}
+	etBundle.Hash = checksum(etBundle.Files)
+	if _, err := s.validate(etBundle); err != nil {
+		t.Fatalf("easytier bundle failed validate: %v", err)
+	}
+	stET, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stET.SecretsDir, "remote-access"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfgET := config.Settings{SecretsDir: stET.SecretsDir, Runtime: config.Runtime{DNSProvider: "auto"}}
+	stateET := &api.State{PolicyStore: stET, Settings: config.NewRuntimeSettingsStore(cfgET, stET)}
+	synced := false
+	sET := Service{
+		State:   stateET,
+		Version: "test",
+		write:   store.AtomicWriteMode,
+		SyncEasyTier: func(ctx context.Context) error {
+			// Must not deadlock when SyncEasyTier acquires Remote.RLock.
+			stateET.Remote.RLock()
+			stateET.Remote.RUnlock()
+			synced = true
+			return nil
+		},
+	}
+	if _, err := sET.restore(etBundle, true, true); err != nil {
+		t.Fatalf("easytier restore failed: %v", err)
+	}
+	if !synced {
+		t.Fatal("expected SyncEasyTier callback to run after restoring secrets/remote-access/easytier.json")
 	}
 
 	// 3. Restore onto fresh store sets 0600 permissions and triggers ClearDevices callback

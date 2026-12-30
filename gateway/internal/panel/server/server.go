@@ -179,6 +179,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		PauseFuses:          monitors.PauseFuses,
 		ReloadNotifications: alerts.Reload,
 		Reconnect:           collector.Reconnect,
+		SyncEasyTier:        ra.SyncEasyTier,
 		ClearDevices: func() {
 			registry.Clear()
 			registry.ClearIkuai()

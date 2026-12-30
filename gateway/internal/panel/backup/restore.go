@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"context"
 	"errors"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -21,6 +23,7 @@ type Service struct {
 	ReloadNotifications func() error
 	Reconnect           func()
 	ClearDevices        func()
+	SyncEasyTier        func(context.Context) error
 	write               func(string, []byte, fs.FileMode) error
 }
 
@@ -35,6 +38,32 @@ type change struct {
 }
 
 func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error) {
+	written, _, err := s.restoreWithContext(context.Background(), b, withSecrets, preserveAuth)
+	return written, err
+}
+
+func (s *Service) restoreWithContext(ctx context.Context, b Bundle, withSecrets, preserveAuth bool) (int, error, error) {
+	written, routerCreds, easyTier, err := s.restoreFiles(b, withSecrets, preserveAuth)
+	if err != nil {
+		return 0, nil, err
+	}
+	if withSecrets && s.Reconnect != nil {
+		s.Reconnect()
+	}
+	if withSecrets && routerCreds && s.ClearDevices != nil {
+		s.ClearDevices()
+	}
+	var syncErr error
+	if withSecrets && easyTier && s.SyncEasyTier != nil {
+		if e := s.SyncEasyTier(ctx); e != nil {
+			log.Printf("backup restore: easytier sync failed: %v", e)
+			syncErr = e
+		}
+	}
+	return written, syncErr, nil
+}
+
+func (s *Service) restoreFiles(b Bundle, withSecrets, preserveAuth bool) (int, bool, bool, error) {
 	s.ConfigWrite.Lock()
 	defer s.ConfigWrite.Unlock()
 	s.Draft.Lock()
@@ -50,6 +79,7 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	var changes []change
 	notifications := false
 	routerCreds := false
+	easyTier := false
 	written := 0
 	_, hasOpenWrtKey := b.Files["secrets/openwrt_id"]
 	for _, name := range slices.Sorted(maps.Keys(b.Files)) {
@@ -58,12 +88,13 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 		}
 		raw, mode, err := s.read(name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return 0, false, false, err
 		}
 		root, rel := s.location(name)
 		changes = append(changes, change{path: filepath.Join(root, rel), original: raw, mode: mode, existed: err == nil, next: []byte(b.Files[name]), secret: secret(name)})
 		written++
 		notifications = notifications || name == "secrets/notifications.json"
+		easyTier = easyTier || name == "secrets/remote-access/easytier.json"
 		if name == "secrets/unifi.env" || name == "secrets/ikuai.env" || name == "secrets/openwrt.env" || name == "secrets/openwrt_id" {
 			routerCreds = true
 		}
@@ -72,7 +103,7 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 		if withSecrets && name == "secrets/openwrt.env" && !hasOpenWrtKey {
 			keyRaw, keyMode, keyErr := s.read("secrets/openwrt_id")
 			if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
-				return 0, keyErr
+				return 0, false, false, keyErr
 			}
 			if keyErr == nil {
 				keyRoot, keyRel := s.location("secrets/openwrt_id")
@@ -126,13 +157,7 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, false, err
 	}
-	if withSecrets && s.Reconnect != nil {
-		s.Reconnect()
-	}
-	if withSecrets && routerCreds && s.ClearDevices != nil {
-		s.ClearDevices()
-	}
-	return written, nil
+	return written, routerCreds, easyTier, nil
 }

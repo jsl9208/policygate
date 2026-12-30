@@ -298,6 +298,33 @@ func TestLockRejectsACMEDirectoryLink(t *testing.T) {
 	}
 }
 
+func TestEasyTierAdminOnlyAndFailClosedLock(t *testing.T) {
+	cfg := config.Settings{SecretsDir: t.TempDir()}
+	a := &Auth{Config: cfg}
+	m := http.NewServeMux()
+	m.HandleFunc("GET /api/remote-access/easytier", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	m.HandleFunc("PUT /api/remote-access/easytier", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	m.HandleFunc("POST /api/remote-access/easytier/sync", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	h := a.Middleware(m)
+
+	// Without ADMIN_TOKEN, EasyTier endpoints must require admin auth (401).
+	request(t, h, "GET", "/api/remote-access/easytier", "", "", 401)
+	request(t, h, "PUT", "/api/remote-access/easytier", `{"enabled":true}`, "", 401)
+	request(t, h, "POST", "/api/remote-access/easytier/sync", `{}`, "", 401)
+
+	// Persisted enabled EasyTier config must engage fail-closed lock when ADMIN_TOKEN is unset.
+	dir := filepath.Join(cfg.SecretsDir, "remote-access")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AtomicWrite(filepath.Join(dir, "easytier.json"), []byte(`{"enabled":true,"network_name":"mesh"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !Locked(cfg.SecretsDir) {
+		t.Fatal("enabled easytier.json must lock the panel when ADMIN_TOKEN is unset")
+	}
+}
+
 func TestLogoutSurvivesLateSessionResponse(t *testing.T) {
 	t.Setenv("PANEL_SESSION_TTL", "600")
 	for _, kind := range []string{"renewal", "migration"} {

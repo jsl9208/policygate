@@ -38,8 +38,8 @@ type LogBuffer struct {
 var (
 	tsKeyPattern  = regexp.MustCompile(`tskey-[a-zA-Z0-9_-]+`)
 	bearerPattern = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
-	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:auth_key|secret|password|token|authorization|private_key|uuid)"\s*:\s*")([^"]+)(")`)
-	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:auth_key|secret|password|token|uuid)=)([^\s,&]+)`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)("(?:auth_key|network_secret|secret|password|token|authorization|private_key|uuid)"\s*:\s*")([^"]+)(")`)
+	kvSecretRe    = regexp.MustCompile(`(?i)(\b(?:auth_key|network_secret|secret|password|token|uuid)=)([^\s,&]+)`)
 	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
@@ -102,6 +102,7 @@ func (b *LogBuffer) allSecretsLocked() []string {
 	for _, list := range b.namedSecrets {
 		out = append(out, list...)
 	}
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
 	return out
 }
 
@@ -163,7 +164,7 @@ func (b *LogBuffer) Append(source, level, message string) {
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 		Source:    normSource,
 		Level:     normLevel,
-		Message:   redactText(cleaned, b.secrets),
+		Message:   redactText(cleaned, b.allSecretsLocked()),
 	}
 	idx := (b.head + b.count) % b.cap
 	if b.count < b.cap {

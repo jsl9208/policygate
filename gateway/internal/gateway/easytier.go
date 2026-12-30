@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -128,6 +129,7 @@ type EasyTierManager struct {
 	mu                 sync.Mutex
 	cmd                *exec.Cmd
 	doneCh             chan struct{}
+	outputDone         chan struct{}
 	pid                int
 	running            bool
 	startedAt          time.Time
@@ -137,6 +139,7 @@ type EasyTierManager struct {
 
 	enabled       bool
 	networkName   string
+	activeSecret  string
 	hostname      string
 	devName       string
 	rpcPort       int
@@ -203,13 +206,19 @@ func ValidateEasyTierSpec(spec *EasyTierApplySpec) error {
 	if spec.Enabled && spec.NetworkName == "" {
 		return errors.New("network_name is required when EasyTier is enabled")
 	}
-	if len(spec.NetworkSecret) > 256 || hasControlChars(spec.NetworkSecret) {
-		return errors.New("network_secret must not contain control characters (max 256 chars)")
+	if spec.NetworkSecret != "" {
+		if utf8.RuneCountInString(spec.NetworkSecret) < 4 || len(spec.NetworkSecret) > 256 || hasControlChars(spec.NetworkSecret) {
+			return errors.New("network_secret must be 4-256 characters and contain no control characters")
+		}
 	}
 
 	if spec.DHCP {
 		spec.IPv4 = ""
-	} else if spec.IPv4 != "" {
+	} else if spec.IPv4 == "" {
+		if spec.Enabled {
+			return errors.New("ipv4 is required when dhcp is disabled")
+		}
+	} else {
 		normalized, err := normalizeEasyTierIPv4(spec.IPv4)
 		if err != nil {
 			return err
@@ -336,11 +345,13 @@ func renderEasyTierTOML(spec EasyTierApplySpec) string {
 	var b strings.Builder
 	b.WriteString("instance_name = \"policygate\"\n")
 	b.WriteString("hostname = " + tomlString(spec.Hostname) + "\n")
-	if spec.DHCP || spec.IPv4 == "" {
+	if spec.DHCP {
 		b.WriteString("dhcp = true\n")
 	} else {
 		b.WriteString("dhcp = false\n")
-		b.WriteString("ipv4 = " + tomlString(spec.IPv4) + "\n")
+		if spec.IPv4 != "" {
+			b.WriteString("ipv4 = " + tomlString(spec.IPv4) + "\n")
+		}
 	}
 	if len(spec.Listeners) == 0 {
 		b.WriteString("listeners = []\n")
@@ -500,6 +511,9 @@ func (m *EasyTierManager) Initialize() {
 	if cfgPath := m.cfg.EasyTierConfigPath(); cfgPath != "" {
 		if raw, err := os.ReadFile(cfgPath); err == nil {
 			if sec := extractSecretFromTOML(raw); sec != "" {
+				m.mu.Lock()
+				m.activeSecret = sec
+				m.mu.Unlock()
 				m.logs.SetNamedSecrets("easytier", sec)
 			}
 		}
@@ -512,6 +526,9 @@ func (m *EasyTierManager) StartIfEnabled() {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
+	if m.lifecycle.Err() != nil {
+		return
+	}
 	m.mu.Lock()
 	enabled := m.enabled
 	shuttingDown := m.shuttingDown
@@ -562,7 +579,9 @@ func (m *EasyTierManager) Apply(ctx context.Context, spec EasyTierApplySpec) (Ea
 	}
 
 	if !spec.Enabled {
-		m.stopLocked(m.cfg.StopGraceTimeout, true, spec)
+		if err := m.stopLocked(m.cfg.StopGraceTimeout, true, spec); err != nil {
+			return EasyTierStatusSnapshot{}, err
+		}
 		return m.statusUnlocked(ctx, false), nil
 	}
 
@@ -590,9 +609,20 @@ func (m *EasyTierManager) Apply(ctx context.Context, spec EasyTierApplySpec) (Ea
 		return EasyTierStatusSnapshot{}, &EasyTierError{Status: 500, Code: "ET_WRITE_FAILED", Msg: fmt.Sprintf("create easytier dir: %v", err)}
 	}
 
-	m.logs.SetNamedSecrets("easytier", spec.NetworkSecret)
+	prevTOML, prevTOMLErr := os.ReadFile(cfgPath)
+	hadPrevTOML := prevTOMLErr == nil
+	m.mu.Lock()
+	prevSecret := m.activeSecret
+	m.mu.Unlock()
+	if prevSecret == "" && hadPrevTOML {
+		prevSecret = extractSecretFromTOML(prevTOML)
+	}
+
+	// Keep both the previous and new secrets registered until the old child stops and drains.
+	m.logs.SetNamedSecrets("easytier", prevSecret, spec.NetworkSecret)
 	tomlData := []byte(renderEasyTierTOML(spec))
 	if err := atomicWriteFile(cfgPath, tomlData, 0o600); err != nil {
+		m.logs.SetNamedSecrets("easytier", prevSecret)
 		return EasyTierStatusSnapshot{}, &EasyTierError{Status: 500, Code: "ET_WRITE_FAILED", Msg: fmt.Sprintf("write easytier config: %v", err)}
 	}
 
@@ -607,14 +637,22 @@ func (m *EasyTierManager) Apply(ctx context.Context, spec EasyTierApplySpec) (Ea
 	}
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
 	if err := atomicWriteFile(metaPath, metaBytes, 0o600); err != nil {
+		if hadPrevTOML {
+			_ = atomicWriteFile(cfgPath, prevTOML, 0o600)
+		} else {
+			_ = os.Remove(cfgPath)
+		}
+		m.logs.SetNamedSecrets("easytier", prevSecret)
 		return EasyTierStatusSnapshot{}, &EasyTierError{Status: 500, Code: "ET_WRITE_FAILED", Msg: fmt.Sprintf("write easytier meta: %v", err)}
 	}
 
 	m.stopProcessLocked(m.cfg.StopGraceTimeout)
+	m.logs.SetNamedSecrets("easytier", spec.NetworkSecret)
 
 	m.mu.Lock()
 	m.enabled = true
 	m.networkName = spec.NetworkName
+	m.activeSecret = spec.NetworkSecret
 	m.hostname = spec.Hostname
 	m.devName = spec.DevName
 	m.rpcPort = spec.RPCPort
@@ -660,24 +698,31 @@ func (m *EasyTierManager) Apply(ctx context.Context, spec EasyTierApplySpec) (Ea
 }
 
 // Stop disables EasyTier, stops any running process, and removes the secret-bearing TOML file.
-func (m *EasyTierManager) Stop(ctx context.Context) EasyTierStatusSnapshot {
+func (m *EasyTierManager) Stop(ctx context.Context) (EasyTierStatusSnapshot, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
-	m.stopLocked(m.cfg.StopGraceTimeout, true, EasyTierApplySpec{
+	if err := m.stopLocked(m.cfg.StopGraceTimeout, true, EasyTierApplySpec{
 		Hostname: m.currentHostname(),
 		DevName:  m.currentDevName(),
 		RPCPort:  m.currentRPCPort(),
-	})
-	return m.statusUnlocked(ctx, false)
+	}); err != nil {
+		return EasyTierStatusSnapshot{}, err
+	}
+	return m.statusUnlocked(ctx, false), nil
 }
 
-// Shutdown gracefully terminates easytier-core on gateway exit while keeping persisted config intact.
-func (m *EasyTierManager) Shutdown(ctx context.Context) {
+// BeginShutdown cancels EasyTier lifecycle and prevents any further auto-starts or applies.
+func (m *EasyTierManager) BeginShutdown() {
 	m.cancel()
 	m.mu.Lock()
 	m.shuttingDown = true
 	m.cancelRestartLocked()
 	m.mu.Unlock()
+}
+
+// Shutdown gracefully terminates easytier-core on gateway exit while keeping persisted config intact.
+func (m *EasyTierManager) Shutdown(ctx context.Context) {
+	m.BeginShutdown()
 
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -690,19 +735,23 @@ func (m *EasyTierManager) Shutdown(ctx context.Context) {
 	m.stopProcessLocked(grace)
 }
 
-func (m *EasyTierManager) stopLocked(grace time.Duration, removeConfig bool, spec EasyTierApplySpec) {
+func (m *EasyTierManager) stopLocked(grace time.Duration, removeConfig bool, spec EasyTierApplySpec) error {
 	m.mu.Lock()
 	m.enabled = false
 	m.cancelRestartLocked()
 	m.mu.Unlock()
 
 	m.stopProcessLocked(grace)
-	m.logs.SetNamedSecrets("easytier")
 
 	if removeConfig {
 		if cfgPath := m.cfg.EasyTierConfigPath(); cfgPath != "" {
-			_ = os.Remove(cfgPath)
+			if err := os.Remove(cfgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				msg := m.logs.Redact(fmt.Sprintf("remove easytier config: %v", err))
+				m.setError("ET_CLEANUP_FAILED", msg)
+				return &EasyTierError{Status: 500, Code: "ET_CLEANUP_FAILED", Msg: msg}
+			}
 		}
+		m.logs.SetNamedSecrets("easytier")
 		now := time.Now().UTC().Format(time.RFC3339)
 		if metaPath := m.cfg.EasyTierMetaPath(); metaPath != "" {
 			meta := easyTierPersistedMeta{
@@ -719,11 +768,18 @@ func (m *EasyTierManager) stopLocked(grace time.Duration, removeConfig bool, spe
 			}
 		}
 		m.mu.Lock()
+		m.activeSecret = ""
 		m.updatedAt = now
 		m.lastError = ""
 		m.lastErrorCode = ""
 		m.mu.Unlock()
+	} else {
+		m.logs.SetNamedSecrets("easytier")
+		m.mu.Lock()
+		m.activeSecret = ""
+		m.mu.Unlock()
 	}
+	return nil
 }
 
 func (m *EasyTierManager) spawnLocked(binPath, cfgPath string) (chan struct{}, error) {
@@ -750,9 +806,11 @@ func (m *EasyTierManager) spawnLocked(binPath, cfgPath string) (chan struct{}, e
 		return nil, fmt.Errorf("start easytier-core: %w", err)
 	}
 	doneCh := make(chan struct{})
+	outputDone := make(chan struct{})
 	pid := cmd.Process.Pid
 	m.cmd = cmd
 	m.doneCh = doneCh
+	m.outputDone = outputDone
 	m.pid = pid
 	m.running = true
 	m.startedAt = time.Now()
@@ -761,8 +819,11 @@ func (m *EasyTierManager) spawnLocked(binPath, cfgPath string) (chan struct{}, e
 	m.mu.Unlock()
 
 	m.logs.Append("agent", "info", fmt.Sprintf("started easytier-core (pid=%d, config=%s)", pid, cfgPath))
-	go m.streamOutput(stdout, "info", false)
-	go m.streamOutput(stderr, "warn", true)
+	var outputWg sync.WaitGroup
+	outputWg.Add(2)
+	go func() { defer outputWg.Done(); m.streamOutput(stdout, "info", false) }()
+	go func() { defer outputWg.Done(); m.streamOutput(stderr, "warn", true) }()
+	go func() { outputWg.Wait(); close(outputDone) }()
 	go m.watchChild(cmd, doneCh, pid, generation)
 	return doneCh, nil
 }
@@ -870,6 +931,7 @@ func (m *EasyTierManager) stopProcessLocked(grace time.Duration) {
 	m.mu.Lock()
 	cmd := m.cmd
 	doneCh := m.doneCh
+	outputDone := m.outputDone
 	running := m.running
 	pid := m.pid
 	m.cancelRestartLocked()
@@ -886,11 +948,18 @@ func (m *EasyTierManager) stopProcessLocked(grace time.Duration) {
 	defer timer.Stop()
 	select {
 	case <-doneCh:
-		return
 	case <-timer.C:
 		m.logs.Append("agent", "warn", fmt.Sprintf("easytier-core (pid=%d) did not exit within %s; sending SIGKILL", pid, grace))
 		_ = cmd.Process.Kill()
 		<-doneCh
+	}
+	if outputDone != nil {
+		drainTimer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-outputDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+		}
 	}
 }
 

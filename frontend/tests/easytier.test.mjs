@@ -89,6 +89,10 @@ test("getEasyTierBadge reflects driver, binary, tun, running, and error states",
     getEasyTierBadge({ ...base, enabled: true, status: { ...base.status, running: false } }),
     { label: "异常 / 未运行", tone: "critical" }
   );
+  assert.deepEqual(
+    getEasyTierBadge({ ...base, enabled: false, status: { ...base.status, running: false, last_error: "start failed" } }),
+    { label: "异常 / 未运行", tone: "critical" }
+  );
 });
 
 test("compose mount snippet includes /dev/net/tun and easytier-core", () => {

@@ -116,3 +116,22 @@ func TestLogsSSEStreaming(t *testing.T) {
 		t.Fatalf("SSE stream incomplete: gotHistory=%v gotLive=%v", gotHistory, gotLive)
 	}
 }
+
+func TestLogBufferNamedSecretsAppendAndLongestFirst(t *testing.T) {
+	buf := NewLogBuffer(20, "secret")
+	buf.SetNamedSecrets("easytier", "my-secret-value-long")
+
+	// Append must redact namedSecrets, and longest-first ordering must prevent partial leaks.
+	buf.Append("easytier", "warn", "boot failed with my-secret-value-long and secret")
+	entries := buf.Query("easytier", "", 10)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	msg := entries[0].Message
+	if strings.Contains(msg, "my-secret-value-long") || strings.Contains(msg, "value-long") || strings.Contains(msg, "secret") {
+		t.Fatalf("named secret partially or fully leaked via Append: %q", msg)
+	}
+	if redacted := buf.Redact("prefix my-secret-value-long suffix"); strings.Contains(redacted, "value-long") || strings.Contains(redacted, "my-") && strings.Contains(redacted, "***-value") {
+		t.Fatalf("longest-first redaction failed: %q", redacted)
+	}
+}

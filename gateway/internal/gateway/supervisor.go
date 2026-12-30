@@ -554,6 +554,9 @@ func (s *Supervisor) BeginShutdown() {
 	s.stopped = true
 	s.cancelRestartLocked()
 	s.mu.Unlock()
+	if s.easytier != nil {
+		s.easytier.BeginShutdown()
+	}
 }
 
 func (s *Supervisor) Shutdown(ctx context.Context) {

@@ -219,7 +219,24 @@ func (s *Server) handleEasyTierStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	snap := s.supervisor.easytier.Stop(r.Context())
+	snap, err := s.supervisor.easytier.Stop(r.Context())
+	if err != nil {
+		var etErr *EasyTierError
+		if errors.As(err, &etErr) {
+			writeJSON(w, etErr.Status, map[string]any{
+				"ok":         false,
+				"error_code": etErr.Code,
+				"error":      etErr.Msg,
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":         false,
+			"error_code": "ET_STOP_FAILED",
+			"error":      s.logs.Redact(err.Error()),
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"stopped": true,

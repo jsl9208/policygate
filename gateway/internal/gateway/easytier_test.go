@@ -59,7 +59,7 @@ func TestValidateEasyTierSpecAndRenderTOML(t *testing.T) {
 		t.Fatalf("extractSecretFromTOML got %q, want %q", extracted, spec.NetworkSecret)
 	}
 
-	// Reject /0 default route in proxy_networks, invalid schemes, and bad ports.
+	// Reject /0 default route in proxy_networks, invalid schemes, short secrets, blank IPv4 with DHCP disabled, and bad ports.
 	for _, tc := range []struct {
 		name   string
 		mutate func(*EasyTierApplySpec)
@@ -69,6 +69,8 @@ func TestValidateEasyTierSpecAndRenderTOML(t *testing.T) {
 		{"bad_rpc_port", func(s *EasyTierApplySpec) { s.RPCPort = 80 }},
 		{"bad_dev_name", func(s *EasyTierApplySpec) { s.DevName = "et0;rm -rf /" }},
 		{"empty_network_enabled", func(s *EasyTierApplySpec) { s.NetworkName = "" }},
+		{"short_network_secret", func(s *EasyTierApplySpec) { s.NetworkSecret = "abc" }},
+		{"dhcp_disabled_blank_ipv4", func(s *EasyTierApplySpec) { s.DHCP = false; s.IPv4 = "" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cp := spec
@@ -77,6 +79,15 @@ func TestValidateEasyTierSpecAndRenderTOML(t *testing.T) {
 				t.Fatalf("expected %s to fail validation", tc.name)
 			}
 		})
+	}
+
+	// Renderer must preserve explicit dhcp=false rather than silently switching to dhcp=true.
+	noDHCP := spec
+	noDHCP.DHCP = false
+	noDHCP.IPv4 = ""
+	renderedNoDHCP := renderEasyTierTOML(noDHCP)
+	if !strings.Contains(renderedNoDHCP, "dhcp = false\n") || strings.Contains(renderedNoDHCP, "dhcp = true") {
+		t.Fatalf("renderer must preserve dhcp = false, got:\n%s", renderedNoDHCP)
 	}
 }
 
@@ -212,12 +223,119 @@ exit 1
 	}
 
 	// Stop removes secret-bearing TOML file.
-	stopped := mgr2.Stop(context.Background())
+	stopped, err := mgr2.Stop(context.Background())
+	if err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
 	if stopped.Running || stopped.Enabled {
 		t.Fatalf("expected stopped snapshot, got %+v", stopped)
 	}
 	if _, err := os.Stat(cfg.EasyTierConfigPath()); !os.IsNotExist(err) {
 		t.Fatalf("expected Stop to remove .easytier.toml, err=%v", err)
+	}
+}
+
+func TestEasyTierSecretRotationMetaRollbackCleanupAndShutdownRace(t *testing.T) {
+	dir := t.TempDir()
+	fakeCore := filepath.Join(dir, "easytier-core")
+	coreScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "easytier-core 2.6.0"
+  exit 0
+fi
+trap 'echo "shutdown-bye old-secret-alpha-99" >&2; exit 0' TERM INT
+while true; do
+  sleep 1
+done
+`
+	if err := os.WriteFile(fakeCore, []byte(coreScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := NewLogBuffer(200)
+	cfg := Config{
+		ConfigPath:       filepath.Join(dir, "config.json"),
+		EasyTierBin:      fakeCore,
+		StopGraceTimeout: 2 * time.Second,
+	}
+	mgr := NewEasyTierManager(cfg, logs)
+	mgr.tunProbeFn = func() bool { return true }
+	mgr.stabilityWait = 80 * time.Millisecond
+
+	spec1 := EasyTierApplySpec{
+		Enabled:       true,
+		NetworkName:   "mesh-a",
+		NetworkSecret: "old-secret-alpha-99",
+		DHCP:          true,
+		RPCPort:       15888,
+	}
+	if _, err := mgr.Apply(context.Background(), spec1); err != nil {
+		t.Fatalf("initial Apply failed: %v", err)
+	}
+
+	// Rotate to a new secret: old child logs old secret on SIGTERM; it must remain redacted.
+	spec2 := spec1
+	spec2.NetworkSecret = "new-secret-beta-88"
+	if _, err := mgr.Apply(context.Background(), spec2); err != nil {
+		t.Fatalf("rotation Apply failed: %v", err)
+	}
+	for _, entry := range logs.Query("all", "", 200) {
+		if strings.Contains(entry.Message, "old-secret-alpha-99") {
+			t.Fatalf("old secret leaked during shutdown rotation: %q", entry.Message)
+		}
+	}
+
+	// Metadata write failure must roll back .easytier.toml to previous content.
+	prevTOML, err := os.ReadFile(cfg.EasyTierConfigPath())
+	if err != nil {
+		t.Fatalf("read prev toml: %v", err)
+	}
+	if err := os.Remove(cfg.EasyTierMetaPath()); err != nil {
+		t.Fatalf("remove meta: %v", err)
+	}
+	if err := os.Mkdir(cfg.EasyTierMetaPath(), 0o700); err != nil {
+		t.Fatalf("block meta path with dir: %v", err)
+	}
+	spec3 := spec2
+	spec3.NetworkName = "mesh-rollback"
+	spec3.NetworkSecret = "rollback-secret-77"
+	if _, err := mgr.Apply(context.Background(), spec3); err == nil {
+		t.Fatalf("expected ET_WRITE_FAILED when meta path is blocked")
+	}
+	afterTOML, err := os.ReadFile(cfg.EasyTierConfigPath())
+	if err != nil {
+		t.Fatalf("read rolled back toml: %v", err)
+	}
+	if string(afterTOML) != string(prevTOML) {
+		t.Fatalf("expected .easytier.toml rollback on meta write failure")
+	}
+	_ = os.Remove(cfg.EasyTierMetaPath())
+
+	// Supervisor.BeginShutdown must block StartIfEnabled on EasyTier.
+	mgr.Shutdown(context.Background())
+	sup := NewSupervisor(cfg, logs, NewDataplaneHook("", logs))
+	sup.easytier.tunProbeFn = func() bool { return true }
+	sup.easytier.Initialize()
+	sup.BeginShutdown()
+	sup.easytier.StartIfEnabled()
+	if st := sup.easytier.Status(context.Background(), false); st.Running {
+		t.Fatalf("expected BeginShutdown to prevent StartIfEnabled launch")
+	}
+
+	// Stop must surface ET_CLEANUP_FAILED when removing .easytier.toml fails.
+	dir2 := t.TempDir()
+	cfg2 := Config{ConfigPath: filepath.Join(dir2, "config.json"), StopGraceTimeout: time.Second}
+	if err := os.MkdirAll(filepath.Join(cfg2.EasyTierConfigPath(), "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr3 := NewEasyTierManager(cfg2, NewLogBuffer(50))
+	if _, err := mgr3.Stop(context.Background()); err == nil {
+		t.Fatalf("expected ET_CLEANUP_FAILED when .easytier.toml removal fails")
+	} else {
+		var etErr *EasyTierError
+		if !errors.As(err, &etErr) || etErr.Code != "ET_CLEANUP_FAILED" {
+			t.Fatalf("expected ET_CLEANUP_FAILED, got %v", err)
+		}
 	}
 }
 

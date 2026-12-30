@@ -27,7 +27,9 @@ func TestEasyTierValidation(t *testing.T) {
 
 	for _, raw := range []string{
 		`{"enabled":true,"network_name":""}`,
+		`{"enabled":true,"network_name":"home","dhcp":false,"ipv4":""}`,
 		`{"network_name":"bad name"}`,
+		`{"network_secret":"abc"}`,
 		`{"network_secret":"line1\nline2"}`,
 		`{"hostname":"-bad"}`,
 		`{"dev_name":"1bad"}`,

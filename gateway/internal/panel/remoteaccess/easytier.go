@@ -5,17 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
-	"strings"
-	"unicode"
 
+	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
 	"policygate/gateway/internal/panel/store"
@@ -23,26 +17,7 @@ import (
 
 const etPath = "remote-access/easytier.json"
 
-var etDevNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,14}$`)
-
-type EasyTier struct {
-	Enabled        bool     `json:"enabled"`
-	NetworkName    string   `json:"network_name"`
-	NetworkSecret  string   `json:"network_secret,omitempty"`
-	Hostname       string   `json:"hostname"`
-	DHCP           bool     `json:"dhcp"`
-	IPv4           string   `json:"ipv4"`
-	Peers          []string `json:"peers"`
-	ProxyNetworks  []string `json:"proxy_networks"`
-	DevName        string   `json:"dev_name"`
-	Listeners      []string `json:"listeners"`
-	EnableExitNode bool     `json:"enable_exit_node"`
-	DisableP2P     bool     `json:"disable_p2p"`
-	LatencyFirst   bool     `json:"latency_first"`
-	UseSmoltcp     bool     `json:"use_smoltcp"`
-	MultiThread    bool     `json:"multi_thread"`
-	RPCPort        int      `json:"rpc_port"`
-}
+type EasyTier gateway.EasyTierApplySpec
 
 func defaultEasyTier() EasyTier {
 	return EasyTier{
@@ -58,167 +33,7 @@ func defaultEasyTier() EasyTier {
 }
 
 func (c *EasyTier) validate() error {
-	c.NetworkName = strings.TrimSpace(c.NetworkName)
-	c.Hostname = strings.TrimSpace(c.Hostname)
-	if c.Hostname == "" {
-		c.Hostname = "policygate-gateway"
-	}
-	c.DevName = strings.TrimSpace(c.DevName)
-	if c.DevName == "" {
-		c.DevName = "et0"
-	}
-	if c.RPCPort == 0 {
-		c.RPCPort = 15888
-	}
-	c.IPv4 = strings.TrimSpace(c.IPv4)
-	if c.Peers == nil {
-		c.Peers = []string{}
-	}
-	if c.ProxyNetworks == nil {
-		c.ProxyNetworks = []string{}
-	}
-	if c.Listeners == nil {
-		c.Listeners = []string{}
-	}
-
-	if !hostnamePattern.MatchString(c.Hostname) {
-		return errors.New("主机名仅支持字母、数字和短横线，最长 63 个字符")
-	}
-	if !etDevNamePattern.MatchString(c.DevName) {
-		return errors.New("网卡名需以字母开头，仅支持字母、数字、下划线和短横线，最长 15 个字符")
-	}
-	if c.RPCPort < 1024 || c.RPCPort > 65535 {
-		return errors.New("本地 RPC 端口范围应为 1024–65535")
-	}
-	if etHasControlOrSpace(c.NetworkName) || len(c.NetworkName) > 64 {
-		return errors.New("组网名称不可包含空格或控制字符，最长 64 个字符")
-	}
-	if c.Enabled && c.NetworkName == "" {
-		return errors.New("启用 EasyTier 时必须填写组网名称")
-	}
-	if len(c.NetworkSecret) > 256 || etHasControl(c.NetworkSecret) {
-		return errors.New("组网密钥格式无效（不可包含换行或控制字符，最长 256 字符）")
-	}
-
-	if c.DHCP {
-		c.IPv4 = ""
-	} else if c.IPv4 != "" {
-		norm, err := normalizePanelEasyTierIPv4(c.IPv4)
-		if err != nil {
-			return err
-		}
-		c.IPv4 = norm
-	}
-
-	if len(c.Peers) > 32 {
-		return errors.New("对端/中继节点最多配置 32 条")
-	}
-	peers := make([]string, 0, len(c.Peers))
-	for _, raw := range c.Peers {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		if err := validatePanelEasyTierURI(s, "对端/中继"); err != nil {
-			return err
-		}
-		peers = append(peers, s)
-	}
-	c.Peers = peers
-
-	if len(c.ProxyNetworks) > 64 {
-		return errors.New("公布网段最多配置 64 条")
-	}
-	cidrs := make([]string, 0, len(c.ProxyNetworks))
-	for _, raw := range c.ProxyNetworks {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		p, err := netip.ParsePrefix(s)
-		if err != nil || p.Bits() == 0 || p.Addr().Is4In6() {
-			return errors.New("请输入有效的公布网段 CIDR，默认路由请使用出口节点开关")
-		}
-		cidrs = append(cidrs, p.Masked().String())
-	}
-	c.ProxyNetworks = cidrs
-
-	if len(c.Listeners) > 16 {
-		return errors.New("本地监听地址最多配置 16 条")
-	}
-	listeners := make([]string, 0, len(c.Listeners))
-	for _, raw := range c.Listeners {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		if err := validatePanelEasyTierURI(s, "本地监听"); err != nil {
-			return err
-		}
-		listeners = append(listeners, s)
-	}
-	c.Listeners = listeners
-	return nil
-}
-
-func normalizePanelEasyTierIPv4(raw string) (string, error) {
-	if strings.Contains(raw, "/") {
-		p, err := netip.ParsePrefix(raw)
-		if err != nil || !p.Addr().Is4() || p.Addr().IsUnspecified() || p.Bits() == 0 || p.Bits() > 32 {
-			return "", errors.New("虚拟 IPv4 格式无效，例如 10.0.0.1/24")
-		}
-		return p.String(), nil
-	}
-	addr, err := netip.ParseAddr(raw)
-	if err != nil || !addr.Is4() || addr.IsUnspecified() {
-		return "", errors.New("虚拟 IPv4 格式无效，例如 10.0.0.1/24")
-	}
-	return addr.String() + "/24", nil
-}
-
-func validatePanelEasyTierURI(raw, label string) error {
-	if len(raw) > 256 || etHasControlOrSpace(raw) {
-		return errors.New(label + " URI 格式无效")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New(label + " URI 格式无效")
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "tcp", "udp", "wg", "ws", "wss", "quic":
-	default:
-		return errors.New(label + "仅支持 tcp / udp / wg / ws / wss / quic 协议")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
-		return errors.New(label + " URI 不可包含用户名、查询参数或锚点")
-	}
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil || host == "" {
-		return errors.New(label + " URI 必须包含主机名与端口，例如 tcp://public.easytier.top:11010")
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New(label + " URI 端口范围无效")
-	}
-	return nil
-}
-
-func etHasControl(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
-func etHasControlOrSpace(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return true
-		}
-	}
-	return false
+	return gateway.ValidateEasyTierSpec((*gateway.EasyTierApplySpec)(c))
 }
 
 func ParseEasyTier(raw []byte) (EasyTier, error) {
@@ -426,4 +241,32 @@ func (a *Service) buildEasyTierSyncView(ctx context.Context, c EasyTier, snapsho
 		out["status"] = gw
 	}
 	return out
+}
+
+// SyncEasyTier pushes the persisted EasyTier config (apply or stop) to gateway-ctl.
+// Called after backup restore so the running EasyTier process matches restored disk state.
+func (a *Service) SyncEasyTier(ctx context.Context) error {
+	udsOK, _, _ := a.easyTierDriverSupport()
+	if !udsOK {
+		return nil
+	}
+	a.Remote.RLock()
+	c, err := LoadEasyTier(a.SecretsDir)
+	a.Remote.RUnlock()
+	if err != nil {
+		return err
+	}
+	var res M
+	if c.Enabled {
+		res, err = a.call(ctx, "POST", "/v1/easytier/apply", c.applyBody())
+	} else {
+		res, err = a.call(ctx, "POST", "/v1/easytier/stop", M{})
+	}
+	if err != nil {
+		if msg := str(res, "error"); msg != "" {
+			return errors.New(msg)
+		}
+		return err
+	}
+	return nil
 }

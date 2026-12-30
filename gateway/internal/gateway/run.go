@@ -275,7 +275,7 @@ func (s *Supervisor) startGateway() error {
 		s.Shutdown(ctx)
 		return err
 	}
-	if s.easytier != nil {
+	if s.easytier != nil && s.lifecycle.Err() == nil && !s.IsShuttingDown() {
 		s.easytier.StartIfEnabled()
 	}
 	return nil

@@ -116,7 +116,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			if !strings.HasPrefix(path, "/api/auth/") {
-				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || strings.HasPrefix(path, "/api/system/update") || path == "/api/remote-access/tailscale"
+				adminOnly := strings.HasPrefix(path, "/api/devices/") || strings.HasPrefix(path, "/api/backup/") || strings.HasPrefix(path, "/api/system/update") || path == "/api/remote-access/tailscale" || path == "/api/remote-access/easytier" || path == "/api/remote-access/easytier/sync"
 				if !a.authenticated(w, r) || adminOnly && a.Config.AdminToken == "" {
 					unauthorized(w)
 					return

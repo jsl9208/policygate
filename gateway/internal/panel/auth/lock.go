@@ -25,18 +25,22 @@ func Locked(root string) bool {
 		Enabled bool
 		AuthKey string `json:"auth_key"`
 	}
+	var et struct {
+		Enabled       bool
+		NetworkSecret string `json:"network_secret"`
+	}
 	var intent struct{ Status string }
 	var dns struct {
 		Provider    string
 		Credentials map[string]string
 	}
-	for name, out := range map[string]any{"tailscale": &ts, "active": &active, "draft": &draft, "intent": &intent, "dns_credentials": &dns} {
+	for name, out := range map[string]any{"tailscale": &ts, "easytier": &et, "active": &active, "draft": &draft, "intent": &intent, "dns_credentials": &dns} {
 		err := store.ReadJSON(root, "remote-access/"+name+".json", &out)
 		if out == nil || err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return true
 		}
 	}
-	if ts.Enabled || ts.AuthKey != "" || active.Enabled || active.Config.Enabled || active.Migrated || active.EverEnabled || active.EmergencyDisabled || draft.Enabled {
+	if ts.Enabled || ts.AuthKey != "" || et.Enabled || et.NetworkSecret != "" || active.Enabled || active.Config.Enabled || active.Migrated || active.EverEnabled || active.EmergencyDisabled || draft.Enabled {
 		return true
 	}
 	switch intent.Status {

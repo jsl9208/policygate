@@ -34,23 +34,43 @@ export function EasyTierCard({ onSaved }: Props) {
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
-  const populate = useCallback((view: EasyTierView, keepDraftText = false) => {
-    setConfig(view);
-    if (!keepDraftText) {
-      setPeersText((view.peers || []).join("\n"));
-      setProxyNetworksText((view.proxy_networks || []).join(", "));
-      setListenersText((view.listeners || []).join(", "));
-      setClearSecret(false);
-      setSecret("");
+  const populate = useCallback((view: EasyTierView, keepDraft = false) => {
+    if (keepDraft) {
+      setConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              driver: view.driver,
+              uds_supported: view.uds_supported,
+              unsupported_reason: view.unsupported_reason,
+              suggested_route: view.suggested_route,
+              has_network_secret: view.has_network_secret,
+              network_secret_preview: view.network_secret_preview,
+              gateway_error: view.gateway_error,
+              sync_ok: view.sync_ok,
+              sync_error: view.sync_error,
+              sync_error_code: view.sync_error_code,
+              status: view.status,
+            }
+          : view,
+      );
+      return;
     }
+    setConfig(view);
+    setPeersText((view.peers || []).join("\n"));
+    setProxyNetworksText((view.proxy_networks || []).join(", "));
+    setListenersText((view.listeners || []).join(", "));
+    setClearSecret(false);
+    setSecret("");
   }, []);
 
-  const refresh = useCallback(async (keepDraftText = false) => {
+  const refresh = useCallback(async (keepDraft = false) => {
     setRefreshing(true);
     setError("");
     try {
       const view = await api.getEasyTier(true);
-      populate(view, keepDraftText);
+      populate(view, keepDraft);
+      setSyncWarning("");
     } catch {
       setError("无法读取 EasyTier 配置，请刷新设置");
     } finally {
@@ -150,6 +170,20 @@ export function EasyTierCard({ onSaved }: Props) {
         <ChevronDown size={15} className="group-open:rotate-180" />
       </summary>
 
+      {!config && error && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl p-3 bg-[var(--surface-2)]">
+          <span role="alert" className="text-[var(--critical-ink)]">{error}</span>
+          <button
+            type="button"
+            className="pp-btn !py-1 !px-2 text-[11px]"
+            disabled={refreshing}
+            onClick={() => void refresh(false)}
+          >
+            <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} /> 重试加载
+          </button>
+        </div>
+      )}
+
       {config && (
         <fieldset disabled={saving} className="space-y-4 min-w-0 mt-4">
           <div className="flex gap-2 items-center justify-between rounded-xl p-3 bg-[var(--surface-2)]">
@@ -174,8 +208,20 @@ export function EasyTierCard({ onSaved }: Props) {
               {config.unsupported_reason || "当前网关驱动不支持托管 EasyTier（需原生网关 + 本地 UDS）。"}
             </p>
           )}
-          {config.uds_supported && config.gateway_error && (
-            <p className="text-[var(--critical-ink)]">{config.gateway_error}</p>
+          {config.uds_supported && (!st || config.gateway_error) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl p-3 bg-[var(--surface-2)]">
+              <span role="alert" className="text-[var(--critical-ink)]">
+                {config.gateway_error || "暂未获取到网关 EasyTier 状态"}
+              </span>
+              <button
+                type="button"
+                className="pp-btn !py-1 !px-2 text-[11px]"
+                disabled={refreshing}
+                onClick={() => void refresh(true)}
+              >
+                <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} /> 重试连接
+              </button>
+            </div>
           )}
 
           {envMissing && st && (
