@@ -45,6 +45,8 @@ type Config struct {
 	SecretsDir             string
 	CertSourceDir          string
 	SingBoxBin             string
+	EasyTierBin            string
+	EasyTierCLIBin         string
 	DataplaneScript        string
 	NetworkMode            string
 	ProxyEngine            string
@@ -139,6 +141,8 @@ func LoadConfig() Config {
 		SecretsDir:             strings.TrimSpace(os.Getenv("SECRETS_DIR")),
 		CertSourceDir:          envOrDefault("GATEWAY_CERT_SOURCE_DIR", defaultCertSourceDir),
 		SingBoxBin:             envOrDefault("SINGBOX_BIN", defaultSingBoxBin),
+		EasyTierBin:            strings.TrimSpace(os.Getenv("GATEWAY_EASYTIER_BIN")),
+		EasyTierCLIBin:         strings.TrimSpace(os.Getenv("GATEWAY_EASYTIER_CLI_BIN")),
 		DataplaneScript:        envOrDefault("GATEWAY_DATAPLANE_SCRIPT", defaultDataplaneScript),
 		NetworkMode:            strings.ToLower(envOrDefault("GATEWAY_NETWORK_MODE", defaultNetworkMode)),
 		ProxyEngine:            strings.ToLower(envOrDefault("GATEWAY_PROXY_ENGINE", defaultProxyEngine)),
@@ -239,6 +243,22 @@ func (c Config) FallbackSpecLKGPath() string {
 		return ""
 	}
 	return p + ".lkg"
+}
+
+// EasyTierConfigPath returns the private 0600 TOML configuration path for easytier-core.
+func (c Config) EasyTierConfigPath() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".easytier.toml")
+}
+
+// EasyTierMetaPath returns the private metadata file tracking EasyTier desired state.
+func (c Config) EasyTierMetaPath() string {
+	if strings.TrimSpace(c.ConfigPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.ConfigPath), ".easytier_meta.json")
 }
 
 // PrivateTempRoot returns a private 0700 directory for temporary config checks instead of system /tmp.

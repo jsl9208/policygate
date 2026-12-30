@@ -78,7 +78,7 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 	for _, v := range extra {
 		visit("", v)
 	}
-	for _, name := range []string{"session_state.json", "tokens.json", "nodes.json", "subscriptions.json", "notifications.json", "runtime_settings.json", "home-wg.json", "vps_monitors.json", "singbox-overlay.json", "singbox-momo-overlay.json", "client-overlay.json", "remote-access/tailscale.json", "remote-access/draft.json", "remote-access/active.json", "remote-access/dns_credentials.json", "remote-access/credentials.json", "remote-access/tokens.json", "remote-access/revocations.json"} {
+	for _, name := range []string{"session_state.json", "tokens.json", "nodes.json", "subscriptions.json", "notifications.json", "runtime_settings.json", "home-wg.json", "vps_monitors.json", "singbox-overlay.json", "singbox-momo-overlay.json", "client-overlay.json", "remote-access/tailscale.json", "remote-access/easytier.json", "remote-access/draft.json", "remote-access/active.json", "remote-access/dns_credentials.json", "remote-access/credentials.json", "remote-access/tokens.json", "remote-access/revocations.json"} {
 		var obj any
 		if store.ReadJSON(s.SecretsDir, name, &obj) == nil {
 			if name == "subscriptions.json" {

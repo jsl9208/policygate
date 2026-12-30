@@ -29,6 +29,7 @@ type LogBuffer struct {
 	head         int
 	count        int
 	secrets      []string
+	namedSecrets map[string][]string
 	nextSub      int
 	subs         map[int]chan LogEntry
 	fixedSecrets int
@@ -57,6 +58,7 @@ func NewLogBuffer(capacity int, secrets ...string) *LogBuffer {
 		cap:          capacity,
 		entries:      make([]LogEntry, capacity),
 		secrets:      cleanSecrets,
+		namedSecrets: make(map[string][]string),
 		fixedSecrets: len(cleanSecrets),
 		subs:         make(map[int]chan LogEntry),
 	}
@@ -75,10 +77,38 @@ func (b *LogBuffer) rotateSecrets(active, previous string, extra ...string) {
 	b.secrets = next
 }
 
+// SetNamedSecrets registers or clears scoped secrets that persist independently of sing-box reloads.
+func (b *LogBuffer) SetNamedSecrets(scope string, secrets ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.namedSecrets == nil {
+		b.namedSecrets = make(map[string][]string)
+	}
+	clean := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	if len(clean) == 0 {
+		delete(b.namedSecrets, scope)
+		return
+	}
+	b.namedSecrets[scope] = clean
+}
+
+func (b *LogBuffer) allSecretsLocked() []string {
+	out := append([]string(nil), b.secrets...)
+	for _, list := range b.namedSecrets {
+		out = append(out, list...)
+	}
+	return out
+}
+
 // Redact removes ANSI codes and masks configured secrets plus generic Bearer/token patterns.
 func (b *LogBuffer) Redact(msg string) string {
 	b.mu.RLock()
-	secrets := append([]string(nil), b.secrets...)
+	secrets := b.allSecretsLocked()
 	b.mu.RUnlock()
 	return redactText(msg, secrets)
 }
@@ -87,7 +117,7 @@ func (b *LogBuffer) Redact(msg string) string {
 // two share a prefix, including credentials shared with the active child.
 func (b *LogBuffer) scopedRedactor(scoped []string) func(string) string {
 	b.mu.RLock()
-	scoped = append(scoped, b.secrets...)
+	scoped = append(scoped, b.allSecretsLocked()...)
 	b.mu.RUnlock()
 	sort.Slice(scoped, func(i, j int) bool { return len(scoped[i]) > len(scoped[j]) })
 	pairs := make([]string, 0, 2*len(scoped))

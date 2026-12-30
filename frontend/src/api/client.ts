@@ -363,6 +363,74 @@ export interface TailscaleView extends TailscaleConfig {
   suggested_route: string;
 }
 
+export interface EasyTierConfig {
+  enabled: boolean;
+  network_name: string;
+  hostname: string;
+  dhcp: boolean;
+  ipv4: string;
+  peers: string[];
+  proxy_networks: string[];
+  dev_name: string;
+  listeners: string[];
+  enable_exit_node: boolean;
+  disable_p2p: boolean;
+  latency_first: boolean;
+  use_smoltcp: boolean;
+  multi_thread: boolean;
+  rpc_port: number;
+}
+
+export interface EasyTierPeerSummary {
+  hostname: string;
+  ipv4: string;
+  cost: string;
+  latency_ms: string;
+  loss_rate: string;
+  tunnel_proto: string;
+  nat_type: string;
+  version: string;
+}
+
+export interface EasyTierStatus {
+  ok: boolean;
+  installed: boolean;
+  binary_path: string;
+  version: string;
+  cli_installed: boolean;
+  cli_path: string;
+  tun_available: boolean;
+  enabled: boolean;
+  running: boolean;
+  pid: number;
+  uptime_sec: number;
+  restarts: number;
+  network_name: string;
+  hostname: string;
+  dev_name: string;
+  rpc_port: number;
+  virtual_ip: string;
+  peers: EasyTierPeerSummary[];
+  peer_count: number;
+  last_error: string;
+  last_error_code: string;
+  updated_at: string;
+}
+
+export interface EasyTierView extends EasyTierConfig {
+  has_network_secret: boolean;
+  network_secret_preview: string;
+  suggested_route: string;
+  driver: string;
+  uds_supported: boolean;
+  unsupported_reason: string;
+  gateway_error?: string;
+  status: EasyTierStatus | null;
+  sync_ok?: boolean;
+  sync_error?: string;
+  sync_error_code?: string;
+}
+
 const snapshotPost = (body: string) => ({ method: "POST", headers: REMOTE_ACCESS_CSRF_HEADERS, body });
 
 export const api = {
@@ -370,6 +438,16 @@ export const api = {
   saveTailscale: (data: TailscaleConfig & { auth_key?: string; clear_auth_key: boolean }) =>
     req<TailscaleView>("/api/remote-access/tailscale", {
       method: "PUT", headers: REMOTE_ACCESS_CSRF_HEADERS, body: JSON.stringify(data),
+    }),
+  getEasyTier: (peers = true) =>
+    req<EasyTierView>(`/api/remote-access/easytier${peers ? "" : "?peers=0"}`),
+  saveEasyTier: (data: EasyTierConfig & { network_secret?: string; clear_network_secret: boolean }) =>
+    req<EasyTierView>("/api/remote-access/easytier", {
+      method: "PUT", headers: REMOTE_ACCESS_CSRF_HEADERS, body: JSON.stringify(data),
+    }),
+  syncEasyTier: () =>
+    req<EasyTierView>("/api/remote-access/easytier/sync", {
+      method: "POST", headers: REMOTE_ACCESS_CSRF_HEADERS, body: "{}",
     }),
   exportSnapshot: async (include_secrets: boolean) => {
     const res = await adminFetch("/api/backup/export", {

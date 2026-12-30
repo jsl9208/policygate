@@ -275,6 +275,9 @@ func (s *Supervisor) startGateway() error {
 		s.Shutdown(ctx)
 		return err
 	}
+	if s.easytier != nil {
+		s.easytier.StartIfEnabled()
+	}
 	return nil
 }
 

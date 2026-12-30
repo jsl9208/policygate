@@ -82,6 +82,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/remote-access/certs/stage-managed", s.handleRemoteAccessStageManagedCert)
 	s.mux.HandleFunc("/v1/remote-access/certs/install-managed", s.handleRemoteAccessInstallManagedCert)
 	s.mux.HandleFunc("/v1/remote-access/wan-probe", s.handleRemoteAccessWANProbe)
+	s.mux.HandleFunc("/v1/easytier/status", s.handleEasyTierStatus)
+	s.mux.HandleFunc("/v1/easytier/apply", s.handleEasyTierApply)
+	s.mux.HandleFunc("/v1/easytier/stop", s.handleEasyTierStop)
 	s.mux.HandleFunc("/v1/validate", s.handleValidate)
 	s.mux.HandleFunc("/v1/config/check", s.handleValidate)
 	s.mux.HandleFunc("/v1/apply", s.handleApply)
@@ -138,6 +141,90 @@ func (s *Server) handleRemoteAccessStatus(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.supervisor.RemoteAccessStatusSnapshot())
+}
+
+func (s *Server) handleEasyTierStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "ET_UDS_ONLY",
+			"error":      "easytier status requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	queryPeers := r.URL.Query().Get("peers") != "0"
+	writeJSON(w, http.StatusOK, s.supervisor.easytier.Status(r.Context(), queryPeers))
+}
+
+func (s *Server) handleEasyTierApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "ET_UDS_ONLY",
+			"error":      "easytier apply requires local Unix domain socket transport",
+		})
+		return
+	}
+	var req EasyTierApplySpec
+	if err := s.decodeStrictBoundedJSONBody(w, r, &req, 64*1024); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	snap, err := s.supervisor.easytier.Apply(r.Context(), req)
+	if err != nil {
+		var etErr *EasyTierError
+		if errors.As(err, &etErr) {
+			writeJSON(w, etErr.Status, map[string]any{
+				"ok":         false,
+				"error_code": etErr.Code,
+				"error":      etErr.Msg,
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":         false,
+			"error_code": "ET_APPLY_FAILED",
+			"error":      s.logs.Redact(err.Error()),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"applied": true,
+		"status":  snap,
+	})
+}
+
+func (s *Server) handleEasyTierStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if transportKindFromContext(r.Context()) != transportUDS {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":         false,
+			"error_code": "ET_UDS_ONLY",
+			"error":      "easytier stop requires local Unix domain socket transport",
+		})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	snap := s.supervisor.easytier.Stop(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"stopped": true,
+		"status":  snap,
+	})
 }
 
 func (s *Server) decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {

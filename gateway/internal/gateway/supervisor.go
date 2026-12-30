@@ -103,6 +103,7 @@ type Supervisor struct {
 	versionInfo               SingBoxVersionInfo
 	certManager               *CertManager
 	fallback                  *FallbackController
+	easytier                  *EasyTierManager
 	lkgMetaWriteFn            func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
 	dataplaneWatchStarted     bool
 	watchWg                   sync.WaitGroup
@@ -123,6 +124,7 @@ func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Super
 	}
 	sup.certManager = NewCertManager(sup)
 	sup.fallback = NewFallbackController(logs)
+	sup.easytier = NewEasyTierManager(cfg, logs)
 	return sup
 }
 
@@ -132,6 +134,9 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 
 	if err := os.MkdirAll(filepath.Dir(s.cfg.ConfigPath), 0o750); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
+	}
+	if s.easytier != nil {
+		s.easytier.Initialize()
 	}
 
 	// Reconcile any interrupted certificate/config apply transaction BEFORE opening ConfigPath.
@@ -555,6 +560,9 @@ func (s *Supervisor) Shutdown(ctx context.Context) {
 	s.BeginShutdown()
 	if s.fallback != nil {
 		s.fallback.Stop()
+	}
+	if s.easytier != nil {
+		s.easytier.Shutdown(ctx)
 	}
 	if s.certManager != nil {
 		s.certManager.WaitWatcherStopped()

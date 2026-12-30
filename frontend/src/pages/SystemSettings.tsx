@@ -37,6 +37,7 @@ import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { TailscaleCard } from "../components/TailscaleCard";
+import { EasyTierCard } from "../components/EasyTierCard";
 import { BackupRestoreCard } from "../components/BackupRestoreCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { SystemUpdateDrawer } from "../components/SystemUpdateDrawer";
@@ -2338,6 +2339,7 @@ export function SystemSettings({
 
       {/* ==================== Top-Level Card: Managed Remote Access ==================== */}
       {admin && <TailscaleCard key={`tailscale-${raRefreshSignal}`} kernel={kernelCaps} onSaved={onSettingsChanged} onGoPublish={onGoPublish} />}
+      {admin && <EasyTierCard key={`easytier-${raRefreshSignal}`} onSaved={onSettingsChanged} />}
       <RemoteAccessCard
         sectionTitle={`${gatewayDriver === "legacy_ssh" ? "4." : "3."} 远程接入（回家入站）`}
         kernelCaps={kernelCaps}

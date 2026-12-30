@@ -164,6 +164,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	ra.Register(m)
 	ra.Kernel = kernel
 	ra.RegisterTailscale(m)
+	ra.RegisterEasyTier(m)
 	pub.Register(m)
 	center := pub.DeviceCenter(registry)
 	center.Enrich = collector.Enrich

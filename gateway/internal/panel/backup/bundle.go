@@ -39,7 +39,7 @@ var paths = []string{
 	"secrets/nodes.json", "secrets/subscriptions.json", runtimeFile, tokens,
 	"secrets/notifications.json", "secrets/vps_monitors.json", "secrets/home-wg.json",
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
-	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json",
+	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json", "secrets/remote-access/easytier.json",
 	"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id",
 }
 
@@ -370,6 +370,10 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 					}
 				case "secrets/remote-access/tailscale.json":
 					if _, e := remoteaccess.ParseTailscale(raw); e != nil {
+						return nil, invalid
+					}
+				case "secrets/remote-access/easytier.json":
+					if _, e := remoteaccess.ParseEasyTier(raw); e != nil {
 						return nil, invalid
 					}
 				}

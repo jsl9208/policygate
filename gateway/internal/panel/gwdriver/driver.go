@@ -291,6 +291,25 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 		}
 		return nil, ErrInvalid
 	}
+	if strings.HasPrefix(path, "/v1/easytier/") && err == nil && resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&out)
+		api.Redact(out, secrets...)
+		res := api.M{"ok": false}
+		if code := api.S(out, "error_code"); strings.HasPrefix(code, "ET_") && len(code) <= 64 && strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == "" {
+			res["error_code"] = code
+		}
+		if msg := api.S(out, "error"); msg != "" {
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+			res["error"] = msg
+		}
+		if resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422 {
+			return res, ErrInvalid
+		}
+		return res, ErrUnavailable
+	}
 	if err = readResponse(resp, err, &out, health); err != nil {
 		return nil, err
 	}
