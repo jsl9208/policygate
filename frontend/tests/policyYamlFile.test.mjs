@@ -9,8 +9,10 @@ import {
   POLICY_YAML_FILENAME,
   POLICY_YAML_IMPORT_TOAST,
   POLICY_YAML_MAX_BYTES,
+  bumpYamlDraftToken,
   decodePolicyYamlBytes,
   exportPolicyYamlText,
+  loadLatestPolicyYamlImport,
   readPolicyYamlImportFile,
   validatePolicyYamlFileMeta,
   validatePolicyYamlText,
@@ -163,13 +165,117 @@ test("RulesWorkbench YAML toolbar exposes paired policy.yaml export/import witho
 
   const importFnStart = src.indexOf("const handleImportYamlFile");
   assert.ok(importFnStart > 0, "missing handleImportYamlFile");
-  const importFn = src.slice(importFnStart, importFnStart + 600);
+  const importFn = src.slice(importFnStart, importFnStart + 650);
   assert.ok(importFn.includes('input.value = ""'), "import handler must reset input.value");
+  assert.ok(importFn.includes("loadLatestPolicyYamlImport("), "import handler must guard async races with generation token");
   assert.ok(importFn.includes("setYamlText(nextText)"), "import handler must populate yamlText");
   assert.ok(importFn.includes("POLICY_YAML_IMPORT_TOAST"), "import handler must flash clear preview toast");
   assert.equal(importFn.includes("saveRawYaml"), false, "import handler must never auto-save via PUT /api/policy");
   assert.equal(importFn.includes("savePolicy"), false, "import handler must never auto-save policy");
 
+  // Verify all draft mutation paths bump yamlEditGenRef so stale imports cannot overwrite newer edits.
+  assert.ok(src.includes("const yamlEditGenRef = useRef(0)"), "missing yamlEditGenRef declaration");
+  assert.ok(
+    src.includes("bumpYamlDraftToken(yamlEditGenRef);\n    setYamlText(data.raw_yaml);"),
+    "external data.raw_yaml sync must bump yamlEditGenRef"
+  );
+  assert.ok(yamlSection.includes("bumpYamlDraftToken(yamlEditGenRef)"), "undo/onChange must bump yamlEditGenRef");
+
   assert.equal(backupSrc.includes("导出 policy.yaml"), false, "BackupRestoreCard must stay untouched");
   assert.equal(backupSrc.includes("导入 policy.yaml"), false, "BackupRestoreCard must stay untouched");
+});
+
+function makeDeferredFile(name = "policy.yaml") {
+  let resolveBuf;
+  let rejectBuf;
+  const promise = new Promise((resolve, reject) => {
+    resolveBuf = resolve;
+    rejectBuf = reject;
+  });
+  return {
+    file: {
+      name,
+      size: 64,
+      arrayBuffer: () => promise,
+    },
+    resolveText(text) {
+      const encoded = new TextEncoder().encode(text);
+      resolveBuf(encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));
+    },
+    rejectWith(err) {
+      rejectBuf(err);
+    },
+  };
+}
+
+test("loadLatestPolicyYamlImport ignores stale consecutive imports and manual-edit races", async () => {
+  const tokenRef = { current: 0 };
+  const loaded = [];
+  const errors = [];
+  let mounted = true;
+
+  // 1. Slow first import followed by fast second import: second wins, late first is dropped.
+  const first = makeDeferredFile("first.yaml");
+  const second = makeDeferredFile("second.yaml");
+  const p1 = loadLatestPolicyYamlImport(
+    first.file,
+    tokenRef,
+    () => mounted,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  const p2 = loadLatestPolicyYamlImport(
+    second.file,
+    tokenRef,
+    () => mounted,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  second.resolveText("version: 1\nfinal: second\n");
+  assert.equal(await p2, true);
+  first.resolveText("version: 1\nfinal: first\n");
+  assert.equal(await p1, false);
+  assert.deepEqual(loaded, ["version: 1\nfinal: second\n"]);
+  assert.deepEqual(errors, []);
+
+  // 2. Manual edit (or undo / data.raw_yaml sync) during pending import cancels stale write & stale error.
+  const slowOk = makeDeferredFile("slow-ok.yaml");
+  const p3 = loadLatestPolicyYamlImport(
+    slowOk.file,
+    tokenRef,
+    () => mounted,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  bumpYamlDraftToken(tokenRef);
+  slowOk.resolveText("version: 1\nfinal: stale-ok\n");
+  assert.equal(await p3, false);
+
+  const slowErr = makeDeferredFile("slow-err.yaml");
+  const p4 = loadLatestPolicyYamlImport(
+    slowErr.file,
+    tokenRef,
+    () => mounted,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  bumpYamlDraftToken(tokenRef);
+  slowErr.rejectWith(new Error("stale read failure"));
+  assert.equal(await p4, false);
+  assert.deepEqual(loaded, ["version: 1\nfinal: second\n"]);
+  assert.deepEqual(errors, []);
+
+  // 3. Unmounted component drops late resolution cleanly.
+  const lateAfterUnmount = makeDeferredFile("unmount.yaml");
+  const p5 = loadLatestPolicyYamlImport(
+    lateAfterUnmount.file,
+    tokenRef,
+    () => mounted,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  mounted = false;
+  lateAfterUnmount.resolveText("version: 1\nfinal: after-unmount\n");
+  assert.equal(await p5, false);
+  assert.deepEqual(loaded, ["version: 1\nfinal: second\n"]);
 });

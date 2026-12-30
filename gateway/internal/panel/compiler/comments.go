@@ -326,7 +326,12 @@ func mergeSequenceComments(oldSeq, nextSeq *yaml.Node, path string) {
 		}
 	}
 
-	// Pass 3: stable structural selector match for edited untagged mapping items.
+	// Precompute identity sets across old and next lists so Pass 3 and Pass 4 can
+	// safely distinguish an in-place/renamed identity from an identity still active elsewhere.
+	oldAllIDs := collectSequenceIdentities(oldItems, path)
+	nextAllIDs := collectSequenceIdentities(nextItems, path)
+
+	// Pass 3: stable structural selector match for edited untagged or renamed mapping items.
 	oldSelectors := make([]string, len(oldItems))
 	for oi, ov := range oldItems {
 		if used[oi] {
@@ -336,6 +341,17 @@ func mergeSequenceComments(oldSeq, nextSeq *yaml.Node, path string) {
 			oldSelectors[oi] = sequenceItemSelectorKey(or, path)
 		}
 	}
+	canPairRenamedIdentity := func(oldNode, nextNode *yaml.Node) bool {
+		oldIDKey, oldIDVal := sequenceItemIdentity(oldNode, path)
+		nextIDKey, nextIDVal := sequenceItemIdentity(nextNode, path)
+		if oldIDVal != "" && nextAllIDs[identityToken(oldIDKey, oldIDVal)] {
+			return false
+		}
+		if nextIDVal != "" && oldAllIDs[identityToken(nextIDKey, nextIDVal)] {
+			return false
+		}
+		return true
+	}
 	for ni, nv := range nextItems {
 		if matched[ni] >= 0 || nv.Kind != yaml.MappingNode {
 			continue
@@ -344,20 +360,51 @@ func mergeSequenceComments(oldSeq, nextSeq *yaml.Node, path string) {
 		if sel == "" {
 			continue
 		}
-		nextIDKey, nextIDVal := sequenceItemIdentity(nv, path)
+		// Prefer same index first when multiple old items share the same selector.
+		if ni < len(oldItems) && !used[ni] && oldSelectors[ni] == sel {
+			if or := resolveYAMLNode(oldItems[ni]); or != nil && or.Kind == yaml.MappingNode && canPairRenamedIdentity(or, nv) {
+				matched[ni] = ni
+				used[ni] = true
+				continue
+			}
+		}
 		for oi, ov := range oldItems {
 			if used[oi] || oldSelectors[oi] == "" || oldSelectors[oi] != sel {
 				continue
 			}
-			if or := resolveYAMLNode(ov); or != nil && or.Kind == yaml.MappingNode {
-				oldIDKey, oldIDVal := sequenceItemIdentity(or, path)
-				if nextIDKey != "" && oldIDKey == nextIDKey && nextIDVal != "" && oldIDVal != "" && nextIDVal != oldIDVal {
-					continue
-				}
+			or := resolveYAMLNode(ov)
+			if or == nil || or.Kind != yaml.MappingNode || !canPairRenamedIdentity(or, nv) {
+				continue
 			}
 			matched[ni] = oi
 			used[oi] = true
 			break
+		}
+	}
+
+	// Pass 4: conservative in-place same-index pairing for remaining unmatched mapping
+	// items (e.g., editing an untagged rule's domain or renaming a rule while also
+	// modifying its matchers/exit). Never crosses indices so deleting item 0 and
+	// appending a new item at the end will not inherit stale comments.
+	limit := len(oldItems)
+	if len(nextItems) < limit {
+		limit = len(nextItems)
+	}
+	for i := 0; i < limit; i++ {
+		if used[i] || matched[i] >= 0 {
+			continue
+		}
+		or := resolveYAMLNode(oldItems[i])
+		nv := nextItems[i]
+		if or == nil || or.Kind != yaml.MappingNode || nv == nil || nv.Kind != yaml.MappingNode {
+			continue
+		}
+		if !canPairRenamedIdentity(or, nv) {
+			continue
+		}
+		if sequenceItemsCompatibleInPlace(or, nv, path) {
+			matched[i] = i
+			used[i] = true
 		}
 	}
 
@@ -388,6 +435,126 @@ func mergeSequenceComments(oldSeq, nextSeq *yaml.Node, path string) {
 			mergeYAMLComments(or, nv, path)
 		}
 	}
+}
+
+func identityToken(key, val string) string {
+	return key + "\x00" + val
+}
+
+func collectSequenceIdentities(items []*yaml.Node, path string) map[string]bool {
+	ids := make(map[string]bool)
+	for _, item := range items {
+		r := resolveYAMLNode(item)
+		if r == nil || r.Kind != yaml.MappingNode {
+			continue
+		}
+		if k, v := sequenceItemIdentity(r, path); v != "" {
+			ids[identityToken(k, v)] = true
+		}
+	}
+	return ids
+}
+
+var (
+	routeMatcherKeys = []string{
+		"domain", "domain_suffix", "domain_keyword", "domain_regex",
+		"ip_cidr", "port", "protocol", "process_name",
+		"geosite", "geoip", "geoip-lite", "rule_set",
+	}
+	clientRouteMatcherKeys = []string{
+		"client_ip", "ip_cidr", "mac", "device",
+		"domain", "domain_suffix", "domain_keyword", "geosite", "geoip", "geoip-lite",
+	}
+	dnsRuleMatcherKeys = []string{
+		"domain", "domain_suffix", "domain_keyword", "domain_regex",
+		"geosite", "rule_set", "outbound",
+	}
+)
+
+func routeKindsCompatible(a, b string) bool {
+	if a == "unknown" || b == "unknown" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return (a == "geoip" && b == "geoip-lite") || (a == "geoip-lite" && b == "geoip")
+}
+
+func sequenceItemsCompatibleInPlace(oldNode, nextNode *yaml.Node, path string) bool {
+	var oldM, nextM api.M
+	if oldNode.Decode(&oldM) != nil || nextNode.Decode(&nextM) != nil || len(oldM) == 0 || len(nextM) == 0 {
+		return false
+	}
+	switch path {
+	case "routes":
+		if routeKindsCompatible(kind(oldM), kind(nextM)) {
+			return true
+		}
+		if to := api.S(oldM, "to"); to != "" && to == api.S(nextM, "to") {
+			return true
+		}
+		if mapsShareMatcherToken(oldM, nextM, routeMatcherKeys) {
+			return true
+		}
+		if om, nm := api.Obj(oldM["match"]), api.Obj(nextM["match"]); len(om) > 0 && len(nm) > 0 {
+			return mapsShareMatcherToken(om, nm, routeMatcherKeys)
+		}
+		return false
+	case "client_routes":
+		if to := api.S(oldM, "to"); to != "" && to == api.S(nextM, "to") {
+			return true
+		}
+		return mapsShareMatcherToken(oldM, nextM, clientRouteMatcherKeys)
+	case "dns.rules":
+		if srv := api.S(oldM, "server"); srv != "" && srv == api.S(nextM, "server") {
+			return true
+		}
+		if act := api.S(oldM, "action"); act != "" && act == api.S(nextM, "action") {
+			return true
+		}
+		return mapsShareMatcherToken(oldM, nextM, dnsRuleMatcherKeys)
+	case "scenes", "regions.list":
+		if typ := api.S(oldM, "type"); typ != "" && typ == api.S(nextM, "type") {
+			return true
+		}
+		return mapsShareMatcherToken(oldM, nextM, []string{"regex", "filter", "groups", "outbounds"})
+	default:
+		return false
+	}
+}
+
+func mapsShareMatcherToken(a, b api.M, keys []string) bool {
+	aTokens := extractMatcherTokens(a, keys)
+	if len(aTokens) == 0 {
+		return false
+	}
+	for tok := range extractMatcherTokens(b, keys) {
+		if aTokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMatcherTokens(m api.M, keys []string) map[string]bool {
+	out := make(map[string]bool)
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		if s := api.Str(v); s != "" {
+			out[k+"\x00"+strings.ToLower(s)] = true
+			continue
+		}
+		for _, item := range api.Strings(v) {
+			if s := strings.TrimSpace(item); s != "" {
+				out[k+"\x00"+strings.ToLower(s)] = true
+			}
+		}
+	}
+	return out
 }
 
 func sequenceItemIdentity(m *yaml.Node, path string) (string, string) {

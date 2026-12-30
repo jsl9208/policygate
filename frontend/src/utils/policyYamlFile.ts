@@ -66,6 +66,39 @@ export async function readPolicyYamlImportFile(file: PolicyYamlFileLike): Promis
   return decodePolicyYamlBytes(new Uint8Array(buffer));
 }
 
+export interface YamlDraftTokenRef {
+  current: number;
+}
+
+export function bumpYamlDraftToken(ref: YamlDraftTokenRef): number {
+  ref.current += 1;
+  return ref.current;
+}
+
+export async function loadLatestPolicyYamlImport(
+  file: PolicyYamlFileLike,
+  tokenRef: YamlDraftTokenRef,
+  isMounted: () => boolean,
+  onLoaded: (text: string) => void,
+  onError: (message: string) => void
+): Promise<boolean> {
+  const token = bumpYamlDraftToken(tokenRef);
+  try {
+    const nextText = await readPolicyYamlImportFile(file);
+    if (!isMounted() || tokenRef.current !== token) {
+      return false;
+    }
+    onLoaded(nextText);
+    return true;
+  } catch (ex) {
+    if (!isMounted() || tokenRef.current !== token) {
+      return false;
+    }
+    onError(ex instanceof Error ? ex.message : String(ex));
+    return false;
+  }
+}
+
 export interface PolicyYamlExportEnv {
   BlobCtor?: typeof Blob;
   urlApi?: Pick<typeof URL, "createObjectURL" | "revokeObjectURL">;

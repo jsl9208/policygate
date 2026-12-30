@@ -99,8 +99,9 @@ import {
 import {
   POLICY_YAML_ACCEPT,
   POLICY_YAML_IMPORT_TOAST,
+  bumpYamlDraftToken,
   exportPolicyYamlText,
-  readPolicyYamlImportFile,
+  loadLatestPolicyYamlImport,
 } from "../utils/policyYamlFile";
 import type {
   ConflictFinding,
@@ -350,6 +351,7 @@ export function RulesWorkbench({
   const [yamlText, setYamlText] = useState(data.raw_yaml);
   const yamlEditorRef = useRef<HTMLDivElement | null>(null);
   const pendingYamlScrollRef = useRef(false);
+  const yamlEditGenRef = useRef(0);
   const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
   const localCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const [localPolicyBusy, setLocalPolicyBusy] = useState(false);
@@ -603,6 +605,7 @@ export function RulesWorkbench({
   );
 
   useEffect(() => {
+    bumpYamlDraftToken(yamlEditGenRef);
     setYamlText(data.raw_yaml);
   }, [data.raw_yaml]);
 
@@ -1764,6 +1767,7 @@ export function RulesWorkbench({
 
   const saveYaml = async () => {
     try {
+      bumpYamlDraftToken(yamlEditGenRef);
       const rawSnapshot = yamlText;
       await executePolicyWrite(
         () => api.saveRawYaml(rawSnapshot),
@@ -1791,14 +1795,18 @@ export function RulesWorkbench({
     const file = input.files?.[0];
     input.value = "";
     if (!file || saving) return;
-    try {
-      const nextText = await readPolicyYamlImportFile(file);
-      if (!mountedRef.current) return;
-      setYamlText(nextText);
-      flash("ok", POLICY_YAML_IMPORT_TOAST);
-    } catch (ex) {
-      flash("error", ex instanceof Error ? ex.message : String(ex));
-    }
+    await loadLatestPolicyYamlImport(
+      file,
+      yamlEditGenRef,
+      () => mountedRef.current,
+      (nextText) => {
+        setYamlText(nextText);
+        flash("ok", POLICY_YAML_IMPORT_TOAST);
+      },
+      (message) => {
+        flash("error", message);
+      }
+    );
   };
 
   // Plain-language preview text for "调整分流"
@@ -4153,7 +4161,10 @@ export function RulesWorkbench({
               <button
                 type="button"
                 className="pp-btn"
-                onClick={() => setYamlText(data.raw_yaml)}
+                onClick={() => {
+                  bumpYamlDraftToken(yamlEditGenRef);
+                  setYamlText(data.raw_yaml);
+                }}
                 disabled={saving || !yamlDirty}
               >
                 撤销修改
@@ -4169,7 +4180,10 @@ export function RulesWorkbench({
             value={yamlText}
             disabled={saving}
             onChange={(e) => {
-              if (!saving) setYamlText(e.target.value);
+              if (!saving) {
+                bumpYamlDraftToken(yamlEditGenRef);
+                setYamlText(e.target.value);
+              }
             }}
             spellCheck={false}
           />

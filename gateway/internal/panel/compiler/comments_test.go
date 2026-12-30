@@ -362,3 +362,192 @@ func TestResetDraftPreservesLegacyLiveWithoutFalseDirty(t *testing.T) {
 		t.Fatalf("expected GET /api/policy raw_yaml to match legacy live verbatim:\ngot:  %q\nwant: %q", gotGetRaw, legacyLive)
 	}
 }
+
+func TestVisualPutPolicyPreservesCommentsOnUntaggedDomainEditAndTagRename(t *testing.T) {
+	mux, state := newCommentTestEnv(t)
+
+	initial := strings.Join([]string{
+		`# 顶层编辑回归测试`,
+		`version: 1`,
+		`settings:`,
+		`  ruleset_download_detour: '🚀 默认代理'`,
+		`routes:`,
+		`  # 无 tag 办公规则头注释`,
+		`  - domain:`,
+		`      - keep.example.com # 保留域名注释`,
+		`      - one.example.com`,
+		`    to: DIRECT # 办公流量`,
+		`  # 仅改 tag 规则头注释`,
+		`  - tag: old_media`,
+		`    domain_suffix:`,
+		`      - media.example.org`,
+		`    to: '🚀 默认代理' # 流媒体出口注释`,
+		`  # 改 tag 且改域名和出口规则头注释`,
+		`  - tag: old_dev`,
+		`    domain:`,
+		`      - dev-old.example.net`,
+		`    to: DIRECT # 研发出口注释`,
+		`final: '🚀 默认代理'`,
+		``,
+	}, "\n")
+	if err := state.WritePolicy([]byte(initial)); err != nil {
+		t.Fatal(err)
+	}
+
+	nextPolicy := api.M{
+		"version": 1,
+		"settings": api.M{
+			"ruleset_download_detour": "🚀 默认代理",
+		},
+		"routes": []any{
+			// 1. Untagged rule: change one.example.com -> two.example.com in-place
+			api.M{
+				"domain": []any{"keep.example.com", "two.example.com"},
+				"to":     "DIRECT",
+			},
+			// 2. Tagged rule: rename tag only (Pass 3 selector match)
+			api.M{
+				"tag":           "new_media",
+				"domain_suffix": []any{"media.example.org"},
+				"to":            "🚀 默认代理",
+			},
+			// 3. Tagged rule: rename tag + edit domain + edit exit in-place (Pass 4)
+			api.M{
+				"tag":    "new_dev",
+				"domain": []any{"dev-new.example.net"},
+				"to":     "🚀 默认代理",
+			},
+		},
+		"final": "🚀 默认代理",
+	}
+
+	code, res := doPolicyJSON(t, mux, http.MethodPut, "/api/policy", api.M{"policy": nextPolicy})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/policy failed: %d %v", code, res)
+	}
+	gotBytes, err := state.ReadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+
+	if strings.Contains(got, `\U000`) {
+		t.Fatalf("output still contains \\U escape:\n%s", got)
+	}
+	for _, want := range []string{
+		"# 顶层编辑回归测试",
+		"# 无 tag 办公规则头注释",
+		"keep.example.com # 保留域名注释",
+		"two.example.com",
+		"to: DIRECT # 办公流量",
+		"# 仅改 tag 规则头注释",
+		"tag: new_media",
+		"# 流媒体出口注释",
+		"# 改 tag 且改域名和出口规则头注释",
+		"tag: new_dev",
+		"dev-new.example.net",
+		"# 研发出口注释",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output lost %q\n--- got ---\n%s", want, got)
+		}
+	}
+	for _, stale := range []string{"one.example.com", "old_media", "old_dev", "dev-old.example.net"} {
+		if strings.Contains(got, stale) {
+			t.Fatalf("output retained stale value %q\n--- got ---\n%s", stale, got)
+		}
+	}
+}
+
+func TestVisualPutPolicyDeleteFirstAndAppendNewDoesNotCrossContaminateComments(t *testing.T) {
+	mux, state := newCommentTestEnv(t)
+
+	initial := strings.Join([]string{
+		`version: 1`,
+		`settings:`,
+		`  ruleset_download_detour: '🚀 默认代理'`,
+		`routes:`,
+		`  # 旧首条被删规则注释`,
+		`  - domain:`,
+		`      - deleted.example.com`,
+		`    to: DIRECT # 旧首条出口注释`,
+		`  # 保留的中间规则注释`,
+		`  - geosite: cn`,
+		`    to: DIRECT # 国内直连注释`,
+		`final: '🚀 默认代理'`,
+		``,
+	}, "\n")
+	if err := state.WritePolicy([]byte(initial)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete old index 0 and append a brand-new rule at the end (even with same kind & exit).
+	nextPolicy := api.M{
+		"version": 1,
+		"settings": api.M{
+			"ruleset_download_detour": "🚀 默认代理",
+		},
+		"routes": []any{
+			api.M{"geosite": "cn", "to": "DIRECT"},
+			api.M{"domain": []any{"brandnew.example.org"}, "to": "DIRECT"},
+		},
+		"final": "🚀 默认代理",
+	}
+
+	code, res := doPolicyJSON(t, mux, http.MethodPut, "/api/policy", api.M{"policy": nextPolicy})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/policy failed: %d %v", code, res)
+	}
+	gotBytes, err := state.ReadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+
+	if !strings.Contains(got, "# 保留的中间规则注释") || !strings.Contains(got, "# 国内直连注释") {
+		t.Fatalf("surviving rule lost its comments:\n%s", got)
+	}
+	if !strings.Contains(got, "brandnew.example.org") {
+		t.Fatalf("new rule missing from output:\n%s", got)
+	}
+	for _, leaked := range []string{"# 旧首条被删规则注释", "# 旧首条出口注释", "deleted.example.com"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("deleted rule comment/data %q leaked onto new rule:\n%s", leaked, got)
+		}
+	}
+
+	// Also verify replacing the sole rule with a semantically unrelated rule (different kind,
+	// different exit, no matcher overlap) does not inherit the deleted rule's comments.
+	soleInitial := strings.Join([]string{
+		`version: 1`,
+		`routes:`,
+		`  # 旧广告拦截注释`,
+		`  - geosite: category-ads-all`,
+		`    to: REJECT # 旧拦截出口注释`,
+		`final: DIRECT`,
+		``,
+	}, "\n")
+	if err := state.WritePolicy([]byte(soleInitial)); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := api.M{
+		"version": 1,
+		"routes": []any{
+			api.M{"domain": []any{"app.example.com"}, "to": "DIRECT"},
+		},
+		"final": "DIRECT",
+	}
+	code, res = doPolicyJSON(t, mux, http.MethodPut, "/api/policy", api.M{"policy": unrelated})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/policy unrelated replace failed: %d %v", code, res)
+	}
+	gotUnrelated, err := state.ReadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"# 旧广告拦截注释", "# 旧拦截出口注释"} {
+		if strings.Contains(string(gotUnrelated), leaked) {
+			t.Fatalf("unrelated replacement inherited stale comment %q:\n%s", leaked, gotUnrelated)
+		}
+	}
+}

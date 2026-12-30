@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/store"
@@ -171,5 +173,93 @@ func TestPreviewAndRestoreBackwardCompatibleWithLegacyCompactEscapedSnapshot(t *
 	}
 	if string(got) != legacyPolicy {
 		t.Fatalf("legacy snapshot restore mismatch:\ngot:  %q\nwant: %q", string(got), legacyPolicy)
+	}
+}
+
+func TestExportPreviewRestoreFlowCollectionLineComments(t *testing.T) {
+	mux, _, st := newBackupHTTPTestEnv(t)
+
+	// Legacy draft with flow-style mappings/sequences carrying trailing line comments
+	// plus \U emoji escapes. Exporting through store.CanonicalYAML must sanitize flow
+	// line comments before clearing FlowStyle so yaml.v3 never corrupts sibling nodes.
+	flowDraft := strings.Join([]string{
+		`# Flow 集合行尾注释回归`,
+		`version: 1`,
+		`settings: {ruleset_download_detour: "\U0001F680 默认代理"} # 设置行尾注释`,
+		`routes:`,
+		`  - {domain: [one.example.com], to: DIRECT} # 规则行尾注释`,
+		`  - geosite: cn`,
+		`    to: DIRECT`,
+		`final: "\U0001F680 默认代理"`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(st.DataDir, "policy.yaml"), []byte(flowDraft), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var wantSemantic any
+	if err := yaml.Unmarshal([]byte(flowDraft), &wantSemantic); err != nil {
+		t.Fatalf("fixture invalid YAML: %v", err)
+	}
+
+	expReq := httptest.NewRequest(http.MethodPost, "/api/backup/export", strings.NewReader(`{"include_secrets":false}`))
+	expRec := httptest.NewRecorder()
+	mux.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/backup/export failed: %d %s", expRec.Code, expRec.Body.String())
+	}
+	exportedJSON := expRec.Body.Bytes()
+
+	var bundle Bundle
+	if err := json.Unmarshal(exportedJSON, &bundle); err != nil {
+		t.Fatalf("exported snapshot invalid JSON: %v", err)
+	}
+	exportedPolicy := bundle.Files["data/policy.yaml"]
+	if strings.Contains(exportedPolicy, `\U000`) {
+		t.Fatalf("exported policy still contains \\U escape:\n%s", exportedPolicy)
+	}
+	for _, wantComment := range []string{"# Flow 集合行尾注释回归", "# 设置行尾注释", "# 规则行尾注释", "🚀 默认代理"} {
+		if !strings.Contains(exportedPolicy, wantComment) {
+			t.Fatalf("exported policy missing %q:\n%s", wantComment, exportedPolicy)
+		}
+	}
+	var exportedSemantic any
+	if err := yaml.Unmarshal([]byte(exportedPolicy), &exportedSemantic); err != nil {
+		t.Fatalf("exported policy is not valid YAML: %v\n%s", err, exportedPolicy)
+	}
+	if !store.YAMLValuesEqual(wantSemantic, exportedSemantic) {
+		t.Fatalf("exported policy semantic drift:\ngot:  %#v\nwant: %#v\n--- yaml ---\n%s", exportedSemantic, wantSemantic, exportedPolicy)
+	}
+
+	// Preview and restore must both succeed cleanly and preserve comments & semantics.
+	prevReq := httptest.NewRequest(http.MethodPost, "/api/backup/preview", bytes.NewReader(exportedJSON))
+	prevRec := httptest.NewRecorder()
+	mux.ServeHTTP(prevRec, prevReq)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("preview failed: %d %s", prevRec.Code, prevRec.Body.String())
+	}
+
+	restBody := `{"bundle":` + string(exportedJSON) + `,"restore_secrets":false,"preserve_auth":true}`
+	restReq := httptest.NewRequest(http.MethodPost, "/api/backup/restore", strings.NewReader(restBody))
+	restRec := httptest.NewRecorder()
+	mux.ServeHTTP(restRec, restReq)
+	if restRec.Code != http.StatusOK {
+		t.Fatalf("restore failed: %d %s", restRec.Code, restRec.Body.String())
+	}
+	restoredBytes, err := st.ReadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restoredSemantic any
+	if err := yaml.Unmarshal(restoredBytes, &restoredSemantic); err != nil {
+		t.Fatalf("restored policy invalid YAML: %v\n%s", err, restoredBytes)
+	}
+	if !store.YAMLValuesEqual(wantSemantic, restoredSemantic) {
+		t.Fatalf("restored policy semantic drift:\ngot:  %#v\nwant: %#v", restoredSemantic, wantSemantic)
+	}
+	for _, wantComment := range []string{"# 设置行尾注释", "# 规则行尾注释"} {
+		if !strings.Contains(string(restoredBytes), wantComment) {
+			t.Fatalf("restored policy lost %q:\n%s", wantComment, restoredBytes)
+		}
 	}
 }

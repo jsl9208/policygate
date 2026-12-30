@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -172,6 +173,64 @@ func (s *PolicyStore) WritePolicy(raw []byte) error {
 	return AtomicWrite(s.path("policy.yaml"), data)
 }
 
+func appendYAMLComment(head, addition string) string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return head
+	}
+	if head == "" {
+		return addition
+	}
+	return head + "\n" + addition
+}
+
+// SanitizeFlowCollectionComments migrates trailing line comments off flow-style
+// mappings/sequences onto their parent key's head comment (or sequence element's
+// head comment) before clearing FlowStyle. Otherwise yaml.v3 drops or misattaches
+// the comment onto the next sibling node when CanonicalYAML converts the tree to
+// block style, which can corrupt following YAML.
+func SanitizeFlowCollectionComments(root *yaml.Node) bool {
+	changed := false
+	var walk func(*yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				if (v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode) &&
+					v.Style&yaml.FlowStyle != 0 && v.LineComment != "" {
+					k.HeadComment = appendYAMLComment(k.HeadComment, v.LineComment)
+					v.LineComment = ""
+					v.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(v)
+			}
+			return
+		}
+		if n.Kind == yaml.SequenceNode {
+			for _, child := range n.Content {
+				if (child.Kind == yaml.MappingNode || child.Kind == yaml.SequenceNode) &&
+					child.Style&yaml.FlowStyle != 0 && child.LineComment != "" {
+					child.HeadComment = appendYAMLComment(child.HeadComment, child.LineComment)
+					child.LineComment = ""
+					child.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(child)
+			}
+			return
+		}
+		for _, child := range n.Content {
+			walk(child)
+		}
+	}
+	walk(root)
+	return changed
+}
+
 // CanonicalYAML keeps mapping order, comments and scalar quoting. Reject
 // multiple documents so a rewrite can never silently truncate a draft.
 func CanonicalYAML(raw []byte) ([]byte, error) {
@@ -180,6 +239,7 @@ func CanonicalYAML(raw []byte) ([]byte, error) {
 	if dec.Decode(&doc) != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode || dec.Decode(new(yaml.Node)) != io.EOF {
 		return nil, errors.New("policy.yaml must contain a single mapping")
 	}
+	SanitizeFlowCollectionComments(doc.Content[0])
 	var block func(*yaml.Node)
 	block = func(n *yaml.Node) {
 		n.Style &^= yaml.FlowStyle
