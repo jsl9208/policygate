@@ -1,8 +1,10 @@
 package vps
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"regexp"
 	"strings"
@@ -32,9 +34,27 @@ func dstatus(data []byte, m M) (M, error) {
 	return dstatusAt(data, m, time.Now())
 }
 
+func dstatusInt(v any) (int64, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	i, err := n.Int64()
+	if err != nil {
+		return 0, false
+	}
+	return i, true
+}
+
 func dstatusAt(data []byte, m M, now time.Time) (M, error) {
 	var v M
-	if json.Unmarshal(data, &v) != nil || v == nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if dec.Decode(&v) != nil || v == nil {
+		return nil, errors.New("DStatus 返回数据格式异常")
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
 		return nil, errors.New("DStatus 返回数据格式异常")
 	}
 	nodes := api.Obj(v["data"])
@@ -49,36 +69,56 @@ func dstatusAt(data []byte, m M, now time.Time) (M, error) {
 	if ts == nil {
 		return nil, errors.New("DStatus 节点缺少流量统计数据")
 	}
-	// Never let missing or failed readings look like a billing reset.
-	if state := api.S(ts, "readState"); state != "" && state != "ok" {
+	// Never let missing, mistyped, or failed readings look like a billing reset.
+	state, ok := ts["readState"].(string)
+	if !ok || state != "ok" {
 		return nil, errors.New("DStatus 节点暂无有效流量数据")
 	}
-	if ts["unlimited"] == true {
+	unlimited, ok := ts["unlimited"].(bool)
+	if !ok {
+		return nil, errors.New("DStatus 节点流量状态数据无效")
+	}
+	if unlimited {
 		return nil, errors.New("DStatus 节点未设置周期流量上限，请先在账单与流量中配置")
 	}
-	limit, ok := ts["limit"].(float64)
-	if !ok || math.IsNaN(limit) || math.IsInf(limit, 0) || limit < 0 || limit >= math.MaxInt64 {
+	limit, ok := dstatusInt(ts["limit"])
+	if !ok || limit < 0 {
 		return nil, errors.New("DStatus 节点流量额度数据无效")
 	}
 	if limit < 1 {
 		return nil, errors.New("DStatus 节点未设置周期流量上限，请先在账单与流量中配置")
 	}
-	used, ok := ts["used"].(float64)
-	if !ok || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used >= math.MaxInt64 {
+	used, ok := dstatusInt(ts["used"])
+	if !ok || used < 0 {
 		return nil, errors.New("DStatus 节点流量用量数据无效")
 	}
-	u := usage(dstatusProvider, int64(limit), int64(used))
+	var reset time.Time
+	hasReset := false
+	if rawReset, present := ts["next_reset"]; present && rawReset != nil {
+		sec, ok := dstatusInt(rawReset)
+		if !ok || sec <= 0 {
+			return nil, errors.New("DStatus 节点流量重置时间无效")
+		}
+		reset = time.Unix(sec, 0).UTC()
+		if reset.Year() > 9999 {
+			return nil, errors.New("DStatus 节点流量重置时间无效")
+		}
+		if !reset.After(now) {
+			return nil, errors.New("DStatus 节点流量周期已过期")
+		}
+		hasReset = true
+	}
+	u := usage(dstatusProvider, limit, used)
 	u["hostname"] = clean(m, api.S(node, "name"))
 	if loc := api.Obj(api.Obj(node["data"])["location"]); loc != nil {
 		if code := api.S(loc, "code"); code != "" && !strings.EqualFold(code, "UNKNOWN") {
 			u["location"] = clean(m, code)
 		}
 	}
-	if rawReset, ok := ts["next_reset"].(float64); ok && !math.IsNaN(rawReset) && !math.IsInf(rawReset, 0) && rawReset > 0 && rawReset < math.MaxInt64 {
-		reset := time.Unix(int64(rawReset), 0)
+	if hasReset {
 		u["next_reset_ts"] = reset.Unix()
-		u["next_reset_iso"] = reset.UTC().Format("2006-01-02T15:04:05-07:00")
-		u["days_until_reset"] = max(0, int(math.Ceil(reset.Sub(now).Hours()/24)))
+		u["next_reset_iso"] = reset.Format("2006-01-02T15:04:05-07:00")
+		u["days_until_reset"] = int(math.Ceil(reset.Sub(now).Hours() / 24))
 	}
 	return u, nil
 }

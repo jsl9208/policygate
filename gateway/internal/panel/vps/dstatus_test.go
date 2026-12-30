@@ -37,10 +37,16 @@ func TestDStatusWithoutResetAndUnknownLocation(t *testing.T) {
 	if u["next_reset_ts"] != 0 || u["next_reset_iso"] != nil || u["days_until_reset"] != nil {
 		t.Fatal("reset should remain empty for one-time plans", u)
 	}
+	// Exact integer parsing preserves counters above 2^53 without float64 rounding.
+	big := `{"success":true,"data":{"node-big":{"name":"Big","traffic_stats":{"limit":9007199254740995,"used":9007199254740993,"unlimited":false,"readState":"ok"}}}}`
+	u, e = dstatusAt([]byte(big), M{"veid": "node-big"}, now)
+	if e != nil || u["plan_bytes"] != int64(9007199254740995) || u["used_bytes"] != int64(9007199254740993) {
+		t.Fatal("exact int64", u, e)
+	}
 }
 
 func TestDStatusInvalidResponses(t *testing.T) {
-	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	now := time.Unix(4072608000, 0).UTC()
 	node := func(ts string) string {
 		return `{"success":true,"data":{"node-jp":{"name":"JP","traffic_stats":` + ts + `}}}`
 	}
@@ -48,15 +54,36 @@ func TestDStatusInvalidResponses(t *testing.T) {
 		"", "[]", "null", "{}", `{"success":true}`, `{"success":false,"data":{}}`, `{"success":true,"data":{}}`,
 		`{"success":true,"data":{"node-jp":{"name":"JP"}}}`,
 		node(`{"limit":1000,"used":100,"unlimited":true,"readState":"ok"}`),
+		node(`{"limit":1000,"used":100,"unlimited":false}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":null}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":1}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":""}`),
+		node(`{"limit":1000,"used":100,"readState":"ok"}`),
+		node(`{"limit":1000,"used":100,"unlimited":null,"readState":"ok"}`),
+		node(`{"limit":1000,"used":100,"unlimited":"false","readState":"ok"}`),
+		node(`{"limit":1000,"used":100,"unlimited":0,"readState":"ok"}`),
 		node(`{"limit":0,"used":100,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":-1,"used":100,"unlimited":false,"readState":"ok"}`),
+		node(`{"limit":1000.5,"used":100,"unlimited":false,"readState":"ok"}`),
+		node(`{"limit":1e6,"used":100,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":1e30,"used":100,"unlimited":false,"readState":"ok"}`),
+		node(`{"limit":9223372036854775808,"used":100,"unlimited":false,"readState":"ok"}`),
 		node(`{"used":100,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":1000,"used":-1,"unlimited":false,"readState":"ok"}`),
+		node(`{"limit":1000,"used":100.5,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":1000,"used":1e30,"unlimited":false,"readState":"ok"}`),
+		node(`{"limit":1000,"used":9223372036854775808,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":1000,"unlimited":false,"readState":"ok"}`),
 		node(`{"limit":1000,"used":0,"unlimited":false,"readState":"no_data"}`),
 		node(`{"limit":1000,"used":0,"unlimited":false,"readState":"error"}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":4072608000}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":4072607999}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":0}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":-1}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":"2099-01-20"}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":4072608001.5}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":true}`),
+		node(`{"limit":1000,"used":100,"unlimited":false,"readState":"ok","next_reset":9223372036854775808}`),
 	} {
 		if u, e := dstatusAt([]byte(raw), M{"veid": "node-jp"}, now); e == nil {
 			t.Fatal("accepted invalid payload", raw, u)

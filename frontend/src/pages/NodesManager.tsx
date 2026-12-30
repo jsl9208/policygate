@@ -3029,8 +3029,9 @@ export function NodesManager({
                   <label className="block mb-1 font-medium">节点 ID（SID）</label>
                   <input
                     className="pp-input w-full mono"
-                    pattern="[A-Za-z0-9][A-Za-z0-9._:-]*"
-                    title="DStatus 后台服务器列表速览中显示的节点 SID"
+                    maxLength={128}
+                    pattern="[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+                    title="DStatus 后台服务器列表速览中显示的节点 SID（最多 128 个字符）"
                     placeholder="例如：node-a"
                     value={vpsForm.veid}
                     onChange={(e) => setVpsForm({ ...vpsForm, veid: e.target.value })}
