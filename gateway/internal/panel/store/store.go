@@ -197,5 +197,19 @@ func CanonicalYAML(raw []byte) ([]byte, error) {
 	if err := enc.Close(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	encoded := buf.Bytes()
+	out := unescapeYAMLSupplementaryRunes(encoded)
+	if !bytes.Equal(out, encoded) {
+		var checkDoc yaml.Node
+		checkDec := yaml.NewDecoder(bytes.NewReader(out))
+		if checkDec.Decode(&checkDoc) != nil || len(checkDoc.Content) != 1 ||
+			checkDoc.Content[0].Kind != yaml.MappingNode || checkDec.Decode(new(yaml.Node)) != io.EOF {
+			return nil, errors.New("canonical YAML UTF-8 round-trip parse failed")
+		}
+		var origVal, nextVal any
+		if yaml.Unmarshal(encoded, &origVal) != nil || checkDoc.Decode(&nextVal) != nil || !YAMLValuesEqual(origVal, nextVal) {
+			return nil, errors.New("canonical YAML UTF-8 semantic verification failed")
+		}
+	}
+	return out, nil
 }

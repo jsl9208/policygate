@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Code2,
   Database,
+  Download,
   ExternalLink,
   Eye,
   GripVertical,
@@ -22,6 +23,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -94,6 +96,12 @@ import {
   validateAndBuildCustomConfig,
   type CustomRuleUrlsDraft,
 } from "../utils/customRuleset";
+import {
+  POLICY_YAML_ACCEPT,
+  POLICY_YAML_IMPORT_TOAST,
+  exportPolicyYamlText,
+  readPolicyYamlImportFile,
+} from "../utils/policyYamlFile";
 import type {
   ConflictFinding,
   DomainTestResponse,
@@ -342,6 +350,7 @@ export function RulesWorkbench({
   const [yamlText, setYamlText] = useState(data.raw_yaml);
   const yamlEditorRef = useRef<HTMLDivElement | null>(null);
   const pendingYamlScrollRef = useRef(false);
+  const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
   const localCoordinatorRef = useRef(createPolicyMutationCoordinator());
   const [localPolicyBusy, setLocalPolicyBusy] = useState(false);
   const saving = Boolean(policyBusy || localPolicyBusy || draftStale);
@@ -1763,6 +1772,30 @@ export function RulesWorkbench({
         },
         { allowWhileYamlDirty: true }
       );
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleExportYaml = () => {
+    try {
+      exportPolicyYamlText(yamlText);
+      flash("ok", "已导出 policy.yaml");
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleImportYamlFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || saving) return;
+    try {
+      const nextText = await readPolicyYamlImportFile(file);
+      if (!mountedRef.current) return;
+      setYamlText(nextText);
+      flash("ok", POLICY_YAML_IMPORT_TOAST);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     }
@@ -4078,7 +4111,7 @@ export function RulesWorkbench({
         />
       ) : viewMode === "yaml" ? (
         <div ref={yamlEditorRef} className="pp-card p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
               <span className="mono">policy.yaml</span> 草稿
               {yamlDirty && (
@@ -4090,15 +4123,42 @@ export function RulesWorkbench({
                 </span>
               )}
             </span>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={yamlFileInputRef}
+                type="file"
+                accept={POLICY_YAML_ACCEPT}
+                className="sr-only"
+                disabled={saving}
+                onChange={(e) => void handleImportYamlFile(e)}
+              />
               <button
+                type="button"
+                className="pp-btn"
+                onClick={handleExportYaml}
+                disabled={saving || !yamlText}
+              >
+                <Download size={14} />
+                导出 policy.yaml
+              </button>
+              <button
+                type="button"
+                className="pp-btn"
+                onClick={() => yamlFileInputRef.current?.click()}
+                disabled={saving}
+              >
+                <Upload size={14} />
+                导入 policy.yaml
+              </button>
+              <button
+                type="button"
                 className="pp-btn"
                 onClick={() => setYamlText(data.raw_yaml)}
                 disabled={saving || !yamlDirty}
               >
                 撤销修改
               </button>
-              <button className="pp-btn pp-btn-primary" onClick={saveYaml} disabled={saving}>
+              <button type="button" className="pp-btn pp-btn-primary" onClick={saveYaml} disabled={saving}>
                 {saving ? "保存中..." : "保存 YAML 草稿"}
               </button>
             </div>
