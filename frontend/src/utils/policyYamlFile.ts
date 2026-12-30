@@ -31,7 +31,7 @@ export function validatePolicyYamlText(text: string): string {
       code === 0x0b ||
       code === 0x0c ||
       (code >= 0x0e && code <= 0x1f) ||
-      code === 0x7f
+      (code >= 0x7f && code <= 0x9f)
     ) {
       throw new Error("文件包含不可读的二进制控制字符，请选择纯文本 YAML 文件");
     }

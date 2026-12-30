@@ -139,3 +139,49 @@ func TestCanonicalYAMLStarterHasNoSupplementaryEscapes(t *testing.T) {
 		t.Fatalf("starter round-trip semantic mismatch")
 	}
 }
+
+func TestRestoreReadableYAMLFallsBackConservativelyOnVerificationFailure(t *testing.T) {
+	encoded := []byte("version: 1\nfinal: \"\\U0001F680 默认代理\"\n")
+
+	t.Run("invalid syntax falls back to encoded", func(t *testing.T) {
+		got := restoreReadableYAML(encoded, func([]byte) []byte {
+			return []byte("version: [unterminated\n")
+		})
+		if !bytes.Equal(got, encoded) {
+			t.Fatalf("expected fallback to encoded bytes\ngot:  %q\nwant: %q", got, encoded)
+		}
+	})
+
+	t.Run("multi-document output falls back to encoded", func(t *testing.T) {
+		got := restoreReadableYAML(encoded, func(in []byte) []byte {
+			return append(append([]byte(nil), in...), []byte("---\nextra: 1\n")...)
+		})
+		if !bytes.Equal(got, encoded) {
+			t.Fatalf("expected fallback to encoded bytes on multi-doc\ngot:  %q\nwant: %q", got, encoded)
+		}
+	})
+
+	t.Run("semantic mismatch falls back to encoded", func(t *testing.T) {
+		got := restoreReadableYAML(encoded, func([]byte) []byte {
+			return []byte("version: 1\nfinal: 'mutated value'\n")
+		})
+		if !bytes.Equal(got, encoded) {
+			t.Fatalf("expected fallback to encoded bytes on semantic mismatch\ngot:  %q\nwant: %q", got, encoded)
+		}
+		var parsed map[string]any
+		if err := yaml.Unmarshal(got, &parsed); err != nil {
+			t.Fatalf("fallback bytes must remain valid YAML: %v", err)
+		}
+		if parsed["final"] != "🚀 默认代理" {
+			t.Fatalf("unexpected fallback decoded value: %#v", parsed["final"])
+		}
+	})
+
+	t.Run("valid UTF-8 restoration returns readable output", func(t *testing.T) {
+		got := restoreReadableYAML(encoded, unescapeYAMLSupplementaryRunes)
+		want := []byte("version: 1\nfinal: '🚀 默认代理'\n")
+		if !bytes.Equal(got, want) {
+			t.Fatalf("expected readable UTF-8 YAML\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}

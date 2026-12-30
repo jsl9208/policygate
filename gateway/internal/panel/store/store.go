@@ -231,6 +231,28 @@ func SanitizeFlowCollectionComments(root *yaml.Node) bool {
 	return changed
 }
 
+// restoreReadableYAML applies transform to yaml.v3's encoded output and verifies
+// the result parses back as a single semantically equivalent YAML mapping. If
+// round-trip parsing or semantic verification fails, it conservatively falls back
+// to encoded so readability beautification can never block a valid save.
+func restoreReadableYAML(encoded []byte, transform func([]byte) []byte) []byte {
+	out := transform(encoded)
+	if bytes.Equal(out, encoded) {
+		return encoded
+	}
+	var checkDoc yaml.Node
+	checkDec := yaml.NewDecoder(bytes.NewReader(out))
+	if checkDec.Decode(&checkDoc) != nil || len(checkDoc.Content) != 1 ||
+		checkDoc.Content[0].Kind != yaml.MappingNode || checkDec.Decode(new(yaml.Node)) != io.EOF {
+		return encoded
+	}
+	var origVal, nextVal any
+	if yaml.Unmarshal(encoded, &origVal) != nil || checkDoc.Decode(&nextVal) != nil || !YAMLValuesEqual(origVal, nextVal) {
+		return encoded
+	}
+	return out
+}
+
 // CanonicalYAML keeps mapping order, comments and scalar quoting. Reject
 // multiple documents so a rewrite can never silently truncate a draft.
 func CanonicalYAML(raw []byte) ([]byte, error) {
@@ -258,18 +280,5 @@ func CanonicalYAML(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	encoded := buf.Bytes()
-	out := unescapeYAMLSupplementaryRunes(encoded)
-	if !bytes.Equal(out, encoded) {
-		var checkDoc yaml.Node
-		checkDec := yaml.NewDecoder(bytes.NewReader(out))
-		if checkDec.Decode(&checkDoc) != nil || len(checkDoc.Content) != 1 ||
-			checkDoc.Content[0].Kind != yaml.MappingNode || checkDec.Decode(new(yaml.Node)) != io.EOF {
-			return nil, errors.New("canonical YAML UTF-8 round-trip parse failed")
-		}
-		var origVal, nextVal any
-		if yaml.Unmarshal(encoded, &origVal) != nil || checkDoc.Decode(&nextVal) != nil || !YAMLValuesEqual(origVal, nextVal) {
-			return nil, errors.New("canonical YAML UTF-8 semantic verification failed")
-		}
-	}
-	return out, nil
+	return restoreReadableYAML(encoded, unescapeYAMLSupplementaryRunes), nil
 }

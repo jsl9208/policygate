@@ -61,8 +61,15 @@ test("decodePolicyYamlBytes and validatePolicyYamlText reject binary, invalid UT
   // Invalid UTF-8 sequence
   assert.throws(() => decodePolicyYamlBytes(new Uint8Array([0xff, 0xfe, 0x80])), /UTF-8/);
 
-  // C0 control character (0x07 BEL)
+  // C0 control character (0x07 BEL), DEL (0x7f), and C1 control range (0x80-0x9f)
   assert.throws(() => validatePolicyYamlText("version: 1\x07\n"), /控制字符/);
+  assert.throws(() => validatePolicyYamlText("version: 1\x7f\n"), /控制字符/);
+  assert.throws(() => validatePolicyYamlText("version: 1\u0080\n"), /控制字符/);
+  assert.throws(() => validatePolicyYamlText("version: 1\u0085\n"), /控制字符/);
+  assert.throws(() => validatePolicyYamlText("version: 1\u009f\n"), /控制字符/);
+
+  // Non-C1 printable character immediately above 0x9f (U+00A0 NBSP) remains allowed
+  assert.equal(validatePolicyYamlText("version: 1\n# ok\u00a0note\n"), "version: 1\n# ok\u00a0note\n");
 
   // Whitespace-only content
   assert.throws(() => validatePolicyYamlText("   \r\n\t  "), /为空/);
@@ -278,4 +285,39 @@ test("loadLatestPolicyYamlImport ignores stale consecutive imports and manual-ed
   lateAfterUnmount.resolveText("version: 1\nfinal: after-unmount\n");
   assert.equal(await p5, false);
   assert.deepEqual(loaded, ["version: 1\nfinal: second\n"]);
+  assert.deepEqual(errors, []);
+});
+
+test("loadLatestPolicyYamlImport invokes onError when latest import fails without token bump", async () => {
+  const tokenRef = { current: 0 };
+  const loaded = [];
+  const errors = [];
+
+  // 1. Validation error (e.g. C1 control char) with no concurrent token bump triggers onError.
+  const badBytes = new TextEncoder().encode("version: 1\u0085\n");
+  const ok1 = await loadLatestPolicyYamlImport(
+    makeMockFile(badBytes, "bad.yaml"),
+    tokenRef,
+    () => true,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  assert.equal(ok1, false);
+  assert.deepEqual(loaded, []);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /控制字符/);
+
+  // 2. Async file read rejection with no concurrent token bump also triggers onError.
+  const failing = makeDeferredFile("io-error.yaml");
+  const p = loadLatestPolicyYamlImport(
+    failing.file,
+    tokenRef,
+    () => true,
+    (t) => loaded.push(t),
+    (m) => errors.push(m)
+  );
+  failing.rejectWith(new Error("disk read interrupted"));
+  assert.equal(await p, false);
+  assert.deepEqual(loaded, []);
+  assert.deepEqual(errors.slice(1), ["disk read interrupted"]);
 });
