@@ -9,7 +9,7 @@ import (
 type compat struct {
 	version                                       string
 	seeds                                         obj
-	tailscale                                     bool
+	tailscale, anytls                             bool
 	modern, typed, resolver, tunArray             bool
 	removeInbound, removeOutbound                 bool
 	removeStrategy, removeDNSOutbound, removeRDRC bool
@@ -75,6 +75,7 @@ func compatibility(v any) compat {
 		initialPath:       ge(14) && flag("ruleset_initial_path", true),
 		seeds:             input.sub("options").sub("ruleset_seeds"),
 		tailscale:         ge(12) && m != nil && tags["with_tailscale"] && flag("tailscale_endpoint", true),
+		anytls:            ge(12),
 		tags:              tags,
 		tagsKnown:         len(tags) > 0 || input.yes("tags_known"),
 	}

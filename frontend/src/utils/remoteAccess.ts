@@ -74,6 +74,7 @@ export const REMOTE_ACCESS_ERROR_LABELS: Record<string, string> = {
   RA_EMERGENCY_DISABLED_LOCKED: "远程接入已处于紧急停用隔离态，请恢复管理员认证后重新发布洁净配置",
   RA_REVOCATIONS_UNREADABLE: "撤销记录无法读取或已损坏，已拒绝操作",
   RA_QUIC_TAG_MISSING: "目标网关 sing-box 缺少 with_quic 编译标签，禁止启用 Hysteria2",
+  RA_ANYTLS_VERSION_UNSUPPORTED: "目标网关 sing-box 版本低于 1.12.0，暂不支持 AnyTLS",
   RA_CERT_MISSING: "受管远程接入 TLS 证书链或私钥文件缺失",
   RA_CERT_INVALID: "外部证书校验未通过（域名 SAN、扩展用途、证书链或有效期不符合要求）",
   RA_CERT_EXPIRED: "外部证书已过期",
@@ -1097,6 +1098,47 @@ export function resolveQuicCapability(opts: {
   };
 }
 
+export interface AnyTLSCapabilityState {
+  known: boolean;
+  supported: boolean;
+  reason: string;
+}
+
+const SINGBOX_MAJOR_MINOR_RE = /^v?(\d+)\.(\d+)(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$/;
+
+function parseSingBoxMajorMinor(raw?: string | null): { major: number; minor: number } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+  const m = SINGBOX_MAJOR_MINOR_RE.exec(trimmed);
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]) };
+}
+
+export function resolveAnyTLSCapability(opts: {
+  preflight?: RemoteAccessGatewayPreflight | null;
+  kernelCaps?: GatewayCapabilitiesResponse | null;
+}): AnyTLSCapabilityState {
+  const candidates: Array<{ raw?: string | null; source: string }> = [
+    { raw: opts.preflight?.singbox_version, source: "网关预检" },
+    { raw: opts.kernelCaps?.detected_version, source: "内核能力探测" },
+    { raw: opts.kernelCaps?.effective_version, source: "目标内核版本" },
+  ];
+  for (const item of candidates) {
+    const parsed = parseSingBoxMajorMinor(item.raw);
+    if (!parsed) continue;
+    const supported = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 12);
+    return supported
+      ? { known: true, supported: true, reason: `${item.source}已确认 sing-box ${item.raw?.trim()} 支持 AnyTLS` }
+      : { known: true, supported: false, reason: `${item.source}显示 sing-box ${item.raw?.trim()} 低于 1.12.0，暂不可用 AnyTLS` };
+  }
+  return {
+    known: false,
+    supported: true,
+    reason: "AnyTLS 需要网关 sing-box 1.12+",
+  };
+}
+
 export interface ProtocolOption {
   value: RemoteAccessProtocol;
   label: string;
@@ -1107,12 +1149,22 @@ export interface ProtocolOption {
 
 export function getProtocolOptions(
   quic: QuicCapabilityState,
-  currentProtocol?: RemoteAccessProtocol
+  currentProtocol?: RemoteAccessProtocol,
+  anytls?: AnyTLSCapabilityState
 ): ProtocolOption[] {
   const hy2Disabled = !quic.supported && currentProtocol !== "hysteria2";
+  const anytlsSupported = anytls ? anytls.supported : true;
+  const anytlsDisabled = !anytlsSupported && currentProtocol !== "anytls";
   return [
     { value: "trojan", label: "Trojan + TLS（推荐）", transport: "TCP", disabled: false },
     { value: "vmess", label: "VMess + TLS (AEAD)", transport: "TCP", disabled: false },
+    {
+      value: "anytls",
+      label: anytlsSupported ? "AnyTLS + TLS" : "AnyTLS + TLS · 需 sing-box 1.12+",
+      transport: "TCP",
+      disabled: anytlsDisabled,
+      hint: anytlsSupported ? undefined : anytls?.reason,
+    },
     {
       value: "hysteria2",
       label: quic.supported ? "Hysteria2 (UDP/QUIC)" : "Hysteria2 (UDP/QUIC · 需 with_quic)",

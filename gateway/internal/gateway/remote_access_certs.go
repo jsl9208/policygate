@@ -2551,10 +2551,13 @@ func (m *CertManager) Preflight(ctx context.Context, req RemoteAccessPreflightRe
 	}
 	quicSupported := hasBuildTagInList(tags, "with_quic")
 	quicRequired := false
+	anytlsRequired := false
 	for _, ep := range req.Endpoints {
-		if strings.EqualFold(strings.TrimSpace(ep.Protocol), "hysteria2") {
+		switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
+		case "hysteria2":
 			quicRequired = true
-			break
+		case "anytls":
+			anytlsRequired = true
 		}
 	}
 
@@ -2597,11 +2600,18 @@ func (m *CertManager) Preflight(ctx context.Context, req RemoteAccessPreflightRe
 		return resp
 	}
 
-	// 2. Check with_quic build tag gate for Hysteria2
+	// 2. Check with_quic build tag gate for Hysteria2 and sing-box >= 1.12.0 gate for AnyTLS
 	if quicRequired && !quicSupported {
 		resp.ErrorCode = "RA_QUIC_TAG_MISSING"
 		resp.Error = "gateway sing-box binary is missing required with_quic build tag for Hysteria2"
 		return resp
+	}
+	if anytlsRequired {
+		if known, supported := singBoxSupportsAnyTLS(verInfo); known && !supported {
+			resp.ErrorCode = "RA_ANYTLS_VERSION_UNSUPPORTED"
+			resp.Error = "gateway sing-box version is below 1.12.0, which is required for AnyTLS"
+			return resp
+		}
 	}
 
 	// 3. Check port availability across the COMPLETE candidate endpoint set (detecting internal duplicates,
@@ -3435,10 +3445,13 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 	}
 	quicSupported := hasBuildTagInList(tags, "with_quic")
 	quicRequired := false
+	anytlsRequired := false
 	for _, ep := range req.Endpoints {
-		if strings.EqualFold(strings.TrimSpace(ep.Protocol), "hysteria2") {
+		switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
+		case "hysteria2":
 			quicRequired = true
-			break
+		case "anytls":
+			anytlsRequired = true
 		}
 	}
 
@@ -3509,6 +3522,13 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 		resp.ErrorCode = "RA_QUIC_TAG_MISSING"
 		resp.Error = "gateway sing-box binary is missing required with_quic build tag for Hysteria2"
 		return resp, 200
+	}
+	if anytlsRequired {
+		if known, supported := singBoxSupportsAnyTLS(verInfo); known && !supported {
+			resp.ErrorCode = "RA_ANYTLS_VERSION_UNSUPPORTED"
+			resp.Error = "gateway sing-box version is below 1.12.0, which is required for AnyTLS"
+			return resp, 200
+		}
 	}
 
 	if len(req.Endpoints) > 0 {
@@ -3891,6 +3911,14 @@ func hasBuildTagInList(tags []string, want string) bool {
 }
 
 func hasManagedHysteria2Inbound(doc map[string]any) bool {
+	return hasManagedInboundType(doc, "hysteria2")
+}
+
+func hasManagedAnyTLSInbound(doc map[string]any) bool {
+	return hasManagedInboundType(doc, "anytls")
+}
+
+func hasManagedInboundType(doc map[string]any, proto string) bool {
 	inbounds, ok := doc["inbounds"].([]any)
 	if !ok {
 		return false
@@ -3900,9 +3928,22 @@ func hasManagedHysteria2Inbound(doc map[string]any) bool {
 		if !ok || !isReservedRAInboundTag(asString(ib["tag"])) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(asString(ib["type"])), "hysteria2") {
+		if strings.EqualFold(strings.TrimSpace(asString(ib["type"])), proto) {
 			return true
 		}
 	}
 	return false
+}
+
+func singBoxSupportsAnyTLS(verInfo SingBoxVersionInfo) (known bool, supported bool) {
+	if verInfo.Capabilities.Semver != "" {
+		return true, verInfo.Capabilities.Major > 1 || (verInfo.Capabilities.Major == 1 && verInfo.Capabilities.Minor >= 12)
+	}
+	v := strings.TrimSpace(verInfo.Version)
+	if m := semverRe.FindStringSubmatch(v); len(m) >= 4 {
+		major, _ := strconv.Atoi(m[1])
+		minor, _ := strconv.Atoi(m[2])
+		return true, major > 1 || (major == 1 && minor >= 12)
+	}
+	return false, true
 }
