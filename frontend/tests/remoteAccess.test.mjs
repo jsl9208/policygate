@@ -365,19 +365,29 @@ test("AnyTLS protocol option, sing-box 1.12+ version gating, TCP collision and p
   assert.equal(unknownCap.known, false);
   assert.equal(unknownCap.supported, true);
 
-  // sing-box < 1.12 disables AnyTLS for new selections, but keeps existing draft selectable with warning
+  // sing-box < 1.12.0-alpha.10 (including 1.11.x and 1.12.0-alpha.1..9) disables AnyTLS for new selections
   const oldCap = resolveAnyTLSCapability({
     preflight: { ok: false, singbox_version: "1.11.15" },
   });
   assert.equal(oldCap.known, true);
   assert.equal(oldCap.supported, false);
+  const alpha9Cap = resolveAnyTLSCapability({
+    preflight: { ok: false, singbox_version: "1.12.0-alpha.9" },
+  });
+  assert.equal(alpha9Cap.known, true);
+  assert.equal(alpha9Cap.supported, false);
   const optsOld = getProtocolOptions(withQuic, "trojan", oldCap);
   const anytlsOld = optsOld.find((o) => o.value === "anytls");
   assert.equal(anytlsOld?.disabled, true);
   assert.equal(anytlsOld?.transport, "TCP");
   assert.equal(getProtocolOptions(withQuic, "anytls", oldCap).find((o) => o.value === "anytls")?.disabled, false);
 
-  // sing-box >= 1.12 enables AnyTLS
+  // sing-box >= 1.12.0-alpha.10 enables AnyTLS
+  const alpha10Cap = resolveAnyTLSCapability({
+    preflight: { ok: true, singbox_version: "1.12.0-alpha.10" },
+  });
+  assert.equal(alpha10Cap.known, true);
+  assert.equal(alpha10Cap.supported, true);
   const modernCap = resolveAnyTLSCapability({
     kernelCaps: { detected_version: "1.12.25", effective_version: "1.12" },
   });

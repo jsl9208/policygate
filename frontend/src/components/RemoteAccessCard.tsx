@@ -3684,7 +3684,7 @@ export function RemoteAccessCard({
                           </select>
                           {hy2Incompatible && (
                             <div className="text-[11px]" style={{ color: "var(--critical-ink)" }}>
-                              {quicCap.reason}，请切换为 Trojan、VMess 或 AnyTLS。
+                              {quicCap.reason}，请切换为 {anytlsCap.supported ? "Trojan、VMess 或 AnyTLS" : "Trojan 或 VMess"}。
                             </div>
                           )}
                           {anytlsIncompatible && (

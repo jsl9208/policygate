@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -3935,15 +3936,62 @@ func hasManagedInboundType(doc map[string]any, proto string) bool {
 	return false
 }
 
-func singBoxSupportsAnyTLS(verInfo SingBoxVersionInfo) (known bool, supported bool) {
-	if verInfo.Capabilities.Semver != "" {
-		return true, verInfo.Capabilities.Major > 1 || (verInfo.Capabilities.Major == 1 && verInfo.Capabilities.Minor >= 12)
+var anytlsSemverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$`)
+
+func semverSupportsAnyTLS(raw string) (known bool, supported bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "unknown") {
+		return false, true
 	}
-	v := strings.TrimSpace(verInfo.Version)
-	if m := semverRe.FindStringSubmatch(v); len(m) >= 4 {
-		major, _ := strconv.Atoi(m[1])
-		minor, _ := strconv.Atoi(m[2])
-		return true, major > 1 || (major == 1 && minor >= 12)
+	m := anytlsSemverRe.FindStringSubmatch(v)
+	if len(m) < 5 {
+		return false, true
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	patch := 0
+	if m[3] != "" {
+		patch, _ = strconv.Atoi(m[3])
+	}
+	if major != 1 {
+		return true, major > 1
+	}
+	if minor != 12 {
+		return true, minor > 12
+	}
+	if patch > 0 || m[4] == "" {
+		return true, true
+	}
+	return true, anytlsPrereleaseSupported(m[4])
+}
+
+// anytlsPrereleaseSupported reports whether a 1.12.0-<pre> prerelease is >= 1.12.0-alpha.10
+// (the sing-box release that introduced AnyTLS).
+func anytlsPrereleaseSupported(pre string) bool {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(pre)), ".")
+	if len(parts) == 0 || parts[0] == "" {
+		return false
+	}
+	id0 := parts[0]
+	if _, err := strconv.Atoi(id0); err == nil {
+		return false
+	}
+	if id0 != "alpha" {
+		return id0 > "alpha"
+	}
+	if len(parts) < 2 {
+		return false
+	}
+	n, err := strconv.Atoi(parts[1])
+	return err == nil && n >= 10
+}
+
+func singBoxSupportsAnyTLS(verInfo SingBoxVersionInfo) (known bool, supported bool) {
+	if known, supported := semverSupportsAnyTLS(verInfo.Capabilities.Semver); known {
+		return true, supported
+	}
+	if known, supported := semverSupportsAnyTLS(verInfo.Version); known {
+		return true, supported
 	}
 	return false, true
 }

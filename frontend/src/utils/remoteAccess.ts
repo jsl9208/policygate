@@ -1104,15 +1104,32 @@ export interface AnyTLSCapabilityState {
   reason: string;
 }
 
-const SINGBOX_MAJOR_MINOR_RE = /^v?(\d+)\.(\d+)(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$/;
+const SINGBOX_SEMVER_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/;
 
-function parseSingBoxMajorMinor(raw?: string | null): { major: number; minor: number } | null {
+function isAnyTLSPrereleaseSupported(prerelease: string): boolean {
+  const parts = prerelease.trim().toLowerCase().split(".");
+  if (!parts[0]) return false;
+  const id0 = parts[0];
+  if (/^\d+$/.test(id0)) return false;
+  if (id0 !== "alpha") return id0 > "alpha";
+  if (parts.length < 2 || !/^\d+$/.test(parts[1])) return false;
+  return Number(parts[1]) >= 10;
+}
+
+function parseSingBoxAnyTLSSupport(raw?: string | null): boolean | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
-  const m = SINGBOX_MAJOR_MINOR_RE.exec(trimmed);
+  const m = SINGBOX_SEMVER_RE.exec(trimmed);
   if (!m) return null;
-  return { major: Number(m[1]), minor: Number(m[2]) };
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = m[3] ? Number(m[3]) : 0;
+  const prerelease = m[4] || "";
+  if (major !== 1) return major > 1;
+  if (minor !== 12) return minor > 12;
+  if (patch > 0 || !prerelease) return true;
+  return isAnyTLSPrereleaseSupported(prerelease);
 }
 
 export function resolveAnyTLSCapability(opts: {
@@ -1125,9 +1142,8 @@ export function resolveAnyTLSCapability(opts: {
     { raw: opts.kernelCaps?.effective_version, source: "目标内核版本" },
   ];
   for (const item of candidates) {
-    const parsed = parseSingBoxMajorMinor(item.raw);
-    if (!parsed) continue;
-    const supported = parsed.major > 1 || (parsed.major === 1 && parsed.minor >= 12);
+    const supported = parseSingBoxAnyTLSSupport(item.raw);
+    if (supported === null) continue;
     return supported
       ? { known: true, supported: true, reason: `${item.source}已确认 sing-box ${item.raw?.trim()} 支持 AnyTLS` }
       : { known: true, supported: false, reason: `${item.source}显示 sing-box ${item.raw?.trim()} 低于 1.12.0，暂不可用 AnyTLS` };
