@@ -101,7 +101,7 @@ import {
   sourceBadgeMeta,
 } from "../utils/settingsMeta";
 import { deriveControlChannelBridge, deriveMonitorChannelBridge } from "../utils/uiHelpers";
-import { displayVer, isKernelTask } from "../utils/systemUpdate";
+import { displayVer, isKernelTask, shouldShowKernelUpdateBadge } from "../utils/systemUpdate";
 
 interface SystemSettingsProps {
   admin: boolean;
@@ -1326,7 +1326,7 @@ export function SystemSettings({
                       borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))",
                       color: "var(--accent)",
                     }
-                  : sysUpdate?.has_update || sysUpdate?.kernel?.has_update
+                  : sysUpdate?.has_update || shouldShowKernelUpdateBadge(sysUpdate?.kernel)
                     ? {
                         borderColor: "color-mix(in srgb, var(--good) 40%, var(--border))",
                         background: "color-mix(in srgb, var(--good-soft) 55%, var(--surface-1))",
@@ -1357,7 +1357,7 @@ export function SystemSettings({
                     {sysUpdate.latest_tag}
                   </span>
                 </>
-              ) : sysUpdate?.kernel?.has_update && sysUpdate.kernel.latest_tag ? (
+              ) : shouldShowKernelUpdateBadge(sysUpdate?.kernel) && sysUpdate?.kernel?.latest_tag ? (
                 <>
                   <span
                     className="w-1.5 h-1.5 rounded-full shrink-0"

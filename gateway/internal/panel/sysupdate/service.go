@@ -132,6 +132,7 @@ type Service struct {
 	LiveLinkPath          string
 	ModeFilePath          string
 	UpdaterPathUnit       string
+	UpdaterScriptPath     string
 	ManageBinPath         string
 	DockerEnvPath         string
 	ReleasesAPIURL        string
@@ -139,6 +140,7 @@ type Service struct {
 	KernelDir             string
 	SingBoxReleasesAPIURL string
 	KernelEnabled         *bool
+	ExpectedSlotUID       *uint32
 	KernelVersionFn       func() string
 	FreeSpaceFn           func(path string) (uint64, error)
 	BootstrapConfigPath   string

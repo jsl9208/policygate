@@ -85,6 +85,13 @@ export function isKernelTask(task?: Pick<SystemUpdateTask, "action"> | null): bo
   return task?.action === "kernel_upgrade" || task?.action === "kernel_rollback";
 }
 
+/** 仅当环境支持面板原地更新且未禁用内核检测时，才在右上角「系统更新」按钮点亮内核绿点与版本徽章（Docker/远端/禁用保持零打扰）。 */
+export function shouldShowKernelUpdateBadge(
+  kernel?: Pick<KernelUpdateInfo, "enabled" | "can_update" | "has_update" | "latest_tag"> | null
+): boolean {
+  return Boolean(kernel?.enabled && kernel?.can_update && kernel?.has_update && kernel?.latest_tag);
+}
+
 /** 将 sing-box 语义化升级跨度映射为轻量中文标签。 */
 export function resolveKernelSpanBadge(span?: KernelUpdateSpan): UpdateBadgeInfo | null {
   if (span === "patch") return { label: "补丁更新", tone: "good" };

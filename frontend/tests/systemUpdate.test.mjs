@@ -15,6 +15,7 @@ import {
   resolveKernelSpanBadge,
   resolveKernelUpdateBadge,
   resolveUpdateBadge,
+  shouldShowKernelUpdateBadge,
 } from "../src/utils/systemUpdate.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -143,12 +144,49 @@ test("kernel update helper badges, span classification, and manual confirm copy"
   assert.match(majorConfirm.caution || "", /5 个历史版本/);
 });
 
-test("SystemUpdateDrawer wires decoupled sing-box kernel update, 5-slot rollback, readonly command, stack/aio distinction, and manual-only auto-update copy", () => {
+test("shouldShowKernelUpdateBadge hides green dot badge for Docker, remote, and disabled environments", () => {
+  assert.equal(
+    shouldShowKernelUpdateBadge({ enabled: true, can_update: true, has_update: true, latest_tag: "v1.15.0" }),
+    true
+  );
+  assert.equal(
+    shouldShowKernelUpdateBadge({ enabled: true, can_update: false, has_update: true, latest_tag: "v1.15.0" }),
+    false
+  );
+  assert.equal(
+    shouldShowKernelUpdateBadge({ enabled: false, can_update: true, has_update: true, latest_tag: "v1.15.0" }),
+    false
+  );
+  assert.equal(
+    shouldShowKernelUpdateBadge({ enabled: true, can_update: true, has_update: false, latest_tag: "v1.15.0" }),
+    false
+  );
+  assert.equal(
+    shouldShowKernelUpdateBadge({ enabled: true, can_update: true, has_update: true, latest_tag: "" }),
+    false
+  );
+  assert.equal(shouldShowKernelUpdateBadge(null), false);
+
+  const settingsSrc = fs.readFileSync(
+    path.resolve(__dirname, "../src/pages/SystemSettings.tsx"),
+    "utf8"
+  );
+  assert.match(settingsSrc, /shouldShowKernelUpdateBadge\(sysUpdate\?\.kernel\)/);
+  assert.doesNotMatch(settingsSrc, /sysUpdate\?\.has_update \|\| sysUpdate\?\.kernel\?\.has_update/);
+});
+
+test("SystemUpdateDrawer wires decoupled sing-box kernel update, 5-slot rollback, readonly command, stack/aio distinction, dual-theme contrast, and manual-only copy", () => {
   const drawerSrc = fs.readFileSync(
     path.resolve(__dirname, "../src/components/SystemUpdateDrawer.tsx"),
     "utf8"
   );
   assert.match(drawerSrc, /sing-box 内核/);
+  assert.match(drawerSrc, /定期检查，仅手动安装/);
+  assert.doesNotMatch(drawerSrc, /仅支持手动检查与触发更新/);
+  assert.doesNotMatch(drawerSrc, /--warning-border/);
+  assert.match(drawerSrc, /color-mix\(in srgb, var\(--warning\) 42%, transparent\)/);
+  assert.match(drawerSrc, /background:\s*"var\(--warning\)"[\s\S]*color:\s*"#1c1400"/);
+  assert.doesNotMatch(drawerSrc, /max-h-40/);
   assert.match(drawerSrc, /api\.checkKernelUpdate/);
   assert.match(drawerSrc, /api\.applyKernelUpdate/);
   assert.match(drawerSrc, /api\.rollbackKernelUpdate/);

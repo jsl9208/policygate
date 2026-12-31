@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # PolicyGate 独立受控系统更新执行器（由 policygate-updater.path 按需触发）。
 # 运行在独立 systemd cgroup 中，重启 policygate-panel / policygate-gateway 时不受中断。
+# POLICYGATE_UPDATER_CAPABILITIES=app,kernel_v1
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+app_dir=${POLICYGATE_APP_DIR:-/opt/policygate}
 data_dir=${DATA_DIR:-/var/lib/policygate/data}
 secrets_dir=${SECRETS_DIR:-/var/lib/policygate/secrets}
 etc_dir=${POLICYGATE_ETC_DIR:-/etc/policygate}
+state_dir=${POLICYGATE_STATE_DIR:-/var/lib/policygate-gateway}
 updater_dir="$data_dir/updater"
 req_file="$updater_dir/request.env"
 status_file="$updater_dir/status.json"
@@ -16,6 +19,7 @@ manage_bin=${POLICYGATE_MANAGE_BIN:-/usr/local/bin/policygate-manage}
 official_repo="https://github.com/jsl9208/policygate/releases"
 singbox_api="https://api.github.com/repos/SagerNet/sing-box/releases/tags"
 max_kernel_archive_bytes=83886080
+updater_min_free_kib=${POLICYGATE_UPDATER_MIN_FREE_KIB:-307200}
 
 # 防止目录或符号链接被篡改，且严格要求属主为 root
 if [[ ! -d $updater_dir || -L $updater_dir || $(stat -c %u "$updater_dir") != 0 ]]; then
@@ -72,24 +76,328 @@ write_status() {
     fi
 }
 
-# 读取有效代理地址：优先环境变量 SUB_FETCH_PROXY，其次读取 root 属主的 runtime_settings.json
+valid_explicit_proxy() {
+    local raw=${1:-}
+    [[ $raw =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]] || return 1
+    [[ $raw != *$'\n'* && $raw != *$'\r'* ]]
+}
+
+read_root_env_value() {
+    local key=$1 env_file="$etc_dir/policygate.env"
+    [[ -d $etc_dir && ! -L $etc_dir && $(stat -c %u "$etc_dir") == 0 ]] || return 0
+    [[ -f $env_file && ! -L $env_file && $(stat -c %u "$env_file") == 0 ]] || return 0
+    awk -v key="$key" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { printf "%s", v }' "$env_file"
+}
+
+read_root_json_string() {
+    local file=$1 key=$2
+    [[ -f $file && ! -L $file && $(stat -c %u "$file") == 0 ]] || return 0
+    awk -v key="$key" '
+    {
+        pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+        if (match($0, pat)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub("^[^:]*:[[:space:]]*\"", "", s)
+            sub("\"$", "", s)
+            print s
+            exit 0
+        }
+    }' "$file"
+}
+
+# 从 root 属主的 sing-box 配置文件中提取首个可用的非 TLS 本地回环/通配 mixed 或 http 入站代理（纯 awk，兼容 gawk/mawk）。
+# 返回码：0=找到可用本地代理；2=文件中存在 authoritative inbounds 字段但无可用入站；1=无 inbounds 字段。
+extract_local_gateway_proxy_from_file() {
+    local cfg=$1
+    [[ -f $cfg && ! -L $cfg && $(stat -c %u "$cfg") == 0 ]] || return 1
+    local fsize
+    fsize=$(stat -c %s "$cfg" 2>/dev/null || echo 0)
+    [[ $fsize =~ ^[0-9]+$ ]] && (( fsize > 0 && fsize <= 16777216 )) || return 1
+    LC_ALL=C awk '
+    BEGIN {
+        for (i = 1; i < 256; i++) {
+            ord[sprintf("%c", i)] = i
+        }
+    }
+    function pct_encode(str,   res, i, ch, code) {
+        res = ""
+        for (i = 1; i <= length(str); i++) {
+            ch = substr(str, i, 1)
+            if (ch ~ /^[A-Za-z0-9._~-]$/) {
+                res = res ch
+            } else {
+                code = ord[ch]
+                res = res sprintf("%%%02X", code)
+            }
+        }
+        return res
+    }
+    function json_unescape(s,   res, i, c, n) {
+        res = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+                i++
+                c = substr(s, i, 1)
+                if (c == "\"" || c == "\\" || c == "/") res = res c
+                else if (c == "t") res = res "\t"
+                else res = res c
+            } else {
+                res = res c
+            }
+        }
+        return res
+    }
+    function extract_str(obj, key,   pat, m) {
+        pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"(\\\\.|[^\"\\\\])*\""
+        if (!match(obj, pat)) return ""
+        m = substr(obj, RSTART, RLENGTH)
+        sub("^[^:]*:[[:space:]]*\"", "", m)
+        sub("\"$", "", m)
+        return json_unescape(m)
+    }
+    function has_key(obj, key) {
+        return match(obj, "\"" key "\"[[:space:]]*:") > 0
+    }
+    function extract_subblock(src, key, open_ch, close_ch,   pat, rest, pos, n, i, c, in_str, esc, d, out) {
+        pat = "\"" key "\"[[:space:]]*:"
+        if (!match(src, pat)) return ""
+        rest = substr(src, RSTART + RLENGTH)
+        pos = index(rest, open_ch)
+        if (pos == 0) return ""
+        # 确保 key 冒号后到 open_ch 之间只有空白
+        if (substr(rest, 1, pos - 1) !~ /^[[:space:]]*$/) return ""
+        n = length(rest)
+        in_str = 0; esc = 0; d = 0; out = ""
+        for (i = pos; i <= n; i++) {
+            c = substr(rest, i, 1)
+            out = out c
+            if (in_str) {
+                if (esc) { esc = 0 }
+                else if (c == "\\") { esc = 1 }
+                else if (c == "\"") { in_str = 0 }
+                continue
+            }
+            if (c == "\"") { in_str = 1; continue }
+            if (c == open_ch) { d++ }
+            else if (c == close_ch) {
+                d--
+                if (d == 0) return out
+            }
+        }
+        return ""
+    }
+    { buf = buf $0 "\n" }
+    END {
+        arr = extract_subblock(buf, "inbounds", "[", "]")
+        if (arr == "") exit 1
+        n = length(arr)
+        in_str = 0; esc = 0; depth = 0; top = ""
+        mixed_url = ""; http_url = ""
+        for (i = 2; i < n; i++) {
+            c = substr(arr, i, 1)
+            if (in_str) {
+                if (depth >= 1) top = top c
+                if (esc) { esc = 0 }
+                else if (c == "\\") { esc = 1 }
+                else if (c == "\"") { in_str = 0 }
+                continue
+            }
+            if (c == "\"") {
+                in_str = 1
+                if (depth >= 1) top = top c
+                continue
+            }
+            if (c == "{") {
+                depth++
+                if (depth == 1) top = "{"
+                else top = top c
+            } else if (c == "}") {
+                if (depth >= 1) top = top c
+                if (depth == 1) {
+                    tp = extract_str(top, "type")
+                    if (tp == "mixed" || tp == "http") {
+                        tls_blk = extract_subblock(top, "tls", "{", "}")
+                        if (tls_blk != "" && match(tls_blk, /"enabled"[[:space:]]*:[[:space:]]*true/)) {
+                            top = ""; depth--; continue
+                        }
+                        if (!match(top, /"listen_port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                            top = ""; depth--; continue
+                        }
+                        pstr = substr(top, RSTART, RLENGTH)
+                        sub(/^[^:]*:[[:space:]]*/, "", pstr)
+                        port = pstr + 0
+                        if (port < 1 || port > 65535) {
+                            top = ""; depth--; continue
+                        }
+                        listen = ""
+                        if (has_key(top, "listen")) {
+                            listen = extract_str(top, "listen")
+                        }
+                        host = ""
+                        if (listen == "" || listen == "127.0.0.1" || listen == "localhost" || listen == "0.0.0.0" || listen == "::") {
+                            host = "127.0.0.1"
+                        } else if (listen == "::1") {
+                            host = "[::1]"
+                        } else {
+                            top = ""; depth--; continue
+                        }
+                        auth_prefix = ""
+                        if (has_key(top, "users")) {
+                            ublk = extract_subblock(top, "users", "[", "]")
+                            if (ublk == "") {
+                                top = ""; depth--; continue
+                            }
+                            if (match(ublk, /\{/)) {
+                                # 提取首个用户对象
+                                ustart = RSTART
+                                udepth = 0; uin = 0; uesc = 0; uobj = ""
+                                for (j = ustart; j <= length(ublk); j++) {
+                                    uc = substr(ublk, j, 1)
+                                    uobj = uobj uc
+                                    if (uin) {
+                                        if (uesc) { uesc = 0 }
+                                        else if (uc == "\\") { uesc = 1 }
+                                        else if (uc == "\"") { uin = 0 }
+                                        continue
+                                    }
+                                    if (uc == "\"") { uin = 1; continue }
+                                    if (uc == "{") udepth++
+                                    else if (uc == "}") {
+                                        udepth--
+                                        if (udepth == 0) break
+                                    }
+                                }
+                                if (!has_key(uobj, "username") || !has_key(uobj, "password")) {
+                                    top = ""; depth--; continue
+                                }
+                                uname = extract_str(uobj, "username")
+                                upass = extract_str(uobj, "password")
+                                auth_prefix = pct_encode(uname) ":" pct_encode(upass) "@"
+                            }
+                        }
+                        cand = "http://" auth_prefix host ":" port
+                        if (tp == "mixed" && mixed_url == "") mixed_url = cand
+                        else if (tp == "http" && http_url == "") http_url = cand
+                    }
+                    top = ""
+                }
+                depth--
+            } else if (depth >= 1) {
+                top = top c
+            }
+        }
+        if (mixed_url != "") { print mixed_url; exit 0 }
+        if (http_url != "") { print http_url; exit 0 }
+        exit 2
+    }' "$cfg"
+}
+
+resolve_local_gateway_proxy() {
+    local rt="$secrets_dir/runtime_settings.json"
+    if [[ -d $secrets_dir && ! -L $secrets_dir && $(stat -c %u "$secrets_dir") == 0 && -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
+        local dep_mode gw_driver gw_ctl_url
+        dep_mode=$(read_root_json_string "$rt" "deployment_mode")
+        gw_driver=$(read_root_json_string "$rt" "gateway_driver")
+        gw_ctl_url=$(read_root_json_string "$rt" "gateway_ctl_url")
+        if [[ $dep_mode == client_only ]]; then
+            return 0
+        fi
+        if [[ -n $gw_driver && $gw_driver != native_agent ]]; then
+            return 0
+        fi
+        if [[ -n $gw_ctl_url && ! $gw_ctl_url =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$ ]]; then
+            return 0
+        fi
+    fi
+
+    local cand="" rc=0 live_dir="$data_dir/live"
+    if [[ -d $live_dir && ! -L $live_dir && $(stat -c %u "$live_dir") == 0 && -f $live_dir/sing-box.json ]]; then
+        if cand=$(extract_local_gateway_proxy_from_file "$live_dir/sing-box.json"); then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ $rc == 0 && $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+        # live/sing-box.json 含有 authoritative inbounds 字段时不再回退至旧 overlay
+        if [[ $rc == 2 ]]; then
+            return 0
+        fi
+    fi
+
+    if [[ -d $data_dir && ! -L $data_dir && $(stat -c %u "$data_dir") == 0 && -f $data_dir/singbox-overlay.json ]]; then
+        if cand=$(extract_local_gateway_proxy_from_file "$data_dir/singbox-overlay.json"); then
+            if [[ $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+    fi
+
+    if [[ -d $state_dir && ! -L $state_dir && $(stat -c %u "$state_dir") == 0 && -f $state_dir/config.json ]]; then
+        if cand=$(extract_local_gateway_proxy_from_file "$state_dir/config.json"); then
+            if [[ $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+    fi
+}
+
+# 读取有效代理地址（明确优先级）：
+# 1. 显式 SUB_FETCH_PROXY（环境变量或 root 属主 policygate.env）
+# 2. root 属主 runtime_settings.json 中的 sub_fetch_proxy
+# 3. 显式 GATEWAY_PROXY_URL（环境变量或 root 属主 policygate.env）
+# 4. 受控本地 loopback 网关 mixed/http 入站自动回退（仅限本机原生网关与 loopback 地址）
 resolve_fetch_proxy() {
-    if [[ ${SUB_FETCH_PROXY:-} =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
+    local val=""
+    if valid_explicit_proxy "${SUB_FETCH_PROXY:-}"; then
         printf '%s' "$SUB_FETCH_PROXY"
         return 0
     fi
-    local rt="$secrets_dir/runtime_settings.json"
-    if [[ ! -d $secrets_dir || -L $secrets_dir || $(stat -c %u "$secrets_dir") != 0 ]]; then
-        return 0
-    fi
-    if [[ ! -f $rt || -L $rt || $(stat -c %u "$rt") != 0 ]]; then
-        return 0
-    fi
-    local val
-    val=$(sed -nE 's/.*"sub_fetch_proxy"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$rt" | head -n 1 || true)
-    if [[ $val =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]]; then
+    val=$(read_root_env_value "SUB_FETCH_PROXY")
+    if valid_explicit_proxy "$val"; then
         printf '%s' "$val"
+        return 0
     fi
+    local rt="$secrets_dir/runtime_settings.json"
+    if [[ -d $secrets_dir && ! -L $secrets_dir && $(stat -c %u "$secrets_dir") == 0 && -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
+        val=$(read_root_json_string "$rt" "sub_fetch_proxy")
+        if valid_explicit_proxy "$val"; then
+            printf '%s' "$val"
+            return 0
+        fi
+    fi
+    if valid_explicit_proxy "${GATEWAY_PROXY_URL:-}"; then
+        printf '%s' "$GATEWAY_PROXY_URL"
+        return 0
+    fi
+    val=$(read_root_env_value "GATEWAY_PROXY_URL")
+    if valid_explicit_proxy "$val"; then
+        printf '%s' "$val"
+        return 0
+    fi
+    resolve_local_gateway_proxy
+}
+
+create_verify_dir() {
+    local action=$1 target=$2
+    if [[ ! -d $app_dir || -L $app_dir || $(stat -c %u "$app_dir") != 0 ]]; then
+        write_status "$req_id" "$action" "failed" "$target" 0 "应用安装目录异常，已中止校验" "$req_source" false "拒绝在非法或非 root 属主的 $app_dir 下创建校验目录"
+        return 1
+    fi
+    local avail_kib
+    avail_kib=$(df -Pk "$app_dir" | awk 'NR==2 {print $4}')
+    if [[ ! $avail_kib =~ ^[0-9]+$ ]] || (( avail_kib < updater_min_free_kib )); then
+        write_status "$req_id" "$action" "failed" "$target" 0 "磁盘可用空间不足（$app_dir 所在卷至少需要 300 MiB 可用空间）" "$req_source" false "工作卷 $app_dir 可用空间不足（当前 ${avail_kib:-0} KiB）"
+        return 1
+    fi
+    verify_dir=$(mktemp -d "$app_dir/.updater-verify.XXXXXXXX")
+    chmod 700 "$verify_dir"
 }
 
 # 从官方固定地址独立拉取 SHA256SUMS，绝不盲信面板侧写入的校验文件；
@@ -318,10 +626,9 @@ if [[ $req_action == upgrade ]]; then
 
         # root 侧独立向官方 GitHub Releases 拉取 SHA256SUMS 并核验压缩包，防止面板侧伪造包与校验文件
         write_status "$req_id" "upgrade" "running" "$req_version" 50 "正在从官方源独立核验更新包 SHA256..." "$req_source" false ""
-        verify_dir=$(mktemp -d /run/policygate-verify.XXXXXXXX)
-        chmod 700 "$verify_dir"
+        create_verify_dir "upgrade" "$req_version" || exit 1
         if ! fetch_official_sums "$req_version" "$verify_dir/SHA256SUMS"; then
-            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "无法从官方源独立获取 SHA256SUMS 校验文件" "$req_source" false "独立拉取官方 SHA256SUMS 失败"
+            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "无法从官方源独立获取 SHA256SUMS 校验文件（受限网络请检查 sub_fetch_proxy / GATEWAY_PROXY_URL 或本地网关入站）" "$req_source" false "独立拉取官方 SHA256SUMS 失败"
             exit 1
         fi
         expected_sha=$(awk -v name="$req_pkg_file" '{f=$2; sub(/^\*/, "", f); if (f==name) print $1}' "$verify_dir/SHA256SUMS" | head -n 1)
@@ -411,12 +718,11 @@ elif [[ $req_action == kernel_upgrade ]]; then
         exit 1
     fi
 
-    # 全部供应链校验与解包在停止/重启网关之前完成，杜绝代理自举死锁
+    # 全部供应链校验与解包在停止/重启网关之前完成，杜绝代理自举死锁；在 /opt/policygate 同卷私有目录解包，避免 /run 空间不足或 noexec
     write_status "$req_id" "kernel_upgrade" "running" "$target_tag" 50 "正在从官方 GitHub API 独立核验 sing-box 资产摘要..." "$req_source" false ""
-    verify_dir=$(mktemp -d /run/policygate-verify.XXXXXXXX)
-    chmod 700 "$verify_dir"
+    create_verify_dir "kernel_upgrade" "$target_tag" || exit 1
     if ! fetch_official_singbox_release "$req_ver_clean" "$verify_dir/release.json"; then
-        write_status "$req_id" "kernel_upgrade" "failed" "$target_tag" 0 "无法从官方源独立获取 sing-box Release 摘要" "$req_source" false "独立拉取官方 sing-box Release 失败"
+        write_status "$req_id" "kernel_upgrade" "failed" "$target_tag" 0 "无法从官方源独立获取 sing-box Release 摘要（受限网络请检查 sub_fetch_proxy / GATEWAY_PROXY_URL 或本地网关入站）" "$req_source" false "独立拉取官方 sing-box Release 失败"
         exit 1
     fi
     official_digest=$(extract_asset_sha256_digest "$verify_dir/release.json" "$want_archive" || true)

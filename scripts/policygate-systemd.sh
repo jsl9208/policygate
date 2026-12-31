@@ -924,6 +924,9 @@ finish() {
         else
             echo "Recovery failed. Check journalctl -eu 'policygate-*', then policygate-manage rollback --to ${snapshot##*/}" >&2
         fi
+    elif [[ $result != 0 && $action == install && -n $stage && -L $live && -z $staged_prev_target ]]; then
+        staged_slot_active=0
+        echo "Inspect systemctl status 'policygate-*'. Keeping verified sing-box kernel at $kernel_current; after correction run systemctl restart ${units[*]} or policygate-manage uninstall --keep-data" >&2
     elif [[ $result != 0 && $staged_slot_active == 1 && $staged_slot_committed == 0 ]]; then
         local rb_prev=$staged_prev_target
         local rb_ver=$staged_prev_ver
@@ -1150,7 +1153,12 @@ kernel_rollback() {
 
     local slot_dir="$kernel_dir/v$kernel_target_ver"
     [[ -d $slot_dir && ! -L $slot_dir && $(stat -c %u "$slot_dir") == 0 ]] || fail "Target kernel slot not found: v$kernel_target_ver"
-    [[ -f $slot_dir/sing-box && ! -L $slot_dir/sing-box && -x $slot_dir/sing-box ]] || fail "Target kernel binary missing in v$kernel_target_ver"
+    [[ -f $slot_dir/sing-box && ! -L $slot_dir/sing-box && -x $slot_dir/sing-box && $(stat -c %u "$slot_dir/sing-box") == 0 ]] || fail "Target kernel binary missing or unsafe owner in v$kernel_target_ver"
+    [[ -f $slot_dir/meta.json && ! -L $slot_dir/meta.json && $(stat -c %u "$slot_dir/meta.json") == 0 ]] || fail "Target kernel metadata missing or unsafe owner in v$kernel_target_ver"
+
+    local expected_sha
+    expected_sha=$(read_meta_field "$slot_dir/meta.json" "sha256")
+    [[ $expected_sha =~ ^[[:xdigit:]]{64}$ ]] || fail "Target kernel slot v$kernel_target_ver meta.json missing valid sha256"
 
     local prev_target="" prev_ver="" real_target=""
     real_target=$(readlink -f "$slot_dir" 2>/dev/null || echo "$slot_dir")
@@ -1168,7 +1176,7 @@ kernel_rollback() {
         fi
     fi
 
-    verify_singbox_binary "$slot_dir/sing-box" "$kernel_target_ver" ""
+    verify_singbox_binary "$slot_dir/sing-box" "$kernel_target_ver" "$expected_sha"
     validate_kernel_configs "$slot_dir/sing-box"
 
     staged_slot_active=1
@@ -1180,13 +1188,13 @@ kernel_rollback() {
     staged_prev_ver=$prev_ver
     kernel_tx_needs_restart=1
     echo "Kernel activation started: v$probed_singbox_version" >&2
-    write_kernel_meta "$slot_dir" "$probed_singbox_version" "$probed_singbox_sha256" "$probed_singbox_tags" 1
     switch_kernel_current "$slot_dir"
 
     if ! restart_kernel_unit || ! wait_kernel_ready "$probed_singbox_version"; then
         echo "Kernel rollback activation failed for v$probed_singbox_version" >&2
         fail "Kernel rollback to v$probed_singbox_version failed readiness"
     fi
+    write_kernel_meta "$slot_dir" "$probed_singbox_version" "$probed_singbox_sha256" "$probed_singbox_tags" 1
     commit_staged_kernel_slot
     echo "Kernel rollback complete: v$probed_singbox_version"
 }

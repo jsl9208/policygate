@@ -344,6 +344,9 @@ func TestKernelCheckAndFailClosedSupplyChain(t *testing.T) {
 }
 
 func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux ELF 执行预检测试需在 Linux 宿主机运行")
+	}
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		t.Skipf("跳过不支持架构: %s", runtime.GOARCH)
 	}
@@ -522,12 +525,24 @@ func TestKernelUpgradePipelineRollbackAndMutualExclusion(t *testing.T) {
 		}
 	}
 
-	// 互斥验证：内核更新运行期间，PolicyGate 升级/回退均必须拒绝
-	if _, err := svc.StartUpgrade("", "manual"); err == nil {
-		t.Fatal("内核更新进行中应阻止 PolicyGate 升级")
+	// 互斥验证：先写入合法的主程序 Release 缓存与历史备份快照，确保 StartUpgrade/StartRollback 绝不会因缺前置数据提前失败，
+	// 从而真实命中并断言「正在进行」并发互斥锁错误。
+	if err := svc.saveCache(ReleaseCache{
+		CheckedAt: time.Now().UTC().Format(time.RFC3339),
+		Latest: &ReleaseInfo{
+			Tag:         "v2.9.9",
+			Version:     "2.9.9",
+			PublishedAt: time.Now().UTC().Format(time.RFC3339),
+		},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := svc.StartRollback(""); err == nil {
-		t.Fatal("内核更新进行中应阻止 PolicyGate 回退")
+	writeValidBackupSlot(t, svc.SystemBackupsDir, "20261229T120000123456789Z", "stack", "policygate 2.0.0 (linux/amd64) role=panel", false)
+	if _, err := svc.StartUpgrade("", "manual"); err == nil || !strings.Contains(err.Error(), "正在进行") {
+		t.Fatalf("内核更新进行中应因并发互斥阻止 PolicyGate 升级，实际: %v", err)
+	}
+	if _, err := svc.StartRollback(""); err == nil || !strings.Contains(err.Error(), "正在进行") {
+		t.Fatalf("内核更新进行中应因并发互斥阻止 PolicyGate 回退，实际: %v", err)
 	}
 
 	// 模拟守护进程执行完成并写回 status.json -> 应自动触发 OnKernelChanged 清除能力缓存
@@ -877,30 +892,306 @@ func TestKernelAutoUpdateGuardrailAndEnvBoundaries(t *testing.T) {
 		t.Fatalf("aio 模式 KernelView 字段异常: %+v", aioView)
 	}
 	// 验证 aio 模式下内核回滚任务文案明确告知面板短暂断连，绝不宣称「面板保持在线」
-	aioKernelDir := filepath.Join(aioRoot, "kernel")
-	aioSvc.KernelDir = aioKernelDir
-	aioSvc.BootstrapConfigPath = filepath.Join(aioRoot, "bootstrap.json")
-	aioSvc.GatewayConfigPath = filepath.Join(aioRoot, "config.json")
-	_ = os.WriteFile(aioSvc.BootstrapConfigPath, []byte(`{"log":{}}`), 0o600)
-	_ = os.WriteFile(aioSvc.GatewayConfigPath, []byte(`{"log":{}}`), 0o600)
-	allTags := strings.Join(requiredSingBoxBuildTags, ",")
-	bin12 := buildFakeStaticSingBox(t, "1.14.12", allTags)
-	bin09 := buildFakeStaticSingBox(t, "1.14.9", allTags)
-	slot12 := filepath.Join(aioKernelDir, "v1.14.12")
-	slot09 := filepath.Join(aioKernelDir, "v1.14.9")
+	if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+		aioSvc.Arch = runtime.GOARCH
+		aioKernelDir := filepath.Join(aioRoot, "kernel")
+		aioSvc.KernelDir = aioKernelDir
+		aioSvc.BootstrapConfigPath = filepath.Join(aioRoot, "bootstrap.json")
+		aioSvc.GatewayConfigPath = filepath.Join(aioRoot, "config.json")
+		_ = os.WriteFile(aioSvc.BootstrapConfigPath, []byte(`{"log":{}}`), 0o600)
+		_ = os.WriteFile(aioSvc.GatewayConfigPath, []byte(`{"log":{}}`), 0o600)
+		allTags := strings.Join(requiredSingBoxBuildTags, ",")
+		bin12 := buildFakeStaticSingBox(t, "1.14.12", allTags)
+		bin09 := buildFakeStaticSingBox(t, "1.14.9", allTags)
+		slot12 := filepath.Join(aioKernelDir, "v1.14.12")
+		slot09 := filepath.Join(aioKernelDir, "v1.14.9")
+		_ = os.MkdirAll(slot12, 0o755)
+		_ = os.MkdirAll(slot09, 0o755)
+		b12, _ := os.ReadFile(bin12)
+		b09, _ := os.ReadFile(bin09)
+		_ = os.WriteFile(filepath.Join(slot12, "sing-box"), b12, 0o755)
+		_ = os.WriteFile(filepath.Join(slot09, "sing-box"), b09, 0o755)
+		sum12 := sha256.Sum256(b12)
+		sum09 := sha256.Sum256(b09)
+		m12, _ := json.Marshal(KernelSlotMeta{Version: "1.14.12", SHA256: hex.EncodeToString(sum12[:]), InstalledAt: "2026-12-30T00:00:00Z", LastUsedAt: "2026-12-30T00:00:00Z"})
+		m09, _ := json.Marshal(KernelSlotMeta{Version: "1.14.9", SHA256: hex.EncodeToString(sum09[:]), InstalledAt: "2026-12-29T00:00:00Z", LastUsedAt: "2026-12-29T00:00:00Z"})
+		_ = os.WriteFile(filepath.Join(slot12, "meta.json"), m12, 0o644)
+		_ = os.WriteFile(filepath.Join(slot09, "meta.json"), m09, 0o644)
+		_ = os.Symlink(slot12, filepath.Join(aioKernelDir, "current"))
+		aioTask, err := aioSvc.StartKernelRollback("1.14.9")
+		if err != nil {
+			t.Fatalf("aio StartKernelRollback 失败: %v", err)
+		}
+		if !strings.Contains(aioTask.Message, "AIO") || strings.Contains(aioTask.Message, "面板保持在线") {
+			t.Fatalf("aio 模式内核回滚文案不准确: %s", aioTask.Message)
+		}
+	}
+}
+
+func makeRealisticLargeSingBoxRelease(tag, baseURL, amd64Digest, arm64Digest string, fillerAssets int) ghKernelRelease {
+	ver := NormalizeVersion(tag)
+	assets := make([]ghKernelAsset, 0, fillerAssets+2)
+	padding := strings.Repeat("x", 9000)
+	for i := 0; i < fillerAssets; i++ {
+		name := fmt.Sprintf("sing-box-%s-extra-platform-%03d-%s.tar.gz", ver, i, padding[:24])
+		assets = append(assets, ghKernelAsset{
+			Name:               name,
+			BrowserDownloadURL: fmt.Sprintf("%s/download/%s/%s?pad=%s", baseURL, tag, name, padding),
+			Digest:             "sha256:" + strings.Repeat("f", 64),
+			Size:               25 << 20,
+		})
+	}
+	assets = append(assets,
+		ghKernelAsset{
+			Name:               kernelAssetNameFor(ver, "amd64"),
+			BrowserDownloadURL: fmt.Sprintf("%s/download/%s/%s", baseURL, tag, kernelAssetNameFor(ver, "amd64")),
+			Digest:             amd64Digest,
+			Size:               28 << 20,
+		},
+		ghKernelAsset{
+			Name:               kernelAssetNameFor(ver, "arm64"),
+			BrowserDownloadURL: fmt.Sprintf("%s/download/%s/%s", baseURL, tag, kernelAssetNameFor(ver, "arm64")),
+			Digest:             arm64Digest,
+			Size:               27 << 20,
+		},
+	)
+	return ghKernelRelease{
+		TagName:     tag,
+		PublishedAt: "2026-12-30T10:00:00Z",
+		Body:        "## What's Changed\n* fix: large release payload test",
+		Assets:      assets,
+	}
+}
+
+func TestKernelReleasesLargePayloadAndLatestFallback(t *testing.T) {
+	amd64Digest := "sha256:" + strings.Repeat("a", 64)
+	arm64Digest := "sha256:" + strings.Repeat("b", 64)
+
+	// Case 1: /releases/latest 返回含 180+ 资产、体积 >1.5 MiB（超过原 1 MiB 上限）的真实体量 Release
+	var latestHits, listHits atomic.Int32
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/SagerNet/sing-box/releases/latest":
+			latestHits.Add(1)
+			rel := makeRealisticLargeSingBoxRelease("v1.15.2", ts.URL, amd64Digest, arm64Digest, 180)
+			raw, _ := json.Marshal(rel)
+			if len(raw) <= maxReleaseAPIBytes {
+				t.Errorf("测试夹具单条 Release 体积过小（%d bytes），未能验证突破原 1 MiB 限制", len(raw))
+			}
+			_, _ = w.Write(raw)
+		case "/repos/SagerNet/sing-box/releases":
+			listHits.Add(1)
+			http.Error(w, "should not paginate when /releases/latest is valid", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	svc, root := newTestService(t, true)
+	svc.KernelEnabled = boolPtr(true)
+	svc.KernelDir = filepath.Join(root, "kernel")
+	svc.KernelVersionFn = func() string { return "1.14.9" }
+	svc.SingBoxReleasesAPIURL = ts.URL + "/repos/SagerNet/sing-box/releases"
+
+	view, err := svc.CheckKernelNow(context.Background())
+	if err != nil {
+		t.Fatalf("大体积 /releases/latest 检查失败: %v", err)
+	}
+	if latestHits.Load() != 1 || listHits.Load() != 0 {
+		t.Fatalf("应仅命中 /releases/latest 一次而不翻页: latest=%d list=%d", latestHits.Load(), listHits.Load())
+	}
+	kv, _ := view["kernel"].(api.M)
+	if kv["latest_version"] != "1.15.2" || kv["asset_ready"] != true || kv["has_update"] != true {
+		t.Fatalf("大体积 /releases/latest 视图异常: %+v", kv)
+	}
+	cacheRaw, err := os.ReadFile(svc.kernelCachePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cacheRaw), `"releases"`) {
+		t.Fatalf("kernel_release_cache.json 不应再持久化冗余 releases 数组: %s", string(cacheRaw))
+	}
+
+	// Case 2: /releases/latest 返回预发布版或缺少目标架构 digest -> 有界小页翻页（per_page=5）回退并成功解析 >2 MiB 页响应
+	var fallbackLatestHits, fallbackListHits atomic.Int32
+	var gotPerPage atomic.Value
+	var ts2 *httptest.Server
+	ts2 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/SagerNet/sing-box/releases/latest":
+			fallbackLatestHits.Add(1)
+			rel := makeRealisticLargeSingBoxRelease("v1.16.0-rc.1", ts2.URL, amd64Digest, arm64Digest, 10)
+			rel.Prerelease = true
+			_ = json.NewEncoder(w).Encode(rel)
+		case "/repos/SagerNet/sing-box/releases":
+			fallbackListHits.Add(1)
+			gotPerPage.Store(r.URL.Query().Get("per_page"))
+			relA := makeRealisticLargeSingBoxRelease("v1.15.3", ts2.URL, "", "", 120) // 缺少 digest，不合格
+			relB := makeRealisticLargeSingBoxRelease("v1.15.1", ts2.URL, amd64Digest, arm64Digest, 160)
+			raw, _ := json.Marshal([]ghKernelRelease{relA, relB})
+			if len(raw) <= maxReleaseAPIBytes {
+				t.Errorf("翻页回退夹具响应过小（%d bytes）", len(raw))
+			}
+			_, _ = w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts2.Close()
+
+	svc.SingBoxReleasesAPIURL = ts2.URL + "/repos/SagerNet/sing-box/releases"
+	view2, err := svc.CheckKernelNow(context.Background())
+	if err != nil {
+		t.Fatalf("小页翻页回退检查失败: %v", err)
+	}
+	if fallbackLatestHits.Load() != 1 || fallbackListHits.Load() != 1 {
+		t.Fatalf("应尝试 /releases/latest 一次后回退至小页列表一次: latest=%d list=%d", fallbackLatestHits.Load(), fallbackListHits.Load())
+	}
+	if gotPerPage.Load() != "5" {
+		t.Fatalf("回退翻页应使用 per_page=5，实际: %v", gotPerPage.Load())
+	}
+	kv2, _ := view2["kernel"].(api.M)
+	if kv2["latest_version"] != "1.15.1" || kv2["asset_ready"] != true {
+		t.Fatalf("回退翻页应选中首个带合法摘要的正式稳定版 v1.15.1，实际: %+v", kv2)
+	}
+}
+
+func TestKernelCapabilityMarkerAfterPanelOnlyUpgrade(t *testing.T) {
+	svc, root := newTestService(t, true)
+	svc.KernelEnabled = boolPtr(true)
+	svc.KernelDir = filepath.Join(root, "kernel")
+	svc.KernelVersionFn = func() string { return "1.14.9" }
+
+	// 模拟 --panel-only 升级后宿主机保留了无 kernel_v1 能力标记的旧版 policygate-updater.sh
+	updaterPath := svc.updaterScriptPath()
+	if err := os.WriteFile(updaterPath, []byte("#!/usr/bin/env bash\n# legacy updater without kernel capability\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := svc.DetectKernelEnv("1.14.12")
+	if env.CanUpdate || env.Mode != "unsupported" || !strings.Contains(env.ReadonlyReason, "policygate-manage upgrade --full") {
+		t.Fatalf("旧版执行器应保持只读并提示 upgrade --full，实际: %+v", env)
+	}
+	if _, err := svc.StartKernelUpgrade("1.14.12"); err == nil || !strings.Contains(err.Error(), "upgrade --full") {
+		t.Fatalf("旧版执行器应拒绝 StartKernelUpgrade，实际: %v", err)
+	}
+	if _, err := svc.StartKernelRollback("1.14.8"); err == nil || !strings.Contains(err.Error(), "upgrade --full") {
+		t.Fatalf("旧版执行器应拒绝 StartKernelRollback，实际: %v", err)
+	}
+
+	// 删除执行器脚本同样必须 fail-closed
+	_ = os.Remove(updaterPath)
+	if envMissing := svc.DetectKernelEnv("1.14.12"); envMissing.CanUpdate || envMissing.Mode != "unsupported" {
+		t.Fatalf("缺失执行器脚本时应保持只读: %+v", envMissing)
+	}
+
+	// 执行 --full 升级安装新版执行器后，具备 kernel_v1 能力标记 -> 恢复 can_update=true
+	if err := os.WriteFile(updaterPath, []byte("#!/usr/bin/env bash\n# POLICYGATE_UPDATER_CAPABILITIES=app,kernel_v1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envReady := svc.DetectKernelEnv("1.14.12")
+	if !envReady.CanUpdate || envReady.Mode != "native_systemd" {
+		t.Fatalf("新版执行器应允许独立内核更新，实际: %+v", envReady)
+	}
+}
+
+func TestKernelRollbackIntegrityAndOwnerFailClosed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux ELF 执行预检测试需在 Linux 宿主机运行")
+	}
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skipf("跳过不支持架构: %s", runtime.GOARCH)
+	}
+
+	svc, root := newTestService(t, true)
+	svc.Arch = runtime.GOARCH
+	svc.KernelEnabled = boolPtr(true)
+	svc.KernelDir = filepath.Join(root, "kernel")
+	svc.BootstrapConfigPath = filepath.Join(root, "bootstrap.json")
+	svc.GatewayConfigPath = filepath.Join(root, "config.json")
+	_ = os.WriteFile(svc.BootstrapConfigPath, []byte(`{"log":{}}`), 0o600)
+	_ = os.WriteFile(svc.GatewayConfigPath, []byte(`{"log":{}}`), 0o600)
+
+	// 编译一个一旦被执行就会写出 marker 文件的假二进制，验证完整性/属主校验在 exec 之前拦截
+	markerPath := filepath.Join(root, "should-not-exec.marker")
+	srcDir := t.TempDir()
+	srcCode := fmt.Sprintf(`package main
+import "os"
+func main() {
+	_ = os.WriteFile(%q, []byte("executed"), 0o600)
+}
+`, markerPath)
+	srcFile := filepath.Join(srcDir, "main.go")
+	if err := os.WriteFile(srcFile, []byte(srcCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binOut := filepath.Join(srcDir, "sing-box")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binOut, srcFile)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("编译测试二进制失败: %v\n%s", err, string(out))
+	}
+	binBytes, err := os.ReadFile(binOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumBin := sha256.Sum256(binBytes)
+	binSHA := hex.EncodeToString(sumBin[:])
+
+	slot12 := filepath.Join(svc.KernelDir, "v1.14.12")
+	slot09 := filepath.Join(svc.KernelDir, "v1.14.9")
 	_ = os.MkdirAll(slot12, 0o755)
 	_ = os.MkdirAll(slot09, 0o755)
-	b12, _ := os.ReadFile(bin12)
-	b09, _ := os.ReadFile(bin09)
-	_ = os.WriteFile(filepath.Join(slot12, "sing-box"), b12, 0o755)
-	_ = os.WriteFile(filepath.Join(slot09, "sing-box"), b09, 0o755)
-	_ = os.Symlink(slot12, filepath.Join(aioKernelDir, "current"))
-	aioTask, err := aioSvc.StartKernelRollback("1.14.9")
-	if err != nil {
-		t.Fatalf("aio StartKernelRollback 失败: %v", err)
+	_ = os.WriteFile(filepath.Join(slot12, "sing-box"), binBytes, 0o755)
+	_ = os.WriteFile(filepath.Join(slot09, "sing-box"), binBytes, 0o755)
+	_ = os.Symlink(slot12, filepath.Join(svc.KernelDir, "current"))
+
+	assertNotExecuted := func(label string) {
+		t.Helper()
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("%s 拦截前意外执行了历史槽位二进制！", label)
+		}
 	}
-	if !strings.Contains(aioTask.Message, "AIO") || strings.Contains(aioTask.Message, "面板保持在线") {
-		t.Fatalf("aio 模式内核回滚文案不准确: %s", aioTask.Message)
+
+	// 1. 缺少 meta.json -> fail-closed 拒绝且不得执行二进制
+	if _, err := svc.StartKernelRollback("1.14.9"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("缺少 meta.json 应返回 ErrInvalidRequest，实际: %v", err)
+	}
+	assertNotExecuted("缺少 meta.json")
+
+	// 2. meta.json 缺少合法 sha256 -> 拒绝且不得执行二进制
+	_ = os.WriteFile(filepath.Join(slot09, "meta.json"), []byte(`{"version":"1.14.9","sha256":"bad"}`), 0o644)
+	if _, err := svc.StartKernelRollback("1.14.9"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("meta.json sha256 非法应返回 ErrInvalidRequest，实际: %v", err)
+	}
+	assertNotExecuted("非法 meta.json sha256")
+
+	// 3. 二进制内容与 meta.json sha256 不一致 -> 拒绝且不得执行二进制
+	wrongMeta, _ := json.Marshal(KernelSlotMeta{Version: "1.14.9", SHA256: strings.Repeat("0", 64)})
+	_ = os.WriteFile(filepath.Join(slot09, "meta.json"), wrongMeta, 0o644)
+	if _, err := svc.StartKernelRollback("1.14.9"); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "SHA256") {
+		t.Fatalf("SHA256 不匹配应拒绝，实际: %v", err)
+	}
+	assertNotExecuted("SHA256 不匹配")
+
+	// 4. 文件属主不匹配 -> 拒绝且不得执行二进制
+	goodMeta, _ := json.Marshal(KernelSlotMeta{Version: "1.14.9", SHA256: binSHA})
+	_ = os.WriteFile(filepath.Join(slot09, "meta.json"), goodMeta, 0o644)
+	wrongUID := uint32(os.Geteuid() + 1)
+	svc.ExpectedSlotUID = &wrongUID
+	if _, err := svc.StartKernelRollback("1.14.9"); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "属主") {
+		t.Fatalf("文件属主不匹配应拒绝，实际: %v", err)
+	}
+	assertNotExecuted("属主不匹配")
+
+	// 5. 校验全部通过 -> 允许进入预检并生成回滚请求
+	svc.ExpectedSlotUID = nil
+	if _, err := svc.StartKernelRollback("1.14.9"); err != nil {
+		t.Fatalf("合法槽位回滚失败: %v", err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("合法槽位校验通过后应执行 sing-box check 预检: %v", err)
 	}
 }
 

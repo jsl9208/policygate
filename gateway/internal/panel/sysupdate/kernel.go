@@ -2,6 +2,7 @@ package sysupdate
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -30,14 +31,19 @@ import (
 )
 
 const (
-	defaultKernelDir              = "/opt/policygate/kernel"
-	defaultSingBoxReleasesAPIURL  = "https://api.github.com/repos/SagerNet/sing-box/releases"
-	defaultBootstrapConfigPath    = "/opt/policygate/current/etc/bootstrap-config.json"
-	defaultGatewayConfigPath      = "/var/lib/policygate-gateway/config.json"
-	maxKernelArchiveDownloadBytes = 80 << 20  // 80 MiB 归档大小上限
-	maxKernelBinaryBytes          = 128 << 20 // 128 MiB 解压后单文件上限，防止压缩炸弹
-	minKernelFreeSpaceBytes       = 300 << 20 // 300 MiB 最小可用磁盘空间要求
-	maxKernelSlotsRetained        = 5
+	defaultKernelDir               = "/opt/policygate/kernel"
+	defaultSingBoxReleasesAPIURL   = "https://api.github.com/repos/SagerNet/sing-box/releases"
+	defaultBootstrapConfigPath     = "/opt/policygate/current/etc/bootstrap-config.json"
+	defaultGatewayConfigPath       = "/var/lib/policygate-gateway/config.json"
+	updaterKernelCapabilityToken   = "kernel_v1"
+	maxKernelLatestReleaseAPIBytes = 4 << 20   // 4 MiB 单条 /releases/latest 响应上限（可容纳 160+ 多架构资产）
+	maxKernelReleasePageBytes      = 12 << 20  // 12 MiB 小页翻页响应上限（per_page=5）
+	kernelReleasesPerPage          = 5         // 翻页回退时每页条数，避免单页超过预算
+	maxKernelReleasePages          = 6         // 翻页回退最大页数（覆盖最近 30 个 Release）
+	maxKernelArchiveDownloadBytes  = 80 << 20  // 80 MiB 归档大小上限
+	maxKernelBinaryBytes           = 128 << 20 // 128 MiB 解压后单文件上限，防止压缩炸弹
+	minKernelFreeSpaceBytes        = 300 << 20 // 300 MiB 最小可用磁盘空间要求
+	maxKernelSlotsRetained         = 5
 )
 
 var (
@@ -69,11 +75,10 @@ type KernelReleaseInfo struct {
 
 // KernelReleaseCache 持久化保存在 <DataDir>/updater/kernel_release_cache.json。
 type KernelReleaseCache struct {
-	CheckedAt     string              `json:"checked_at"`
-	LastAttemptAt string              `json:"last_attempt_at,omitempty"`
-	Latest        *KernelReleaseInfo  `json:"latest,omitempty"`
-	Releases      []KernelReleaseInfo `json:"releases,omitempty"`
-	LastError     string              `json:"last_error,omitempty"`
+	CheckedAt     string             `json:"checked_at"`
+	LastAttemptAt string             `json:"last_attempt_at,omitempty"`
+	Latest        *KernelReleaseInfo `json:"latest,omitempty"`
+	LastError     string             `json:"last_error,omitempty"`
 }
 
 // KernelSlotMeta 对应 /opt/policygate/kernel/v<ver>/meta.json。
@@ -127,6 +132,98 @@ func (s *Service) kernelDir() string {
 		return s.KernelDir
 	}
 	return defaultKernelDir
+}
+
+func (s *Service) updaterScriptPath() string {
+	if s.UpdaterScriptPath != "" {
+		return s.UpdaterScriptPath
+	}
+	return filepath.Join(s.liveLinkPath(), "scripts", "policygate-updater.sh")
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxKernelBinaryBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n <= 0 || n > maxKernelBinaryBytes {
+		return "", errors.New("文件体积超出安全上限")
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func checkCurrentOwner(info os.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	wantUID := uint32(0)
+	if euid := os.Geteuid(); euid > 0 {
+		wantUID = uint32(euid)
+	}
+	if st.Uid != wantUID {
+		return fmt.Errorf("文件属主异常（uid=%d，期望 uid=%d）", st.Uid, wantUID)
+	}
+	return nil
+}
+
+func (s *Service) checkSlotOwner(info os.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	wantUID := uint32(0)
+	if s.ExpectedSlotUID != nil {
+		wantUID = *s.ExpectedSlotUID
+	} else if euid := os.Geteuid(); euid > 0 {
+		wantUID = uint32(euid)
+	}
+	if st.Uid != wantUID {
+		return fmt.Errorf("文件属主异常（uid=%d，期望 uid=%d）", st.Uid, wantUID)
+	}
+	return nil
+}
+
+// updaterSupportsKernel 校验当前宿主机已激活的独立更新执行器是否支持 kernel_v1 能力。
+// 仅在 --full 安装或升级时随 /opt/policygate/current/scripts/policygate-updater.sh 一同更新；
+// 执行 --panel-only 升级后旧执行器无此能力标记，面板将保持内核只读并引导先执行 --full 升级。
+func (s *Service) updaterSupportsKernel() bool {
+	p := s.updaterScriptPath()
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if err := checkCurrentOwner(info); err != nil {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "#"))
+		if !strings.HasPrefix(trimmed, "POLICYGATE_UPDATER_CAPABILITIES=") {
+			continue
+		}
+		caps := strings.Trim(strings.TrimPrefix(trimmed, "POLICYGATE_UPDATER_CAPABILITIES="), `"' `)
+		for _, tok := range strings.FieldsFunc(caps, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			if tok == updaterKernelCapabilityToken {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) singBoxReleasesAPIURL() string {
@@ -263,8 +360,72 @@ func (s *Service) isTrustedKernelDownloadURL(rawURL string) bool {
 	return false
 }
 
-// FetchSingBoxStableReleases 分页拉取 SagerNet/sing-box 官方正式稳定版 Release，
-// 严格忽略 draft / prerelease 及带预发布后缀的版本，并匹配对应架构静态 musl 归档。
+func buildKernelLatestURL(apiURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	if trimmed != "/releases" && !strings.HasSuffix(trimmed, "/releases") {
+		return "", false
+	}
+	u.Path = trimmed + "/latest"
+	u.RawQuery = ""
+	return u.String(), true
+}
+
+func parseKernelRelease(r ghKernelRelease, arch string) (KernelReleaseInfo, bool) {
+	if r.Draft || r.Prerelease || !IsStableTag(r.TagName) {
+		return KernelReleaseInfo{}, false
+	}
+	tag := EnsureVTag(r.TagName)
+	ver := NormalizeVersion(r.TagName)
+	pub := strings.TrimSpace(r.PublishedAt)
+	if t, e := time.Parse(time.RFC3339, pub); e == nil {
+		pub = t.UTC().Format(time.RFC3339)
+	}
+	wantAsset := kernelAssetNameFor(ver, arch)
+	wantAMD64 := kernelAssetNameFor(ver, "amd64")
+	wantARM64 := kernelAssetNameFor(ver, "arm64")
+	item := KernelReleaseInfo{
+		Tag:         tag,
+		Version:     ver,
+		PublishedAt: pub,
+		Body:        ExtractReleaseMarkdown(r.Body),
+	}
+	digests := make(map[string]string, 2)
+	for _, a := range r.Assets {
+		digest := strings.TrimSpace(a.Digest)
+		if a.Name == wantAMD64 && digest != "" {
+			digests["amd64"] = digest
+		}
+		if a.Name == wantARM64 && digest != "" {
+			digests["arm64"] = digest
+		}
+		if a.Name == wantAsset {
+			item.AssetName = a.Name
+			item.AssetURL = strings.TrimSpace(a.BrowserDownloadURL)
+			item.AssetDigest = digest
+			item.AssetSize = a.Size
+		}
+	}
+	if len(digests) > 0 {
+		item.AssetDigests = digests
+	}
+	return item, true
+}
+
+func (s *Service) isKernelReleaseAssetReady(item KernelReleaseInfo, arch string) bool {
+	_, digestOK := parseAssetDigestSHA256(item.AssetDigest)
+	return item.AssetName == kernelAssetNameFor(item.Version, arch) &&
+		digestOK && s.isTrustedKernelDownloadURL(item.AssetURL)
+}
+
+// FetchSingBoxStableReleases 获取 SagerNet/sing-box 最新正式稳定版 Release：
+//  1. 优先直查 /releases/latest（单条响应上限 4 MiB，可轻松容纳 160+ 多架构资产），
+//     校验非 draft/prerelease、合法正式版本及目标架构静态 musl 资产与 SHA256 digest；
+//  2. 若 /releases/latest 不可用或尚不满足要求，再以小页（per_page=5，单页上限 12 MiB，最多 6 页）
+//     有界翻页回退，找到首个合格正式稳定版即止。
 func (s *Service) FetchSingBoxStableReleases(ctx context.Context, client *http.Client, apiURL, arch, userAgent string) ([]KernelReleaseInfo, error) {
 	if strings.TrimSpace(apiURL) == "" {
 		apiURL = defaultSingBoxReleasesAPIURL
@@ -276,11 +437,74 @@ func (s *Service) FetchSingBoxStableReleases(ctx context.Context, client *http.C
 		return nil, &nonRetryableError{err: fmt.Errorf("不支持的系统架构 %s", arch)}
 	}
 
-	out := make([]KernelReleaseInfo, 0, minStableReleasesGoal)
-	seen := map[string]bool{}
+	var bestQualified *KernelReleaseInfo
+	var bestAny *KernelReleaseInfo
+	updateBest := func(item KernelReleaseInfo) {
+		if bestAny == nil || CompareSemver(item.Version, bestAny.Version) > 0 {
+			cp := item
+			bestAny = &cp
+		}
+		if s.isKernelReleaseAssetReady(item, arch) {
+			if bestQualified == nil || CompareSemver(item.Version, bestQualified.Version) > 0 {
+				cp := item
+				bestQualified = &cp
+			}
+		}
+	}
 
-	for page := 1; page <= maxReleasePages; page++ {
-		pageURL, err := buildReleasePageURL(apiURL, page, releasesPerPage)
+	// Step 1: 优先直查 /releases/latest，避免拉取 30 条含 160+ 资产的超大列表
+	if latestURL, ok := buildKernelLatestURL(apiURL); ok {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+		if err != nil {
+			return nil, &nonRetryableError{err: err}
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", userAgent)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		code := resp.StatusCode
+		if code == http.StatusForbidden || code == http.StatusTooManyRequests {
+			resp.Body.Close()
+			return nil, &httpStatusError{code: code, msg: "GitHub API 请求频率受限，请稍后再试"}
+		}
+		if code == http.StatusOK {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, maxKernelLatestReleaseAPIBytes+1))
+			resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			if len(raw) > maxKernelLatestReleaseAPIBytes {
+				return nil, &nonRetryableError{err: errors.New("上游 sing-box 最新版本响应超出限制")}
+			}
+			trimmed := bytes.TrimSpace(raw)
+			// 仅当返回有效 JSON 对象时按单条解析；若上游/测试桩返回空或数组则回退至小页列表接口
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				var single ghKernelRelease
+				if err := json.Unmarshal(trimmed, &single); err != nil {
+					return nil, &nonRetryableError{err: fmt.Errorf("解析 sing-box 最新版本响应失败: %w", err)}
+				}
+				if item, ok := parseKernelRelease(single, arch); ok {
+					updateBest(item)
+					if bestQualified != nil {
+						return []KernelReleaseInfo{*bestQualified}, nil
+					}
+				}
+			}
+		} else {
+			resp.Body.Close()
+			if code != http.StatusNotFound && code != http.StatusMethodNotAllowed {
+				return nil, &httpStatusError{code: code, msg: fmt.Sprintf("检查 sing-box 内核更新失败（上游返回 HTTP %d）", code)}
+			}
+		}
+	}
+
+	// Step 2: 小页有界翻页回退（per_page=5，最多 6 页，单页响应上限 12 MiB）
+	seen := map[string]bool{}
+	for page := 1; page <= maxKernelReleasePages; page++ {
+		pageURL, err := buildReleasePageURL(apiURL, page, kernelReleasesPerPage)
 		if err != nil {
 			return nil, &nonRetryableError{err: err}
 		}
@@ -307,12 +531,12 @@ func (s *Service) FetchSingBoxStableReleases(ctx context.Context, client *http.C
 			return nil, &httpStatusError{code: code, msg: fmt.Sprintf("检查 sing-box 内核更新失败（上游返回 HTTP %d）", code)}
 		}
 
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPIBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxKernelReleasePageBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}
-		if len(raw) > maxReleaseAPIBytes {
+		if len(raw) > maxKernelReleasePageBytes {
 			return nil, &nonRetryableError{err: errors.New("上游 sing-box 更新清单响应超出限制")}
 		}
 
@@ -325,61 +549,32 @@ func (s *Service) FetchSingBoxStableReleases(ctx context.Context, client *http.C
 		}
 
 		for _, r := range list {
-			if r.Draft || r.Prerelease || !IsStableTag(r.TagName) {
+			item, ok := parseKernelRelease(r, arch)
+			if !ok || seen[item.Tag] {
 				continue
 			}
-			tag := EnsureVTag(r.TagName)
-			if seen[tag] {
-				continue
-			}
-			seen[tag] = true
-			ver := NormalizeVersion(r.TagName)
-			pub := strings.TrimSpace(r.PublishedAt)
-			if t, e := time.Parse(time.RFC3339, pub); e == nil {
-				pub = t.UTC().Format(time.RFC3339)
-			}
-			wantAsset := kernelAssetNameFor(ver, arch)
-			wantAMD64 := kernelAssetNameFor(ver, "amd64")
-			wantARM64 := kernelAssetNameFor(ver, "arm64")
-			item := KernelReleaseInfo{
-				Tag:         tag,
-				Version:     ver,
-				PublishedAt: pub,
-				Body:        ExtractReleaseMarkdown(r.Body),
-			}
-			digests := make(map[string]string, 2)
-			for _, a := range r.Assets {
-				digest := strings.TrimSpace(a.Digest)
-				if a.Name == wantAMD64 && digest != "" {
-					digests["amd64"] = digest
-				}
-				if a.Name == wantARM64 && digest != "" {
-					digests["arm64"] = digest
-				}
-				if a.Name == wantAsset {
-					item.AssetName = a.Name
-					item.AssetURL = strings.TrimSpace(a.BrowserDownloadURL)
-					item.AssetDigest = digest
-					item.AssetSize = a.Size
-				}
-			}
-			if len(digests) > 0 {
-				item.AssetDigests = digests
-			}
-			out = append(out, item)
+			seen[item.Tag] = true
+			updateBest(item)
 		}
 
-		perPage := releasesPerPage
+		perPage := kernelReleasesPerPage
 		if u, e := url.Parse(pageURL); e == nil {
 			if n, e2 := strconv.Atoi(u.Query().Get("per_page")); e2 == nil && n > 0 {
 				perPage = n
 			}
 		}
-		if len(list) < perPage || len(out) >= minStableReleasesGoal {
+		if bestQualified != nil || len(list) < perPage {
 			break
 		}
 	}
-	return out, nil
+
+	if bestQualified != nil {
+		return []KernelReleaseInfo{*bestQualified}, nil
+	}
+	if bestAny != nil {
+		return []KernelReleaseInfo{*bestAny}, nil
+	}
+	return []KernelReleaseInfo{}, nil
 }
 
 func (s *Service) fetchKernelReleasesWithFallback(ctx context.Context) ([]KernelReleaseInfo, error) {
@@ -476,7 +671,6 @@ func (s *Service) CheckKernelNow(ctx context.Context) (api.M, error) {
 	cache.CheckedAt = nowStr
 	cache.LastAttemptAt = nowStr
 	cache.Latest = latest
-	cache.Releases = releases
 	cache.LastError = ""
 	_ = s.saveKernelCache(cache)
 
@@ -692,6 +886,17 @@ func (s *Service) DetectKernelEnvWithDigests(latestVer, latestDigest string, ass
 	topology := s.currentMode()
 	if topology == "" {
 		topology = "stack"
+	}
+	if !s.updaterSupportsKernel() {
+		return KernelEnvInfo{
+			CanUpdate:       false,
+			ReadonlyReason:  "当前系统更新执行器尚未升级（例如仅执行了 --panel-only 升级），暂不支持独立 sing-box 内核更新；请先在宿主机执行 sudo policygate-manage upgrade --full 升级完整组件后启用。",
+			UpgradeCmd:      "sudo policygate-manage upgrade --full",
+			Enabled:         true,
+			Mode:            "unsupported",
+			RuntimeTopology: topology,
+			RestartsPanel:   topology == "aio",
+		}
 	}
 	return KernelEnvInfo{
 		CanUpdate:       true,
@@ -1095,10 +1300,42 @@ func (s *Service) StartKernelRollback(targetVersion string) (TaskStatus, error) 
 	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 不存在或状态异常", ErrInvalidRequest, ver)
 	}
+	if err := s.checkSlotOwner(fi); err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 权限异常（%s）", ErrInvalidRequest, ver, err.Error())
+	}
 	binPath := filepath.Join(slotDir, "sing-box")
 	bfi, err := os.Lstat(binPath)
 	if err != nil || !bfi.Mode().IsRegular() || bfi.Mode()&os.ModeSymlink != 0 {
 		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 缺少有效二进制文件", ErrInvalidRequest, ver)
+	}
+	if err := s.checkSlotOwner(bfi); err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 二进制属主异常（%s）", ErrInvalidRequest, ver, err.Error())
+	}
+	metaPath := filepath.Join(slotDir, "meta.json")
+	mfi, err := os.Lstat(metaPath)
+	if err != nil || !mfi.Mode().IsRegular() || mfi.Mode()&os.ModeSymlink != 0 {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 缺少有效的完整性元数据 meta.json，已拒绝回滚", ErrInvalidRequest, ver)
+	}
+	if err := s.checkSlotOwner(mfi); err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 元数据属主异常（%s）", ErrInvalidRequest, ver, err.Error())
+	}
+	metaRaw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 读取历史内核槽位 v%s 元数据失败", ErrInvalidRequest, ver)
+	}
+	var slotMeta KernelSlotMeta
+	if err := json.Unmarshal(metaRaw, &slotMeta); err != nil || !sha256HexRe.MatchString(strings.TrimSpace(slotMeta.SHA256)) {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 元数据缺少合法的 sha256 摘要，已拒绝回滚", ErrInvalidRequest, ver)
+	}
+	actualBinSHA, err := sha256File(binPath)
+	if err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 计算历史内核槽位 v%s 二进制摘要失败", ErrInvalidRequest, ver)
+	}
+	if !strings.EqualFold(actualBinSHA, strings.TrimSpace(slotMeta.SHA256)) {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 二进制 SHA256 与 meta.json 不一致，已拒绝回滚", ErrInvalidRequest, ver)
+	}
+	if err := validateStaticELF(binPath, s.arch()); err != nil {
+		return TaskStatus{}, fmt.Errorf("%w: 历史内核槽位 v%s 二进制校验失败（%s）", ErrInvalidRequest, ver, err.Error())
 	}
 
 	// 回滚前同样强制执行配置预检，防止高版本配置语法导致回滚到旧版时启动失败

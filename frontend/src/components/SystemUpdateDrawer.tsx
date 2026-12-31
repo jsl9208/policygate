@@ -752,7 +752,7 @@ export function SystemUpdateDrawer({
                         )}
                       </div>
                       <div className="text-[11px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-                        仅支持手动检查与触发更新 · 最后检查 {formatShortTime(kernel.checked_at)}
+                        定期检查，仅手动安装 · 最后检查 {formatShortTime(kernel.checked_at)}
                       </div>
                     </div>
                     <button
@@ -1003,7 +1003,7 @@ export function SystemUpdateDrawer({
                                             style={{
                                               background: "var(--warning)",
                                               borderColor: "var(--warning)",
-                                              color: "#ffffff",
+                                              color: "#1c1400",
                                             }}
                                             disabled={submittingKernel || isRunning}
                                             onClick={() => void handleConfirmKernelRollback(slot.version)}
@@ -1039,7 +1039,9 @@ export function SystemUpdateDrawer({
                                       className="rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
                                       style={{
                                         background: kernelRestartsPanel ? "var(--warning-soft)" : "var(--surface-1)",
-                                        border: kernelRestartsPanel ? "1px solid var(--warning-border)" : "1px solid var(--border)",
+                                        border: kernelRestartsPanel
+                                          ? "1px solid color-mix(in srgb, var(--warning) 42%, transparent)"
+                                          : "1px solid var(--border)",
                                         color: kernelRestartsPanel ? "var(--warning-ink)" : "var(--text-secondary)",
                                       }}
                                     >
@@ -1068,7 +1070,7 @@ export function SystemUpdateDrawer({
                           }}
                         >
                           <pre
-                            className="mono text-[11px] leading-relaxed whitespace-pre-wrap break-all m-0 flex-1 min-w-0 max-h-40 overflow-y-auto"
+                            className="mono text-[11px] leading-relaxed whitespace-pre-wrap break-all m-0 flex-1 min-w-0"
                             style={{ color: "var(--text-primary)" }}
                           >
                             {kernel.upgrade_cmd}
@@ -1178,7 +1180,7 @@ export function SystemUpdateDrawer({
                             style={{
                               background: "var(--warning)",
                               borderColor: "var(--warning)",
-                              color: "#ffffff",
+                              color: "#1c1400",
                             }}
                             disabled={submitting || isRunning}
                             onClick={() => void handleConfirmRollback()}
