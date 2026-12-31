@@ -108,96 +108,155 @@ write_status() {
     fi
 }
 
+trim_ws() {
+    local s=${1:-}
+    s=${s#"${s%%[![:space:]]*}"}
+    s=${s%"${s##*[![:space:]]}"}
+    printf '%s' "$s"
+}
+
+resolve_env_value() {
+    local env_val=$1 env_key=$2
+    local val=$env_val
+    if [[ -z $val ]]; then
+        val=$(read_root_env_value "$env_key")
+    fi
+    trim_ws "$val"
+}
+
 valid_explicit_proxy() {
     local raw=${1:-}
-    [[ $raw =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]] || return 1
-    [[ $raw != *$'\n'* && $raw != *$'\r'* ]]
+    [[ $raw =~ ^(https?|socks5h?)://[^[:space:]\"\\/][^[:space:]\"\\]*$ ]] || return 1
+    [[ ! $raw =~ [[:cntrl:]] ]]
 }
 
-read_root_json_string() {
-    local file=$1 key=$2
-    [[ -f $file && ! -L $file && $(stat -c %u "$file") == 0 ]] || return 0
-    awk -v key="$key" '
-    {
-        pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
-        if (match($0, pat)) {
-            s = substr($0, RSTART, RLENGTH)
-            sub("^[^:]*:[[:space:]]*\"", "", s)
-            sub("\"$", "", s)
-            print s
-            exit 0
-        }
-    }' "$file"
+# 共享的纯 POSIX awk JSON 顶层解析与 Go encoding/json 转义解码库（兼容 gawk 与 Debian Bookworm 默认 mawk）。
+# shellcheck disable=SC2016
+readonly _pg_awk_json_lib='
+function json_init(   i, hexstr, ch) {
+    for (i = 1; i < 256; i++) {
+        ord[sprintf("%c", i)] = i
+    }
+    hexstr = "0123456789abcdef"
+    for (i = 1; i <= 16; i++) {
+        ch = substr(hexstr, i, 1)
+        hexval[ch] = i - 1
+        hexval[toupper(ch)] = i - 1
+    }
 }
-
-# 从 root 属主的 sing-box 配置文件中提取首个可用的非 TLS 本地回环/通配 mixed 或 http 入站代理（纯 awk，兼容 gawk/mawk）。
-# 返回码：0=找到可用本地代理；2=文件中存在 authoritative inbounds 字段但无可用入站；1=无 inbounds 字段。
-extract_local_gateway_proxy_from_file() {
-    local cfg=$1
-    [[ -f $cfg && ! -L $cfg && $(stat -c %u "$cfg") == 0 ]] || return 1
-    local fsize
-    fsize=$(stat -c %s "$cfg" 2>/dev/null || echo 0)
-    [[ $fsize =~ ^[0-9]+$ ]] && (( fsize > 0 && fsize <= 16777216 )) || return 1
-    LC_ALL=C awk '
-    BEGIN {
-        for (i = 1; i < 256; i++) {
-            ord[sprintf("%c", i)] = i
+function pct_encode(str,   res, i, ch, code) {
+    res = ""
+    for (i = 1; i <= length(str); i++) {
+        ch = substr(str, i, 1)
+        if (ch ~ /^[A-Za-z0-9._~-]$/) {
+            res = res ch
+        } else {
+            code = ord[ch]
+            res = res sprintf("%%%02X", code)
         }
     }
-    function pct_encode(str,   res, i, ch, code) {
-        res = ""
-        for (i = 1; i <= length(str); i++) {
-            ch = substr(str, i, 1)
-            if (ch ~ /^[A-Za-z0-9._~-]$/) {
-                res = res ch
-            } else {
-                code = ord[ch]
-                res = res sprintf("%%%02X", code)
-            }
-        }
-        return res
+    return res
+}
+function parse_hex4(h,   a, b, c, d) {
+    if (length(h) != 4) return -1
+    a = substr(h, 1, 1); b = substr(h, 2, 1); c = substr(h, 3, 1); d = substr(h, 4, 1)
+    if (!(a in hexval) || !(b in hexval) || !(c in hexval) || !(d in hexval)) return -1
+    return ((hexval[a] * 16 + hexval[b]) * 16 + hexval[c]) * 16 + hexval[d]
+}
+function encode_utf8(cp,   b1, b2, b3, b4) {
+    if (cp == 0) {
+        unescape_err = 1
+        return sprintf("%c", 1)
     }
-    function json_unescape(s,   res, i, c, n) {
-        res = ""
-        n = length(s)
-        for (i = 1; i <= n; i++) {
+    if (cp < 128) return sprintf("%c", cp)
+    if (cp < 2048) {
+        b1 = 192 + int(cp / 64)
+        b2 = 128 + (cp % 64)
+        return sprintf("%c%c", b1, b2)
+    }
+    if (cp < 65536) {
+        b1 = 224 + int(cp / 4096)
+        b2 = 128 + (int(cp / 64) % 64)
+        b3 = 128 + (cp % 64)
+        return sprintf("%c%c%c", b1, b2, b3)
+    }
+    b1 = 240 + int(cp / 262144)
+    b2 = 128 + (int(cp / 4096) % 64)
+    b3 = 128 + (int(cp / 64) % 64)
+    b4 = 128 + (cp % 64)
+    return sprintf("%c%c%c%c", b1, b2, b3, b4)
+}
+function json_unescape(s,   res, i, c, n, cp, low) {
+    unescape_err = 0
+    res = ""
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") {
+            if (i >= n) { unescape_err = 1; return "" }
+            i++
             c = substr(s, i, 1)
-            if (c == "\\" && i < n) {
-                i++
-                c = substr(s, i, 1)
-                if (c == "\"" || c == "\\" || c == "/") res = res c
-                else if (c == "t") res = res "\t"
-                else res = res c
+            if (c == "\"" || c == "\\" || c == "/") res = res c
+            else if (c == "b") res = res sprintf("%c", 8)
+            else if (c == "f") res = res sprintf("%c", 12)
+            else if (c == "n") res = res "\n"
+            else if (c == "r") res = res "\r"
+            else if (c == "t") res = res "\t"
+            else if (c == "u") {
+                if (i + 4 > n) { unescape_err = 1; return "" }
+                cp = parse_hex4(substr(s, i + 1, 4))
+                if (cp < 0) { unescape_err = 1; return "" }
+                i += 4
+                if (cp >= 55296 && cp <= 56319) {
+                    if (i + 6 > n || substr(s, i + 1, 2) != "\\u") {
+                        unescape_err = 1; return ""
+                    }
+                    low = parse_hex4(substr(s, i + 3, 4))
+                    if (low < 56320 || low > 57343) {
+                        unescape_err = 1; return ""
+                    }
+                    i += 6
+                    cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                } else if (cp >= 56320 && cp <= 57343) {
+                    unescape_err = 1; return ""
+                }
+                res = res encode_utf8(cp)
             } else {
-                res = res c
+                unescape_err = 1; return ""
             }
+        } else {
+            res = res c
         }
-        return res
     }
-    function extract_str(obj, key,   pat, m) {
-        pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"(\\\\.|[^\"\\\\])*\""
-        if (!match(obj, pat)) return ""
-        m = substr(obj, RSTART, RLENGTH)
-        sub("^[^:]*:[[:space:]]*\"", "", m)
-        sub("\"$", "", m)
-        return json_unescape(m)
+    return res
+}
+function skip_ws(s, p, n,   c) {
+    while (p <= n) {
+        c = substr(s, p, 1)
+        if (c != " " && c != "\t" && c != "\r" && c != "\n") break
+        p++
     }
-    function has_key(obj, key) {
-        return match(obj, "\"" key "\"[[:space:]]*:") > 0
+    return p
+}
+function scan_str_end(s, p, n,   i, c, esc) {
+    if (p > n || substr(s, p, 1) != "\"") return 0
+    esc = 0
+    for (i = p + 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (esc) { esc = 0 }
+        else if (c == "\\") { esc = 1 }
+        else if (c == "\"") { return i }
     }
-    function extract_subblock(src, key, open_ch, close_ch,   pat, rest, pos, n, i, c, in_str, esc, d, out) {
-        pat = "\"" key "\"[[:space:]]*:"
-        if (!match(src, pat)) return ""
-        rest = substr(src, RSTART + RLENGTH)
-        pos = index(rest, open_ch)
-        if (pos == 0) return ""
-        # 确保 key 冒号后到 open_ch 之间只有空白
-        if (substr(rest, 1, pos - 1) !~ /^[[:space:]]*$/) return ""
-        n = length(rest)
-        in_str = 0; esc = 0; d = 0; out = ""
-        for (i = pos; i <= n; i++) {
-            c = substr(rest, i, 1)
-            out = out c
+    return 0
+}
+function scan_val_end(s, p, n,   c, i, d, in_str, esc) {
+    if (p > n) return 0
+    c = substr(s, p, 1)
+    if (c == "\"") return scan_str_end(s, p, n)
+    if (c == "{" || c == "[") {
+        d = 0; in_str = 0; esc = 0
+        for (i = p; i <= n; i++) {
+            c = substr(s, i, 1)
             if (in_str) {
                 if (esc) { esc = 0 }
                 else if (c == "\\") { esc = 1 }
@@ -205,112 +264,228 @@ extract_local_gateway_proxy_from_file() {
                 continue
             }
             if (c == "\"") { in_str = 1; continue }
-            if (c == open_ch) { d++ }
-            else if (c == close_ch) {
+            if (c == "{" || c == "[") d++
+            else if (c == "}" || c == "]") {
                 d--
-                if (d == 0) return out
+                if (d == 0) return i
+                if (d < 0) return 0
             }
         }
-        return ""
+        return 0
     }
-    { buf = buf $0 "\n" }
+    if (c == "," || c == "}" || c == "]") return 0
+    for (i = p; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") {
+            return i - 1
+        }
+    }
+    return n
+}
+function parse_obj_fields(obj, vals, kinds,   n, p, ke, k, ve, vc, vtok, sep) {
+    delete vals
+    delete kinds
+    n = length(obj)
+    p = skip_ws(obj, 1, n)
+    if (p > n || substr(obj, p, 1) != "{") return 0
+    p = skip_ws(obj, p + 1, n)
+    if (p <= n && substr(obj, p, 1) == "}") {
+        p = skip_ws(obj, p + 1, n)
+        return (p > n) ? 1 : 0
+    }
+    while (p <= n) {
+        if (substr(obj, p, 1) != "\"") return 0
+        ke = scan_str_end(obj, p, n)
+        if (ke == 0) return 0
+        k = json_unescape(substr(obj, p + 1, ke - p - 1))
+        if (unescape_err) return 0
+        p = skip_ws(obj, ke + 1, n)
+        if (p > n || substr(obj, p, 1) != ":") return 0
+        p = skip_ws(obj, p + 1, n)
+        ve = scan_val_end(obj, p, n)
+        if (ve == 0) return 0
+        vc = substr(obj, p, 1)
+        vtok = substr(obj, p, ve - p + 1)
+        if (vc == "\"") {
+            kinds[k] = "string"
+            vals[k] = substr(obj, p + 1, ve - p - 1)
+        } else if (vc == "{") {
+            kinds[k] = "object"
+            vals[k] = vtok
+        } else if (vc == "[") {
+            kinds[k] = "array"
+            vals[k] = vtok
+        } else if (vtok == "null") {
+            kinds[k] = "null"
+            vals[k] = ""
+        } else {
+            kinds[k] = "other"
+            vals[k] = vtok
+        }
+        p = skip_ws(obj, ve + 1, n)
+        if (p > n) return 0
+        sep = substr(obj, p, 1)
+        if (sep == ",") {
+            p = skip_ws(obj, p + 1, n)
+            continue
+        }
+        if (sep == "}") {
+            p = skip_ws(obj, p + 1, n)
+            return (p > n) ? 1 : 0
+        }
+        return 0
+    }
+    return 0
+}
+'
+
+# 读取 root 属主 JSON 文件的顶层字段（支持 Go encoding/json 常见转义与 \uXXXX/代理对解码，兼容 gawk/mawk）。
+# 返回码：0=顶层键存在且为字符串（stdout 为 "<decoded>."，末尾追加哨兵 '.' 以保留尾随换行符）；
+#         2=顶层键存在且为 null（stdout 为 "."）；
+#         3=顶层键存在但为非字符串/非 null 类型（stdout 为 "."）；
+#         1=文件无效、JSON 对象结构不合法或顶层键不存在。
+read_root_json_top_field() {
+    local file=$1 key=$2
+    [[ -f $file && ! -L $file && $(stat -c %u "$file") == 0 ]] || return 1
+    local fsize
+    fsize=$(stat -c %s "$file" 2>/dev/null || echo 0)
+    [[ $fsize =~ ^[0-9]+$ ]] && (( fsize > 0 && fsize <= 16777216 )) || return 1
+    LC_ALL=C awk -v target="$key" "$_pg_awk_json_lib"'
+    BEGIN { json_init() }
+    { chunk = chunk $0 "\n"; if (++cnt == 256) { buf = buf chunk; chunk = ""; cnt = 0 } }
     END {
-        arr = extract_subblock(buf, "inbounds", "[", "]")
-        if (arr == "") exit 1
-        n = length(arr)
-        in_str = 0; esc = 0; depth = 0; top = ""
+        buf = buf chunk
+        if (!parse_obj_fields(buf, vals, kinds)) exit 1
+        if (!(target in kinds)) exit 1
+        if (kinds[target] == "string") {
+            dec = json_unescape(vals[target])
+            if (unescape_err) exit 1
+            printf "%s.", dec
+            exit 0
+        }
+        printf "."
+        if (kinds[target] == "null") exit 2
+        exit 3
+    }' "$file"
+}
+
+read_root_json_string() {
+    local file=$1 key=$2 raw=""
+    if raw=$(read_root_json_top_field "$file" "$key"); then
+        printf '%s' "${raw%.}"
+        return 0
+    fi
+    return 1
+}
+
+# 从 root 属主的 sing-box 配置文件中提取首个可用的非 TLS 本地回环/通配 mixed 或 http 入站代理（纯 awk，兼容 gawk/mawk）。
+# 返回码：0=找到可用本地代理；2=合法 JSON 对象且存在顶层 inbounds 数组但无可用本地入站；3=合法 JSON 对象但无数组型 inbounds（如 {} / {"outbounds":[]} / {"inbounds":null}）；1=文件不可用或非合法 JSON 对象。
+extract_local_gateway_proxy_from_file() {
+    local cfg=$1
+    [[ -f $cfg && ! -L $cfg && $(stat -c %u "$cfg") == 0 ]] || return 1
+    local fsize
+    fsize=$(stat -c %s "$cfg" 2>/dev/null || echo 0)
+    [[ $fsize =~ ^[0-9]+$ ]] && (( fsize > 0 && fsize <= 16777216 )) || return 1
+    LC_ALL=C awk "$_pg_awk_json_lib"'
+    BEGIN { json_init() }
+    { chunk = chunk $0 "\n"; if (++cnt == 256) { buf = buf chunk; chunk = ""; cnt = 0 } }
+    END {
+        buf = buf chunk
+        if (!parse_obj_fields(buf, root_vals, root_kinds)) exit 1
+        if (!("inbounds" in root_kinds) || root_kinds["inbounds"] != "array") exit 3
+        arr = root_vals["inbounds"]
+        an = length(arr)
+        ap = skip_ws(arr, 2, an - 1)
         mixed_url = ""; http_url = ""
-        for (i = 2; i < n; i++) {
-            c = substr(arr, i, 1)
-            if (in_str) {
-                if (depth >= 1) top = top c
-                if (esc) { esc = 0 }
-                else if (c == "\\") { esc = 1 }
-                else if (c == "\"") { in_str = 0 }
-                continue
-            }
-            if (c == "\"") {
-                in_str = 1
-                if (depth >= 1) top = top c
-                continue
-            }
-            if (c == "{") {
-                depth++
-                if (depth == 1) top = "{"
-                else top = top c
-            } else if (c == "}") {
-                if (depth >= 1) top = top c
-                if (depth == 1) {
-                    tp = extract_str(top, "type")
+        while (ap < an) {
+            ve = scan_val_end(arr, ap, an - 1)
+            if (ve == 0) break
+            if (substr(arr, ap, 1) == "{") {
+                top = substr(arr, ap, ve - ap + 1)
+                if (parse_obj_fields(top, in_vals, in_kinds)) {
+                    tp = ""
+                    if (in_kinds["type"] == "string") {
+                        tp = json_unescape(in_vals["type"])
+                        if (unescape_err) tp = ""
+                    }
                     if (tp == "mixed" || tp == "http") {
-                        tls_blk = extract_subblock(top, "tls", "{", "}")
-                        if (tls_blk != "" && match(tls_blk, /"enabled"[[:space:]]*:[[:space:]]*true/)) {
-                            top = ""; depth--; continue
+                        ok = 1
+                        if (in_kinds["tls"] == "object") {
+                            if (parse_obj_fields(in_vals["tls"], tls_vals, tls_kinds) && tls_kinds["enabled"] == "other" && tls_vals["enabled"] == "true") {
+                                ok = 0
+                            }
                         }
-                        if (!match(top, /"listen_port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                            top = ""; depth--; continue
-                        }
-                        pstr = substr(top, RSTART, RLENGTH)
-                        sub(/^[^:]*:[[:space:]]*/, "", pstr)
-                        port = pstr + 0
-                        if (port < 1 || port > 65535) {
-                            top = ""; depth--; continue
+                        if (ok) {
+                            if (in_kinds["listen_port"] != "other" || in_vals["listen_port"] !~ /^[0-9]+$/) {
+                                ok = 0
+                            } else {
+                                port = in_vals["listen_port"] + 0
+                                if (port < 1 || port > 65535) ok = 0
+                            }
                         }
                         listen = ""
-                        if (has_key(top, "listen")) {
-                            listen = extract_str(top, "listen")
+                        if (ok && ("listen" in in_kinds) && in_kinds["listen"] != "null") {
+                            if (in_kinds["listen"] != "string") {
+                                ok = 0
+                            } else {
+                                listen = json_unescape(in_vals["listen"])
+                                if (unescape_err) ok = 0
+                            }
                         }
                         host = ""
-                        if (listen == "" || listen == "127.0.0.1" || listen == "localhost" || listen == "0.0.0.0" || listen == "::") {
-                            host = "127.0.0.1"
-                        } else if (listen == "::1") {
-                            host = "[::1]"
-                        } else {
-                            top = ""; depth--; continue
+                        if (ok) {
+                            if (listen == "" || listen == "127.0.0.1" || listen == "localhost" || listen == "0.0.0.0" || listen == "::") {
+                                host = "127.0.0.1"
+                            } else if (listen == "::1") {
+                                host = "[::1]"
+                            } else {
+                                ok = 0
+                            }
                         }
                         auth_prefix = ""
-                        if (has_key(top, "users") && !match(top, /"users"[[:space:]]*:[[:space:]]*null/)) {
-                            ublk = extract_subblock(top, "users", "[", "]")
-                            if (ublk == "") {
-                                top = ""; depth--; continue
-                            }
-                            if (match(ublk, /\{/)) {
-                                # 提取首个用户对象
-                                ustart = RSTART
-                                udepth = 0; uin = 0; uesc = 0; uobj = ""
-                                for (j = ustart; j <= length(ublk); j++) {
-                                    uc = substr(ublk, j, 1)
-                                    uobj = uobj uc
-                                    if (uin) {
-                                        if (uesc) { uesc = 0 }
-                                        else if (uc == "\\") { uesc = 1 }
-                                        else if (uc == "\"") { uin = 0 }
-                                        continue
-                                    }
-                                    if (uc == "\"") { uin = 1; continue }
-                                    if (uc == "{") udepth++
-                                    else if (uc == "}") {
-                                        udepth--
-                                        if (udepth == 0) break
+                        if (ok && ("users" in in_kinds) && in_kinds["users"] != "null") {
+                            if (in_kinds["users"] != "array") {
+                                ok = 0
+                            } else {
+                                ublk = in_vals["users"]
+                                un = length(ublk)
+                                up = skip_ws(ublk, 2, un - 1)
+                                if (up < un) {
+                                    uve = scan_val_end(ublk, up, un - 1)
+                                    if (uve == 0 || substr(ublk, up, 1) != "{") {
+                                        ok = 0
+                                    } else {
+                                        uobj = substr(ublk, up, uve - up + 1)
+                                        if (!parse_obj_fields(uobj, u_vals, u_kinds) || u_kinds["username"] != "string" || u_kinds["password"] != "string") {
+                                            ok = 0
+                                        } else {
+                                            uname = json_unescape(u_vals["username"])
+                                            if (unescape_err) ok = 0
+                                            if (ok) {
+                                                upass = json_unescape(u_vals["password"])
+                                                if (unescape_err) ok = 0
+                                            }
+                                            if (ok) {
+                                                auth_prefix = pct_encode(uname) ":" pct_encode(upass) "@"
+                                            }
+                                        }
                                     }
                                 }
-                                if (!has_key(uobj, "username") || !has_key(uobj, "password")) {
-                                    top = ""; depth--; continue
-                                }
-                                uname = extract_str(uobj, "username")
-                                upass = extract_str(uobj, "password")
-                                auth_prefix = pct_encode(uname) ":" pct_encode(upass) "@"
                             }
                         }
-                        cand = "http://" auth_prefix host ":" port
-                        if (tp == "mixed" && mixed_url == "") mixed_url = cand
-                        else if (tp == "http" && http_url == "") http_url = cand
+                        if (ok) {
+                            cand = "http://" auth_prefix host ":" port
+                            if (tp == "mixed" && mixed_url == "") mixed_url = cand
+                            else if (tp == "http" && http_url == "") http_url = cand
+                        }
                     }
-                    top = ""
                 }
-                depth--
-            } else if (depth >= 1) {
-                top = top c
+            }
+            ap = skip_ws(arr, ve + 1, an - 1)
+            if (ap < an && substr(arr, ap, 1) == ",") {
+                ap = skip_ws(arr, ap + 1, an - 1)
+            } else {
+                break
             }
         }
         if (mixed_url != "") { print mixed_url; exit 0 }
@@ -327,21 +502,36 @@ is_root_dir() {
 read_root_manifest_singbox_digest() {
     local mf=$1
     [[ -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]] || return 0
-    LC_ALL=C awk '
-    { buf = buf $0 "\n" }
+    local fsize
+    fsize=$(stat -c %s "$mf" 2>/dev/null || echo 0)
+    [[ $fsize =~ ^[0-9]+$ ]] && (( fsize > 0 && fsize <= 16777216 )) || return 0
+    LC_ALL=C awk "$_pg_awk_json_lib"'
+    BEGIN { json_init() }
+    { chunk = chunk $0 "\n"; if (++cnt == 256) { buf = buf chunk; chunk = ""; cnt = 0 } }
     END {
-        if (!match(buf, /"digests"[[:space:]]*:[[:space:]]*\{[^}]*"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) exit 0
-        seg = substr(buf, RSTART, RLENGTH)
-        if (!match(seg, /"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) exit 0
-        m = substr(seg, RSTART, RLENGTH)
-        sub(/^[^:]*:[[:space:]]*"/, "", m)
-        sub(/"$/, "", m)
-        if (length(m) == 64) print tolower(m)
+        buf = buf chunk
+        if (!parse_obj_fields(buf, root_vals, root_kinds)) exit 0
+        if (root_kinds["digests"] != "object") exit 0
+        if (!parse_obj_fields(root_vals["digests"], dig_vals, dig_kinds)) exit 0
+        if (dig_kinds["singbox"] != "string") exit 0
+        digest = json_unescape(dig_vals["singbox"])
+        if (!unescape_err && length(digest) == 64 && digest ~ /^[0-9a-fA-F]+$/) {
+            print tolower(digest)
+        }
     }' "$mf"
 }
 
+verify_file_sha256() {
+    local file=$1 want=$2
+    [[ -f $file && ! -L $file && $(stat -c %u "$file") == 0 ]] || return 1
+    [[ $want =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    local got
+    got=$(sha256sum "$file" 2>/dev/null | awk '{print tolower($1)}')
+    [[ $got == "${want,,}" ]]
+}
+
 # 安全尝试从单个 root 属主配置文件提取本地回环代理 URL：
-# 返回码：0=找到合法回环代理（已输出到 stdout）；2=文件含 authoritative inbounds 但无可用本地代理；1=文件不可用或无 inbounds。
+# 返回码：0=找到合法回环代理（已输出到 stdout）；2=合法 JSON 对象含顶层 inbounds 数组但无可用本地代理；3=合法 JSON 对象但无数组型 inbounds；1=文件不可用或非合法 JSON 对象。
 try_local_proxy_config_file() {
     local cfg=$1
     is_safe_abs_path "$cfg" || return 1
@@ -359,116 +549,194 @@ try_local_proxy_config_file() {
         printf '%s' "$cand"
         return 0
     fi
-    if [[ $rc == 2 ]]; then
-        return 2
+    if [[ $rc == 2 || $rc == 3 ]]; then
+        return "$rc"
     fi
     return 1
 }
 
 resolve_local_gateway_proxy() {
+    local dep_mode="" gw_driver="" gw_ctl_url=""
+    gw_driver=$(resolve_env_value "${GATEWAY_DRIVER:-}" "GATEWAY_DRIVER")
+    gw_driver=${gw_driver,,}
+    gw_ctl_url=$(resolve_env_value "${GATEWAY_CTL_URL:-}" "GATEWAY_CTL_URL")
+
     local rt="$secrets_dir/runtime_settings.json"
     if is_root_dir "$secrets_dir" && [[ -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
-        local dep_mode gw_driver gw_ctl_url
-        dep_mode=$(read_root_json_string "$rt" "deployment_mode")
-        gw_driver=$(read_root_json_string "$rt" "gateway_driver")
-        gw_ctl_url=$(read_root_json_string "$rt" "gateway_ctl_url")
-        if [[ $dep_mode == client_only ]]; then
-            return 0
+        local raw_val="" rt_rc=0
+        if raw_val=$(read_root_json_top_field "$rt" "deployment_mode"); then
+            raw_val=$(trim_ws "${raw_val%.}")
+            raw_val=${raw_val,,}
+            case $raw_val in
+                pbr_router|side_router|client_only) dep_mode=$raw_val ;;
+            esac
         fi
-        if [[ -n $gw_driver && $gw_driver != native_agent ]]; then
-            return 0
+        if raw_val=$(read_root_json_top_field "$rt" "gateway_driver"); then
+            rt_rc=0
+        else
+            rt_rc=$?
         fi
-        if [[ -n $gw_ctl_url ]]; then
-            local sock_path=${gw_ctl_url#unix://}
-            if [[ $sock_path == /* && $sock_path != //* ]]; then
-                :
-            elif [[ ! $gw_ctl_url =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$ ]]; then
+        if [[ $rt_rc == 0 || $rt_rc == 2 || $rt_rc == 3 ]]; then
+            if [[ $rt_rc == 0 ]]; then
+                raw_val=$(trim_ws "${raw_val%.}")
+                raw_val=${raw_val,,}
+            else
+                raw_val=""
+            fi
+            case $raw_val in
+                ""|native_agent|legacy_ssh) gw_driver=$raw_val ;;
+            esac
+        fi
+        if raw_val=$(read_root_json_top_field "$rt" "gateway_ctl_url"); then
+            rt_rc=0
+        else
+            rt_rc=$?
+        fi
+        if [[ $rt_rc == 0 || $rt_rc == 2 || $rt_rc == 3 ]]; then
+            if [[ $rt_rc == 0 ]]; then
+                gw_ctl_url=$(trim_ws "${raw_val%.}")
+            else
+                gw_ctl_url=""
+            fi
+        fi
+    fi
+
+    if [[ $dep_mode == client_only ]]; then
+        return 0
+    fi
+    if [[ -n $gw_driver && $gw_driver != native_agent ]]; then
+        return 0
+    fi
+    if [[ -n $gw_ctl_url ]]; then
+        local ctl_lower=${gw_ctl_url,,}
+        local sock_path=${gw_ctl_url#unix://}
+        if [[ $gw_ctl_url == unix://* ]]; then
+            if [[ $sock_path != /* || $sock_path == //* ]]; then
                 return 0
             fi
+        elif [[ $gw_ctl_url == /* && $gw_ctl_url != //* ]]; then
+            :
+        elif [[ ! $ctl_lower =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$ ]]; then
+            return 0
         fi
     fi
 
     local cand="" rc=0 live_dir="$data_dir/live"
 
-    # 1. 现行已发布 sing-box 产物（与面板 LocalFetchProxy / publishedSingbox 对齐）：
-    #    - 若 manifest.json 声明 artifact_storage=private 且存在合法 private_generation，读取 SECRETS_DIR/remote-access/generations/<gen>/singbox.json；
-    #    - 标准现行产物：DATA_DIR/live/rendered/singbox.json（若缺失则按 manifest.json digests.singbox 回退 DATA_DIR/live/artifacts/<digest>）；
-    #    - 兼容旧版产物：DATA_DIR/live/sing-box.json。
-    #    已发布产物存在 authoritative inbounds 字段但无可用回环入站（rc=2）时立即终止，绝不回退至旧 overlay 或状态配置。
+    # 1. 现行已发布 sing-box 产物（与面板 LocalFetchProxy / publishedSingbox / subdelivery.Verified 对齐）：
+    #    - 若 manifest.json 声明 artifact_storage=private，强制校验 private_generation、generations/<gen>/index.json 的 generation 与 digests.singbox，以及 singbox.json 的 SHA256；错配即 fail-closed 拒绝；
+    #    - 公开模式存在 manifest.json 时，强制校验 DATA_DIR/live/rendered/singbox.json（缺失时校验 DATA_DIR/live/artifacts/<digest>）的 SHA256 与 manifest.digests.singbox 一致；错配或缺失即 fail-closed 拒绝；
+    #    - 若无 manifest.json 但存在 live/rendered/singbox.json（或符号链接），拒绝未验签产物（fail-closed）；否则兼容旧版 DATA_DIR/live/sing-box.json；
+    #    - 已发布产物为合法 JSON 对象但无可用回环入站（含 inbounds 为空/null/缺省，rc=2 或 rc=3）时立即权威短路，绝不回退至未发布 overlay 或状态配置。
     if is_root_dir "$data_dir" && is_root_dir "$live_dir"; then
-        local mf="$live_dir/manifest.json" live_checked=0
-        if [[ -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]]; then
-            local art_storage priv_gen
-            art_storage=$(read_root_json_string "$mf" "artifact_storage")
-            priv_gen=$(read_root_json_string "$mf" "private_generation")
+        local mf="$live_dir/manifest.json"
+        if [[ -e $mf || -L $mf ]]; then
+            if [[ ! -f $mf || -L $mf || $(stat -c %u "$mf") != 0 ]]; then
+                return 0
+            fi
+            local art_storage=""
+            art_storage=$(read_root_json_string "$mf" "artifact_storage" || true)
             if [[ $art_storage == private ]]; then
-                live_checked=1
-                if [[ $priv_gen =~ ^[A-Za-z0-9._-]+$ && $priv_gen != .* ]]; then
-                    local priv_dir="$secrets_dir/remote-access/generations/$priv_gen"
-                    if is_root_dir "$secrets_dir" && is_root_dir "$secrets_dir/remote-access" && \
-                       is_root_dir "$secrets_dir/remote-access/generations" && is_root_dir "$priv_dir"; then
-                        if cand=$(try_local_proxy_config_file "$priv_dir/singbox.json"); then
-                            printf '%s' "$cand"
-                            return 0
-                        else
-                            rc=$?
-                            if [[ $rc == 2 ]]; then return 0; fi
-                        fi
-                    fi
-                fi
-            fi
-        fi
-
-        if [[ $live_checked == 0 ]]; then
-            if is_root_dir "$live_dir/rendered"; then
-                if cand=$(try_local_proxy_config_file "$live_dir/rendered/singbox.json"); then
-                    printf '%s' "$cand"
+                local priv_gen=""
+                priv_gen=$(read_root_json_string "$mf" "private_generation" || true)
+                if [[ ! $priv_gen =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ || $priv_gen == *".."* ]]; then
                     return 0
-                else
-                    rc=$?
-                    if [[ $rc == 2 ]]; then return 0; fi
                 fi
-            fi
-            if [[ ! -f $live_dir/rendered/singbox.json && -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]]; then
-                local sb_digest
+                local priv_dir="$secrets_dir/remote-access/generations/$priv_gen"
+                if ! is_root_dir "$secrets_dir" || ! is_root_dir "$secrets_dir/remote-access" || \
+                   ! is_root_dir "$secrets_dir/remote-access/generations" || ! is_root_dir "$priv_dir"; then
+                    return 0
+                fi
+                local idx_file="$priv_dir/index.json"
+                if [[ ! -f $idx_file || -L $idx_file || $(stat -c %u "$idx_file") != 0 ]]; then
+                    return 0
+                fi
+                local idx_gen="" idx_digest="" idx_sb_sha="" mf_digest=""
+                idx_gen=$(read_root_json_string "$idx_file" "generation" || true)
+                [[ $idx_gen == "$priv_gen" ]] || return 0
+                idx_digest=$(read_root_manifest_singbox_digest "$idx_file")
+                [[ $idx_digest =~ ^[0-9a-f]{64}$ ]] || return 0
+                if idx_sb_sha=$(read_root_json_string "$idx_file" "singbox_sha256"); then
+                    [[ ${idx_sb_sha,,} == "$idx_digest" ]] || return 0
+                fi
+                mf_digest=$(read_root_manifest_singbox_digest "$mf")
+                if [[ -n $mf_digest && $mf_digest != "$idx_digest" ]]; then
+                    return 0
+                fi
+                local priv_cfg="$priv_dir/singbox.json"
+                verify_file_sha256 "$priv_cfg" "$idx_digest" || return 0
+                if cand=$(try_local_proxy_config_file "$priv_cfg"); then
+                    printf '%s' "$cand"
+                fi
+                return 0
+            else
+                local sb_digest="" pub_cfg=""
                 sb_digest=$(read_root_manifest_singbox_digest "$mf")
-                if [[ $sb_digest =~ ^[0-9a-f]{64}$ ]] && is_root_dir "$live_dir/artifacts"; then
-                    if cand=$(try_local_proxy_config_file "$live_dir/artifacts/$sb_digest"); then
-                        printf '%s' "$cand"
-                        return 0
-                    else
-                        rc=$?
-                        if [[ $rc == 2 ]]; then return 0; fi
+                [[ $sb_digest =~ ^[0-9a-f]{64}$ ]] || return 0
+                if [[ -e $live_dir/rendered || -L $live_dir/rendered ]]; then
+                    is_root_dir "$live_dir/rendered" || return 0
+                    if [[ -e $live_dir/rendered/singbox.json || -L $live_dir/rendered/singbox.json ]]; then
+                        pub_cfg="$live_dir/rendered/singbox.json"
                     fi
                 fi
+                if [[ -z $pub_cfg ]]; then
+                    is_root_dir "$live_dir/artifacts" || return 0
+                    pub_cfg="$live_dir/artifacts/$sb_digest"
+                fi
+                verify_file_sha256 "$pub_cfg" "$sb_digest" || return 0
+                if cand=$(try_local_proxy_config_file "$pub_cfg"); then
+                    printf '%s' "$cand"
+                fi
+                return 0
             fi
         fi
 
-        if cand=$(try_local_proxy_config_file "$live_dir/sing-box.json"); then
-            printf '%s' "$cand"
+        if [[ -L $live_dir/rendered || -e $live_dir/rendered/singbox.json || -L $live_dir/rendered/singbox.json ]]; then
             return 0
-        else
-            rc=$?
-            if [[ $rc == 2 ]]; then return 0; fi
+        fi
+
+        if [[ -e $live_dir/sing-box.json || -L $live_dir/sing-box.json ]]; then
+            if [[ ! -f $live_dir/sing-box.json || -L $live_dir/sing-box.json || $(stat -c %u "$live_dir/sing-box.json") != 0 ]]; then
+                return 0
+            fi
+            if cand=$(try_local_proxy_config_file "$live_dir/sing-box.json"); then
+                printf '%s' "$cand"
+                return 0
+            else
+                rc=$?
+                if [[ $rc == 2 || $rc == 3 ]]; then return 0; fi
+            fi
         fi
     fi
 
     # 2. 未发布态策略库 overlay（与 store.OverlayPath 及 local_proxy.go 顺序一致）：
     #    SECRETS_DIR/singbox-momo-overlay.json -> SECRETS_DIR/singbox-overlay.json -> 兼容旧 DATA_DIR/singbox-overlay.json
     if is_root_dir "$secrets_dir"; then
-        if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-momo-overlay.json"); then
-            printf '%s' "$cand"
-            return 0
-        fi
-        if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-overlay.json"); then
-            printf '%s' "$cand"
-            return 0
+        if [[ -e $secrets_dir/singbox-momo-overlay.json || -L $secrets_dir/singbox-momo-overlay.json ]]; then
+            if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-momo-overlay.json"); then
+                printf '%s' "$cand"
+                return 0
+            else
+                rc=$?
+                if [[ $rc == 2 ]]; then return 0; fi
+            fi
+        elif [[ -e $secrets_dir/singbox-overlay.json || -L $secrets_dir/singbox-overlay.json ]]; then
+            if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-overlay.json"); then
+                printf '%s' "$cand"
+                return 0
+            else
+                rc=$?
+                if [[ $rc == 2 ]]; then return 0; fi
+            fi
         fi
     fi
     if is_root_dir "$data_dir"; then
         if cand=$(try_local_proxy_config_file "$data_dir/singbox-overlay.json"); then
             printf '%s' "$cand"
             return 0
+        else
+            rc=$?
+            if [[ $rc == 2 ]]; then return 0; fi
         fi
     fi
 
@@ -479,38 +747,39 @@ resolve_local_gateway_proxy() {
     fi
 }
 
-# 读取有效代理地址（明确优先级）：
-# 1. 显式 SUB_FETCH_PROXY（环境变量或 root 属主 policygate.env）
-# 2. root 属主 runtime_settings.json 中的 sub_fetch_proxy
-# 3. 显式 GATEWAY_PROXY_URL（环境变量或 root 属主 policygate.env）
-# 4. 受控本地 loopback 网关 mixed/http 入站自动回退（仅限本机原生网关与 loopback 地址）
+# 读取有效代理地址（与 Go 面板 config.Load + RuntimeSettingsStore.Preview 语义对齐）：
+# 1. root 属主 runtime_settings.json 中的 sub_fetch_proxy（键存在即优先覆盖环境变量；显式清空为 "" 或 null 时不再回退读取环境变量，直接进入本地回环自动回退）
+# 2. 若 runtime_settings.json 不存在或未包含 sub_fetch_proxy 键，则按 SUB_FETCH_PROXY -> GATEWAY_PROXY_URL（进程环境变量优先于 root 属主 policygate.env）解析
+# 3. 受控本地 loopback 网关 mixed/http 入站自动回退（仅限本机原生网关与 loopback 地址）
 resolve_fetch_proxy() {
-    local val=""
-    if valid_explicit_proxy "${SUB_FETCH_PROXY:-}"; then
-        printf '%s' "$SUB_FETCH_PROXY"
-        return 0
+    local val="" rt="$secrets_dir/runtime_settings.json"
+    local panel_proxy_set=0 rc=0
+    if is_root_dir "$secrets_dir" && [[ -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
+        if val=$(read_root_json_top_field "$rt" "sub_fetch_proxy"); then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ $rc == 0 || $rc == 2 || $rc == 3 ]]; then
+            panel_proxy_set=1
+            val=$(trim_ws "${val%.}")
+            if [[ $rc == 0 ]] && valid_explicit_proxy "$val"; then
+                printf '%s' "$val"
+                return 0
+            fi
+        fi
     fi
-    val=$(read_root_env_value "SUB_FETCH_PROXY")
-    if valid_explicit_proxy "$val"; then
-        printf '%s' "$val"
-        return 0
-    fi
-    local rt="$secrets_dir/runtime_settings.json"
-    if [[ -d $secrets_dir && ! -L $secrets_dir && $(stat -c %u "$secrets_dir") == 0 && -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
-        val=$(read_root_json_string "$rt" "sub_fetch_proxy")
+    if [[ $panel_proxy_set == 0 ]]; then
+        val=$(resolve_env_value "${SUB_FETCH_PROXY:-}" "SUB_FETCH_PROXY")
         if valid_explicit_proxy "$val"; then
             printf '%s' "$val"
             return 0
         fi
-    fi
-    if valid_explicit_proxy "${GATEWAY_PROXY_URL:-}"; then
-        printf '%s' "$GATEWAY_PROXY_URL"
-        return 0
-    fi
-    val=$(read_root_env_value "GATEWAY_PROXY_URL")
-    if valid_explicit_proxy "$val"; then
-        printf '%s' "$val"
-        return 0
+        val=$(resolve_env_value "${GATEWAY_PROXY_URL:-}" "GATEWAY_PROXY_URL")
+        if valid_explicit_proxy "$val"; then
+            printf '%s' "$val"
+            return 0
+        fi
     fi
     resolve_local_gateway_proxy
 }
