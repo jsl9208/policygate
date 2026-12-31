@@ -1,28 +1,43 @@
 package devices
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
 )
 
 const (
 	ASUSAuthModeKey      = sshAuthModeKey
 	ASUSAuthModePassword = sshAuthModePassword
+	ASUSAuthModeHTTP     = "http"
 
 	ASUSKeySourcePasted  = sshKeySourcePasted
 	ASUSKeySourceManaged = sshKeySourceManaged
@@ -30,6 +45,11 @@ const (
 
 	DefaultASUSPort = 22
 	DefaultASUSUser = "admin"
+
+	asusHTTPUserAgent    = "asusrouter-Android-DUTUtil-1.0.0.245"
+	asusHTTPHook         = "get_clientlist();get_clientlist_from_json_database();nvram_get(model);nvram_get(lan_ipaddr);nvram_get(lan_hwaddr);nvram_get(custom_clientlist);nvram_get(dhcp_staticlist);nvram_get(sdn_rl);nvram_get(wl0_ssid);nvram_get(wl1_ssid);nvram_get(wl2_ssid);nvram_get(wl0.1_ssid);nvram_get(wl1.1_ssid);nvram_get(wl2.1_ssid)"
+	asusHTTPLoginMaxBody = 256 << 10
+	asusAlnumCharset     = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 	asusMarkBegin      = "__PG_ASUS_BEGIN__"
 	asusMarkLeases     = "__PG_ASUS_LEASES__"
@@ -91,12 +111,22 @@ const asusCollectCmd = "printf '__PG_ASUS_BEGIN__\\n__PG_ASUS_LEASES__\\n'\n" +
 	"printf '__PG_ASUS_END__\\n'"
 
 var (
-	errASUSDisallowedTarget = errors.New("不允许将华硕路由器 SSH 目标设置为受限地址")
-	errASUSHostKeyUntrusted = errors.New("华硕路由器 SSH 主机指纹尚未登记信任")
-	errASUSOutputLimit      = errors.New("华硕路由器 SSH 采集输出超过 4 MiB 上限")
+	errASUSDisallowedTarget     = errors.New("不允许将华硕路由器 SSH 目标设置为受限地址")
+	errASUSHostKeyUntrusted     = errors.New("华硕路由器 SSH 主机指纹尚未登记信任")
+	errASUSOutputLimit          = errors.New("华硕路由器 SSH 采集输出超过 4 MiB 上限")
+	errASUSHTTPDisallowedTarget = errors.New("不允许将华硕路由器 WebUI 目标设置为受限地址")
+	errASUSHTTPOutputLimit      = errors.New("华硕路由器 WebUI 响应输出超过 4 MiB 上限")
 
 	asusLeaseSDNFileRE = regexp.MustCompile(`^dnsmasq-(\d+)\.leases$`)
 	asusWordTrimRE     = regexp.MustCompile(`[.,;:()/_-]+`)
+	asusErrorStatusRE  = regexp.MustCompile(`error_status['"]?\s*[:=]\s*['"]?(\d+)`)
+	asusCaptchaOnRE    = regexp.MustCompile(`captcha_on['"]?\s*[:=]\s*['"]?(\d+)`)
+	asusLockTimeRE     = regexp.MustCompile(`remaining_lock_time['"]?\s*[:=]\s*['"]?(\d+)`)
+
+	asusHTTPSpec = sshTargetSpec{
+		label:            "华硕路由器",
+		disallowedTarget: errASUSHTTPDisallowedTarget,
+	}
 
 	asusSpec = sshTargetSpec{
 		label:             "华硕路由器",
@@ -113,8 +143,11 @@ var (
 	}
 )
 
-// NormalizeASUSAuthMode 归一化华硕路由器 SSH 认证模式，仅接受 key / password。
+// NormalizeASUSAuthMode 归一化华硕路由器认证模式，仅接受 key / password / http。
 func NormalizeASUSAuthMode(raw string) string {
+	if strings.ToLower(strings.TrimSpace(raw)) == ASUSAuthModeHTTP {
+		return ASUSAuthModeHTTP
+	}
 	return normalizeSSHAuthMode(raw)
 }
 
@@ -123,7 +156,7 @@ func NormalizeASUSKeySource(raw string) string {
 	return normalizeSSHKeySource(raw)
 }
 
-// ASUS 封装华硕路由器（ASUSWRT / Merlin / KoolShare / AiMesh）纯 Go SSH 只读设备同步配置。
+// ASUS 封装华硕路由器（ASUSWRT / Merlin / KoolShare / AiMesh）SSH 与 HTTP(S) WebUI 只读设备同步配置。
 type ASUS struct {
 	Host           string
 	Port           int
@@ -133,10 +166,11 @@ type ASUS struct {
 	KeyPath        string
 	PrivateKey     string `json:"-"`
 	Password       string `json:"-"`
+	VerifySSL      bool
 	SecretsDir     string `json:"-"`
 	KnownHostsPath string `json:"-"`
 
-	// DialContext 仅用于测试注入本机 mock SSH 拨号器；生产路径恒为 nil 并走安全拨号校验。
+	// DialContext 仅用于测试注入本机 mock SSH/HTTP 拨号器；生产路径恒为 nil 并走安全拨号校验。
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 	lookupNetIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dialIP      func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -191,6 +225,9 @@ func (u ASUS) EffectiveUsername() string {
 
 // EffectiveAuthMode 返回实际生效的认证模式（默认推荐 key）。
 func (u ASUS) EffectiveAuthMode() string {
+	if NormalizeASUSAuthMode(u.AuthMode) == ASUSAuthModeHTTP {
+		return ASUSAuthModeHTTP
+	}
 	return effectiveSSHAuthMode(u.AuthMode, u.Password, u.PrivateKey, u.KeyPath, u.KeySource)
 }
 
@@ -204,19 +241,113 @@ func (u ASUS) Addr() string {
 	if u.Host == "" {
 		return ""
 	}
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		return u.Host
+	}
 	return net.JoinHostPort(u.Host, strconv.Itoa(u.EffectivePort()))
 }
 
 // SameConfig 比较两份华硕同步配置是否完全等价（用于并发同步竞态防护）。
 func (u ASUS) SameConfig(other ASUS) bool {
+	if u.EffectiveAuthMode() != other.EffectiveAuthMode() {
+		return false
+	}
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		return u.Host == other.Host &&
+			u.EffectiveUsername() == other.EffectiveUsername() &&
+			u.Password == other.Password &&
+			u.VerifySSL == other.VerifySSL
+	}
 	return u.Host == other.Host &&
 		u.EffectivePort() == other.EffectivePort() &&
 		u.EffectiveUsername() == other.EffectiveUsername() &&
-		u.EffectiveAuthMode() == other.EffectiveAuthMode() &&
 		u.EffectiveKeySource() == other.EffectiveKeySource() &&
 		u.KeyPath == other.KeyPath &&
 		u.PrivateKey == other.PrivateKey &&
 		u.Password == other.Password
+}
+
+// ParseASUSHTTPURL 归一化并严格校验华硕路由器 WebUI HTTP(S) 目标地址与用户名。
+func ParseASUSHTTPURL(rawHost string, rawUser string) (string, string, error) {
+	h := strings.TrimSpace(rawHost)
+	u := strings.TrimSpace(rawUser)
+	if h == "" {
+		return "", "", errors.New("华硕路由器 WebUI 地址不能为空")
+	}
+	if strings.ContainsAny(h, " \t\r\n") || strings.IndexFunc(h, unicode.IsControl) >= 0 {
+		return "", "", errors.New("华硕路由器 WebUI 地址包含非法字符")
+	}
+	if strings.IndexFunc(u, unicode.IsControl) >= 0 || strings.ContainsAny(u, " \t\r\n") {
+		return "", "", errors.New("华硕路由器 WebUI 用户名包含非法字符")
+	}
+	if u == "" {
+		u = DefaultASUSUser
+	}
+	if !sshUserRE.MatchString(u) {
+		return "", "", errors.New("华硕路由器 WebUI 用户名格式无效")
+	}
+
+	h = strings.TrimRight(h, "/")
+	if !strings.Contains(h, "://") {
+		if strings.Count(h, ":") > 1 && !strings.HasPrefix(h, "[") {
+			h = "http://[" + h + "]"
+		} else {
+			h = "http://" + h
+		}
+	}
+	parsed, err := url.Parse(h)
+	if err != nil {
+		return "", "", errors.New("华硕路由器 WebUI 地址格式无效")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", errors.New("华硕路由器 WebUI 地址仅支持 http:// 或 https:// 协议")
+	}
+	if parsed.User != nil {
+		return "", "", errors.New("华硕路由器 WebUI 地址禁止嵌入账号密码")
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", "", errors.New("华硕路由器 WebUI 地址仅填写协议、主机与可选端口，勿包含路径或参数")
+	}
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return "", "", errors.New("华硕路由器 WebUI 地址缺少主机名或 IP")
+	}
+	portStr := parsed.Port()
+	if portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", errors.New("华硕路由器 WebUI 端口必须在 1 到 65535 之间")
+		}
+		portStr = strconv.Itoa(p)
+	}
+	isIPv6 := false
+	if ip, err := netip.ParseAddr(hostname); err == nil {
+		if err := validateRouterIP(ip, errASUSHTTPDisallowedTarget); err != nil {
+			return "", "", err
+		}
+		ip = ip.Unmap()
+		hostname = ip.String()
+		isIPv6 = ip.Is6()
+	} else {
+		hostname = strings.TrimSuffix(hostname, ".")
+		if len(hostname) == 0 || len(hostname) > 253 || !sshHostRE.MatchString(hostname) {
+			return "", "", errors.New("华硕路由器 WebUI 地址必须为合法 IP 或主机名")
+		}
+		lower := strings.ToLower(hostname)
+		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+			return "", "", fmt.Errorf("%w（禁止回环主机名 localhost）", errASUSHTTPDisallowedTarget)
+		}
+	}
+
+	hostPort := hostname
+	if isIPv6 {
+		hostPort = "[" + hostname + "]"
+	}
+	if portStr != "" && !((scheme == "http" && portStr == "80") || (scheme == "https" && portStr == "443")) {
+		hostPort += ":" + portStr
+	}
+	return scheme + "://" + hostPort, u, nil
 }
 
 // ParseASUSEndpoint 归一化并严格校验华硕路由器 SSH 目标地址、端口与用户名。
@@ -256,6 +387,43 @@ func RemoveASUSKnownHost(knownHostsPath, addr string) error {
 
 // LoadASUS 从 asus.env（或无文件时从 ASUS_* 环境变量回退）加载华硕同步配置。
 func LoadASUS(envPath, secretsDir string) ASUS {
+	e := config.ReadEnv(envPath)
+	if _, err := os.Lstat(envPath); len(e) == 0 && os.IsNotExist(err) {
+		for _, suffix := range []string{
+			"AUTH_MODE", "HOST", "USERNAME", "PASSWORD", "VERIFY_SSL",
+		} {
+			k := "ASUS_" + suffix
+			e[k] = strings.TrimSpace(os.Getenv(k))
+		}
+	}
+	if NormalizeASUSAuthMode(e["ASUS_AUTH_MODE"]) == ASUSAuthModeHTTP {
+		keyDir := secretsDir
+		if keyDir == "" && envPath != "" {
+			keyDir = filepath.Dir(envPath)
+		}
+		knownHosts := ""
+		if keyDir != "" {
+			knownHosts = filepath.Join(keyDir, asusSpec.knownHostsFile)
+		}
+		hostURL, user := "", DefaultASUSUser
+		if parsedURL, parsedUser, err := ParseASUSHTTPURL(e["ASUS_HOST"], e["ASUS_USERNAME"]); err == nil {
+			hostURL = parsedURL
+			user = parsedUser
+		} else if rawUser := strings.TrimSpace(e["ASUS_USERNAME"]); rawUser != "" && sshUserRE.MatchString(rawUser) {
+			user = rawUser
+		}
+		verifySSL := slices.Contains([]string{"1", "true", "yes"}, strings.ToLower(strings.TrimSpace(e["ASUS_VERIFY_SSL"])))
+		return ASUS{
+			Host:           hostURL,
+			Port:           DefaultASUSPort,
+			Username:       user,
+			AuthMode:       ASUSAuthModeHTTP,
+			Password:       e["ASUS_PASSWORD"],
+			VerifySSL:      verifySSL,
+			SecretsDir:     keyDir,
+			KnownHostsPath: knownHosts,
+		}
+	}
 	cfg := loadRouterSSHConfig(envPath, secretsDir, asusSpec)
 	return ASUS{
 		Host:           cfg.host,
@@ -271,18 +439,31 @@ func LoadASUS(envPath, secretsDir string) ASUS {
 	}
 }
 
-// Configured 返回当前华硕路由器配置是否完整且可用于 SSH 只读同步。
+// Configured 返回当前华硕路由器配置是否完整且可用于只读同步。
 func (u ASUS) Configured() bool {
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		if u.Host == "" || u.Password == "" {
+			return false
+		}
+		_, _, err := ParseASUSHTTPURL(u.Host, u.EffectiveUsername())
+		return err == nil
+	}
 	return routerSSHConfigured(u.sshConfig(), asusSpec)
 }
 
 // KeyFingerprint 返回当前有效私钥的公钥 SHA256 指纹（脱敏展示）。
 func (u ASUS) KeyFingerprint() string {
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		return ""
+	}
 	return routerSSHKeyFingerprint(u.sshConfig())
 }
 
 // HostKeyStatus 查询 asus_known_hosts 中当前主机的信任状态与指纹。
 func (u ASUS) HostKeyStatus() (bool, string) {
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		return false, ""
+	}
 	return sshHostKeyStatus(u.KnownHostsPath, u.Addr())
 }
 
@@ -325,8 +506,11 @@ func (u ASUS) execCollect(ctx context.Context, opts ASUSProbeOptions) ([]byte, s
 	})
 }
 
-// Probe 执行单次只读 SSH 采集并返回设备映射、源命中统计及最多 5 条示例预览。
+// Probe 执行单次只读采集（SSH 或 HTTP(S) WebUI）并返回设备映射、源命中统计及最多 5 条示例预览。
 func (u ASUS) Probe(ctx context.Context, opts ASUSProbeOptions) (ASUSProbeResult, error) {
+	if u.EffectiveAuthMode() == ASUSAuthModeHTTP {
+		return u.probeHTTP(ctx)
+	}
 	raw, hkState, err := u.execCollect(ctx, opts)
 	res := ASUSProbeResult{
 		Clients: map[string]M{},
@@ -1341,4 +1525,757 @@ func summarizeASUSClients(clients map[string]M) (int, int, []M) {
 		samples = append(samples, row)
 	}
 	return onlineCount, namedCount, samples
+}
+
+func (u ASUS) redactHTTPText(s string, extraSecrets ...string) string {
+	redactExtra := func(v string) string {
+		var pairs []string
+		for _, sec := range extraSecrets {
+			if len(sec) < 4 {
+				continue
+			}
+			pairs = append(pairs,
+				sec, "***",
+				url.QueryEscape(sec), "***",
+				url.PathEscape(sec), "***",
+				strings.ReplaceAll(url.QueryEscape(sec), "+", "%20"), "***",
+			)
+		}
+		if len(pairs) == 0 {
+			return v
+		}
+		return strings.NewReplacer(pairs...).Replace(v)
+	}
+	out := redactExtra(s)
+	out = sanitizeSSHText(out, u.Password, u.PrivateKey)
+	return redactExtra(out)
+}
+
+func (u ASUS) newHTTPClient(timeout time.Duration) *http.Client {
+	dialTimeout := sshDialTimeout
+	if timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	tr := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: !u.VerifySSL},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if u.DialContext != nil {
+				return u.DialContext(ctx, network, addr)
+			}
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, errASUSHTTPDisallowedTarget
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return nil, errASUSHTTPDisallowedTarget
+			}
+			return dialRouterSafe(ctx, host, port, dialTimeout, asusHTTPSpec, u.lookupNetIP, u.dialIP)
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func asusRandomAlnum(n int) (string, error) {
+	out := make([]byte, 0, n)
+	buf := make([]byte, n*2)
+	const maxUnbiased = 248 // 62 * 4
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if b >= maxUnbiased {
+				continue
+			}
+			out = append(out, asusAlnumCharset[int(b)%len(asusAlnumCharset)])
+			if len(out) == n {
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
+func classifyASUSHTTPConnErr(err error) error {
+	if errors.Is(err, errASUSHTTPDisallowedTarget) {
+		return err
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return errors.New("连接华硕路由器 WebUI 超时，请检查地址、端口与网络连通性")
+	}
+	var uaErr x509.UnknownAuthorityError
+	var hnErr x509.HostnameError
+	var ciErr x509.CertificateInvalidError
+	low := strings.ToLower(err.Error())
+	if errors.As(err, &uaErr) || errors.As(err, &hnErr) || errors.As(err, &ciErr) || strings.Contains(low, "x509:") || strings.Contains(low, "tls:") {
+		return errors.New("华硕路由器 HTTPS 证书校验失败（如使用自签名证书请关闭「校验证书」）")
+	}
+	return errors.New("无法连接华硕路由器 WebUI（请检查 HTTP/HTTPS 地址、端口与网络连通性）")
+}
+
+func asusLoginStatusError(errStatus, captchaOn, lockTime string) error {
+	switch strings.TrimSpace(errStatus) {
+	case "", "0":
+		return nil
+	case "3":
+		return errors.New("华硕路由器 WebUI 用户名或密码错误")
+	case "7":
+		if strings.TrimSpace(captchaOn) == "1" {
+			return errors.New("华硕路由器 WebUI 已触发图形验证码保护，请稍后重试或改用 SSH 模式")
+		}
+		return errors.New("华硕路由器 WebUI 登录认证失败，请检查账号与密码")
+	case "11":
+		if n, err := strconv.Atoi(strings.TrimSpace(lockTime)); err == nil && n > 0 {
+			return fmt.Errorf("华硕路由器 WebUI 登录失败次数过多已被锁定（剩余 %d 秒），请稍后再试", n)
+		}
+		return errors.New("华硕路由器 WebUI 登录失败次数过多已被临时锁定，请稍后再试")
+	default:
+		return fmt.Errorf("华硕路由器 WebUI 登录被拒绝（错误码 %s）", strings.TrimSpace(errStatus))
+	}
+}
+
+func extractASUSLoginFields(resp *http.Response, body []byte) (token, errStatus, captchaOn, lockTime string) {
+	if resp != nil {
+		for _, ck := range resp.Cookies() {
+			if ck.Name == "asus_token" && strings.TrimSpace(ck.Value) != "" {
+				token = strings.TrimSpace(ck.Value)
+				break
+			}
+		}
+	}
+	if data := extractJSONObject(string(body)); len(data) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(data, &obj) == nil {
+			if token == "" {
+				token = asusJSONString(obj, "asus_token")
+			}
+			errStatus = asusJSONString(obj, "error_status")
+			captchaOn = asusJSONString(obj, "captcha_on")
+			lockTime = asusJSONString(obj, "remaining_lock_time")
+		}
+	}
+	if errStatus == "" && resp != nil {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if parsed, err := url.Parse(loc); err == nil {
+				q := parsed.Query()
+				errStatus = strings.TrimSpace(q.Get("error_status"))
+				if captchaOn == "" {
+					captchaOn = strings.TrimSpace(q.Get("captcha_on"))
+				}
+				if lockTime == "" {
+					lockTime = strings.TrimSpace(q.Get("remaining_lock_time"))
+				}
+			}
+		}
+	}
+	if errStatus == "" {
+		if m := asusErrorStatusRE.FindSubmatch(body); len(m) == 2 {
+			errStatus = string(m[1])
+		}
+	}
+	if captchaOn == "" {
+		if m := asusCaptchaOnRE.FindSubmatch(body); len(m) == 2 {
+			captchaOn = string(m[1])
+		}
+	}
+	if lockTime == "" {
+		if m := asusLockTimeRE.FindSubmatch(body); len(m) == 2 {
+			lockTime = string(m[1])
+		}
+	}
+	return token, errStatus, captchaOn, lockTime
+}
+
+func (u ASUS) probeHTTP(ctx context.Context) (ASUSProbeResult, error) {
+	res := ASUSProbeResult{
+		Clients: map[string]M{},
+		SourcesPresent: M{
+			"dhcp_leases":     false,
+			"arp":             false,
+			"clientlist":      false,
+			"wiredclientlist": false,
+			"allwclientlist":  false,
+			"nmp_cl_json":     false,
+			"nvram":           false,
+		},
+		SampleDevices: []M{},
+	}
+	baseURL, user, err := ParseASUSHTTPURL(u.Host, u.EffectiveUsername())
+	if err != nil {
+		return res, err
+	}
+	if u.Password == "" {
+		return res, errors.New("华硕路由器 WebUI 密码未配置")
+	}
+
+	totalTimeout := sshTotalTimeout
+	if u.timeout > 0 && u.timeout < totalTimeout {
+		totalTimeout = u.timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+
+	client := u.newHTTPClient(totalTimeout)
+
+	// Protocol 1: DUTUtil App Token (login.cgi)
+	basic := base64.StdEncoding.EncodeToString([]byte(user + ":" + u.Password))
+	loginForm := url.Values{"login_authorization": {basic}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/login.cgi", strings.NewReader(loginForm))
+	if err != nil {
+		return res, errors.New("初始化华硕路由器 WebUI 登录请求失败")
+	}
+	req.Header.Set("User-Agent", asusHTTPUserAgent)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	token := ""
+	needFallback := false
+	usedBrowserSession := false
+	resp, err := client.Do(req)
+	if err != nil {
+		return res, classifyASUSHTTPConnErr(err)
+	}
+	loginBody, readErr := io.ReadAll(io.LimitReader(resp.Body, asusHTTPLoginMaxBody))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return res, errors.New("读取华硕路由器 WebUI 登录响应失败")
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(loc)), "https://") && strings.HasPrefix(baseURL, "http://") {
+			return res, errors.New("华硕路由器 WebUI 已启用 HTTPS 跳转，请改填 https:// 地址及端口（如 https://10.0.0.1:8443）")
+		}
+		needFallback = true
+	} else {
+		var errStatus, captchaOn, lockTime string
+		token, errStatus, captchaOn, lockTime = extractASUSLoginFields(resp, loginBody)
+		if token == "" {
+			if errStatus == "3" || errStatus == "7" || errStatus == "11" {
+				return res, asusLoginStatusError(errStatus, captchaOn, lockTime)
+			}
+			needFallback = true
+		}
+	}
+
+	// Protocol 2: 3006+ SHA-256 challenge-response fallback (get_Nonce.cgi -> login_v2.cgi)
+	if token == "" && needFallback {
+		id, err := asusRandomAlnum(10)
+		if err != nil {
+			return res, errors.New("生成华硕路由器 WebUI 随机挑战参数失败")
+		}
+		cnonce, err := asusRandomAlnum(32)
+		if err != nil {
+			return res, errors.New("生成华硕路由器 WebUI 随机挑战参数失败")
+		}
+		noncePayload, _ := json.Marshal(map[string]string{"id": id})
+		nonceReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/get_Nonce.cgi", bytes.NewReader(noncePayload))
+		if err != nil {
+			return res, errors.New("初始化华硕路由器 WebUI 挑战请求失败")
+		}
+		nonceReq.Header.Set("Content-Type", "application/json")
+		nonceResp, err := client.Do(nonceReq)
+		if err != nil {
+			return res, classifyASUSHTTPConnErr(err)
+		}
+		nonceBody, readErr := io.ReadAll(io.LimitReader(nonceResp.Body, asusHTTPLoginMaxBody))
+		_ = nonceResp.Body.Close()
+		if readErr != nil || nonceResp.StatusCode < 200 || nonceResp.StatusCode >= 300 {
+			return res, errors.New("华硕路由器 WebUI 登录失败（不支持当前固件登录方式或目标并非华硕管理页）")
+		}
+		var nonceObj map[string]any
+		if json.Unmarshal(extractJSONObject(string(nonceBody)), &nonceObj) != nil {
+			return res, errors.New("华硕路由器 WebUI 登录失败（不支持当前固件登录方式或目标并非华硕管理页）")
+		}
+		nonce := asusJSONString(nonceObj, "nonce")
+		if nonce == "" {
+			return res, errors.New("华硕路由器 WebUI 登录失败（不支持当前固件登录方式或目标并非华硕管理页）")
+		}
+
+		sum := sha256.Sum256([]byte(user + ":" + nonce + ":" + u.Password + ":" + cnonce))
+		authHex := hex.EncodeToString(sum[:])
+		v2Form := url.Values{
+			"group_id":            {""},
+			"action_mode":         {""},
+			"action_script":       {""},
+			"action_wait":         {"5"},
+			"current_page":        {"Main_Login.asp"},
+			"next_page":           {"Main_Login.asp"},
+			"login_authorization": {authHex},
+			"id":                  {id},
+			"cnonce":              {cnonce},
+			"login_captcha":       {""},
+		}.Encode()
+		v2Req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/login_v2.cgi", strings.NewReader(v2Form))
+		if err != nil {
+			return res, errors.New("初始化华硕路由器 WebUI 登录请求失败")
+		}
+		v2Req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		v2Resp, err := client.Do(v2Req)
+		if err != nil {
+			return res, classifyASUSHTTPConnErr(err)
+		}
+		v2Body, readErr := io.ReadAll(io.LimitReader(v2Resp.Body, asusHTTPLoginMaxBody))
+		_ = v2Resp.Body.Close()
+		if readErr != nil {
+			return res, errors.New("读取华硕路由器 WebUI 登录响应失败")
+		}
+		var errStatus, captchaOn, lockTime string
+		token, errStatus, captchaOn, lockTime = extractASUSLoginFields(v2Resp, v2Body)
+		if token == "" {
+			if stErr := asusLoginStatusError(errStatus, captchaOn, lockTime); stErr != nil {
+				return res, stErr
+			}
+			return res, errors.New("华硕路由器 WebUI 登录失败，请确认用户名与密码正确")
+		}
+		usedBrowserSession = true
+	}
+
+	if token == "" {
+		return res, errors.New("华硕路由器 WebUI 登录失败，未获取到访问令牌")
+	}
+	if usedBrowserSession {
+		defer func() {
+			logoutCtx, logoutCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer logoutCancel()
+			logoutReq, lErr := http.NewRequestWithContext(logoutCtx, http.MethodGet, baseURL+"/Logout.asp", nil)
+			if lErr != nil {
+				return
+			}
+			logoutReq.Header.Set("Cookie", "asus_token="+token)
+			if logoutResp, lErr := client.Do(logoutReq); lErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(logoutResp.Body, 4096))
+				_ = logoutResp.Body.Close()
+			}
+		}()
+	}
+
+	// Single-call read-only fetch via appGet.cgi
+	hookForm := url.Values{"hook": {asusHTTPHook}}.Encode()
+	dataReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/appGet.cgi", strings.NewReader(hookForm))
+	if err != nil {
+		return res, errors.New("初始化华硕路由器 WebUI 采集请求失败")
+	}
+	dataReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	dataReq.Header.Set("Cookie", "asus_token="+token)
+	if !usedBrowserSession {
+		dataReq.Header.Set("User-Agent", asusHTTPUserAgent)
+	}
+	dataResp, err := client.Do(dataReq)
+	if err != nil {
+		return res, classifyASUSHTTPConnErr(err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(dataResp.Body, sshMaxOutputBytes+1))
+	_ = dataResp.Body.Close()
+	if readErr != nil {
+		return res, errors.New("读取华硕路由器 WebUI 设备列表响应失败")
+	}
+	if int64(len(raw)) > sshMaxOutputBytes {
+		return res, errASUSHTTPOutputLimit
+	}
+	if dataResp.StatusCode < 200 || dataResp.StatusCode >= 300 {
+		return res, errors.New("华硕路由器 WebUI 设备列表接口返回异常状态，请确认账号具备管理员只读权限")
+	}
+
+	clients, sources, model, err := u.parseHTTPAppGet(raw, token, basic)
+	if err != nil {
+		return res, err
+	}
+	res.Clients = clients
+	res.SourcesPresent = sources
+	res.RouterModel = model
+	res.OnlineCount, res.NamedCount, res.SampleDevices = summarizeASUSClients(clients)
+	return res, nil
+}
+
+type asusHTTPClient struct {
+	mac       string
+	ip        string
+	name      string
+	nickName  string
+	vendor    string
+	dpiDevice string
+	online    bool
+	isWL      string
+	ipMethod  string
+	sdnIdx    int
+}
+
+func (u ASUS) parseHTTPAppGet(raw []byte, extraSecrets ...string) (map[string]M, M, string, error) {
+	redact := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return u.redactHTTPText(s, extraSecrets...)
+	}
+	sources := M{
+		"dhcp_leases":     false,
+		"arp":             false,
+		"clientlist":      false,
+		"wiredclientlist": false,
+		"allwclientlist":  false,
+		"nmp_cl_json":     false,
+		"nvram":           false,
+	}
+	data := extractJSONObject(string(raw))
+	if len(data) == 0 {
+		return nil, sources, "", errors.New("华硕路由器 WebUI 未返回有效的设备数据")
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil, sources, "", errors.New("华硕路由器 WebUI 设备数据解析失败")
+	}
+	if rawErr, ok := top["error_status"]; ok {
+		var s string
+		if json.Unmarshal(rawErr, &s) == nil {
+			s = strings.TrimSpace(s)
+		} else {
+			s = strings.Trim(strings.TrimSpace(string(rawErr)), `"`)
+		}
+		if s != "" && s != "0" {
+			return nil, sources, "", errors.New("华硕路由器 WebUI 会话已失效或拒绝访问")
+		}
+	}
+
+	hasClientList := false
+	httpClients := map[string]asusHTTPClient{}
+	if clRaw, ok := top["get_clientlist"]; ok {
+		trimmed := bytes.TrimSpace(clRaw)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var entries map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &entries) == nil {
+				hasClientList = true
+				for key, entryRaw := range entries {
+					if key == "maclist" || key == "clientAPILevel" {
+						continue
+					}
+					et := bytes.TrimSpace(entryRaw)
+					if len(et) == 0 || et[0] != '{' {
+						continue
+					}
+					var info map[string]any
+					if json.Unmarshal(et, &info) != nil {
+						continue
+					}
+					mac := normalizeSSHMAC(asusJSONString(info, "mac"))
+					if mac == "" {
+						mac = normalizeSSHMAC(key)
+					}
+					if mac == "" {
+						continue
+					}
+					isOnlineStr := strings.ToLower(asusJSONString(info, "isOnline"))
+					online := isOnlineStr == "1" || isOnlineStr == "true"
+					if b, ok := info["isOnline"].(bool); ok {
+						online = b
+					}
+					httpClients[mac] = asusHTTPClient{
+						mac:       mac,
+						ip:        normalizeSSHIP(asusJSONString(info, "ip")),
+						name:      redact(u.unescapeAndSanitizeName(asusJSONString(info, "name"))),
+						nickName:  redact(u.unescapeAndSanitizeName(asusJSONString(info, "nickName"))),
+						vendor:    redact(u.sanitizeName(asusJSONString(info, "vendor"))),
+						dpiDevice: redact(u.sanitizeName(asusJSONString(info, "dpiDevice"))),
+						online:    online,
+						isWL:      asusJSONString(info, "isWL"),
+						ipMethod:  strings.ToLower(asusJSONString(info, "ipMethod")),
+						sdnIdx:    asusJSONInt(info, "sdn_idx"),
+					}
+				}
+			}
+		}
+	}
+
+	hasNMP := false
+	nmp := map[string]asusNMPInfo{}
+	if nmpRaw, ok := top["get_clientlist_from_json_database"]; ok {
+		trimmed := bytes.TrimSpace(nmpRaw)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			hasNMP = true
+			for mac, info := range u.parseASUSNMP(string(trimmed)) {
+				info.name = redact(info.name)
+				info.nickName = redact(info.nickName)
+				info.vendor = redact(info.vendor)
+				nmp[mac] = info
+			}
+		}
+	}
+
+	nvramKeys := []string{
+		"model", "lan_ipaddr", "lan_hwaddr", "custom_clientlist", "dhcp_staticlist", "sdn_rl",
+		"wl0_ssid", "wl1_ssid", "wl2_ssid", "wl0.1_ssid", "wl1.1_ssid", "wl2.1_ssid",
+	}
+	hasNVRAM := false
+	nvram := map[string]string{}
+	for _, k := range nvramKeys {
+		rawVal, ok := top[k]
+		if !ok {
+			continue
+		}
+		hasNVRAM = true
+		var s string
+		if json.Unmarshal(rawVal, &s) == nil {
+			nvram[k] = strings.TrimSpace(s)
+		}
+	}
+
+	sources["clientlist"] = hasClientList
+	sources["nmp_cl_json"] = hasNMP
+	sources["nvram"] = hasNVRAM
+	if !hasClientList && !hasNMP && !hasNVRAM {
+		return nil, sources, "", errors.New("华硕路由器 WebUI 未返回有效的设备数据")
+	}
+
+	customByMAC := u.parseASUSCustomClientList(nvram["custom_clientlist"])
+	for mac, cn := range customByMAC {
+		customByMAC[mac] = redact(cn)
+	}
+	staticEntries := u.parseASUSDHCPStaticList(nvram["dhcp_staticlist"])
+	for i := range staticEntries {
+		staticEntries[i].hostname = redact(staticEntries[i].hostname)
+	}
+	sdnNames := u.parseASUSSDNRL(nvram["sdn_rl"])
+	for idx, sn := range sdnNames {
+		sdnNames[idx] = redact(sn)
+	}
+	routerModel := redact(u.sanitizeName(nvram["model"]))
+	routerIP := normalizeSSHIP(nvram["lan_ipaddr"])
+	routerMAC := normalizeSSHMAC(nvram["lan_hwaddr"])
+
+	type record struct {
+		ip             string
+		mac            string
+		source         string
+		isSelf         bool
+		online         bool
+		staticHostname string
+	}
+	records := map[string]*record{}
+
+	// 1. 路由器自身条目
+	if routerIP != "" && routerMAC != "" {
+		records[routerIP] = &record{
+			ip:     routerIP,
+			mac:    routerMAC,
+			source: "asus-router",
+			isSelf: true,
+			online: true,
+		}
+	}
+
+	sortedClients := make([]asusHTTPClient, 0, len(httpClients))
+	for _, c := range httpClients {
+		if c.ip != "" {
+			sortedClients = append(sortedClients, c)
+		}
+	}
+	sort.Slice(sortedClients, func(i, j int) bool {
+		if sortedClients[i].ip != sortedClients[j].ip {
+			return sortedClients[i].ip < sortedClients[j].ip
+		}
+		return sortedClients[i].mac < sortedClients[j].mac
+	})
+
+	// 2. 在线客户端优先占位
+	for _, c := range sortedClients {
+		if !c.online {
+			continue
+		}
+		src := "asus-clientlist"
+		switch c.isWL {
+		case "0":
+			src = "asus-wired"
+		case "1", "2", "3":
+			src = "asus-wireless"
+		}
+		rec := records[c.ip]
+		if rec == nil {
+			records[c.ip] = &record{ip: c.ip, mac: c.mac, source: src, online: true}
+			continue
+		}
+		if rec.mac == c.mac {
+			rec.online = true
+		}
+	}
+
+	// 3. 离线客户端（若 IP 已被其他在线 MAC 占用，则不跨 MAC 混并）
+	for _, c := range sortedClients {
+		if c.online {
+			continue
+		}
+		if records[c.ip] != nil {
+			continue
+		}
+		src := "asus-clientlist"
+		if c.ipMethod == "manual" || c.ipMethod == "static" {
+			src = "asus-static"
+		}
+		records[c.ip] = &record{ip: c.ip, mac: c.mac, source: src, online: false}
+	}
+
+	// 4. dhcp_staticlist（若 IP 已被其他 MAC 占用，则不跨 MAC 混并）
+	staticHostByMAC := map[string]string{}
+	for _, st := range staticEntries {
+		if st.mac != "" && st.hostname != "" && staticHostByMAC[st.mac] == "" {
+			staticHostByMAC[st.mac] = st.hostname
+		}
+		if st.ip == "" || st.mac == "" {
+			continue
+		}
+		rec := records[st.ip]
+		if rec == nil {
+			records[st.ip] = &record{
+				ip:             st.ip,
+				mac:            st.mac,
+				source:         "asus-static",
+				online:         false,
+				staticHostname: st.hostname,
+			}
+			continue
+		}
+		if rec.mac == st.mac && rec.staticHostname == "" && st.hostname != "" {
+			rec.staticHostname = st.hostname
+		}
+	}
+
+	// 5. 按 MAC 严格补齐字段（绝不跨 MAC 合并，也不生成无 IP 条目）
+	clients := map[string]M{}
+	for ip, rec := range records {
+		mac := rec.mac
+		if mac == "" {
+			continue
+		}
+		cInfo, hasClient := httpClients[mac]
+		nmpInfo, hasNMPInfo := nmp[mac]
+
+		online := rec.online || rec.isSelf || (hasClient && cInfo.online)
+		vendor := ""
+		if hasClient && !isASUSPlaceholderOrIdentity(cInfo.vendor, mac, ip) {
+			vendor = cInfo.vendor
+		}
+		if vendor == "" && hasNMPInfo && !isASUSPlaceholderOrIdentity(nmpInfo.vendor, mac, ip) {
+			vendor = nmpInfo.vendor
+		}
+		if rec.isSelf && vendor == "" {
+			vendor = "ASUSTek"
+		}
+
+		var wiredVal *bool
+		setWired := func(v bool) {
+			b := v
+			wiredVal = &b
+		}
+		switch {
+		case rec.isSelf:
+			setWired(true)
+		case hasClient && cInfo.isWL == "0":
+			setWired(true)
+		case hasClient && (cInfo.isWL == "1" || cInfo.isWL == "2" || cInfo.isWL == "3"):
+			setWired(false)
+		case hasNMPInfo && nmpInfo.wireless == "1":
+			setWired(false)
+		}
+
+		staticHost := rec.staticHostname
+		if staticHost == "" {
+			staticHost = staticHostByMAC[mac]
+		}
+		hostname := staticHost
+		if rec.isSelf && hostname == "" {
+			hostname = routerModel
+		}
+
+		name := ""
+		if cn := customByMAC[mac]; cn != "" && !isASUSPlaceholderOrIdentity(cn, mac, ip) {
+			name = cn
+		}
+		if name == "" && hasClient && cInfo.nickName != "" && !isASUSPlaceholderOrIdentity(cInfo.nickName, mac, ip) {
+			name = cInfo.nickName
+		}
+		if name == "" && hasNMPInfo && nmpInfo.nickName != "" && !isASUSPlaceholderOrIdentity(nmpInfo.nickName, mac, ip) {
+			name = nmpInfo.nickName
+		}
+		if name == "" && staticHost != "" && !isASUSPlaceholderOrIdentity(staticHost, mac, ip) {
+			name = staticHost
+		}
+		if name == "" && hasClient && cInfo.name != "" {
+			clientVendor := cInfo.vendor
+			if clientVendor == "" {
+				clientVendor = nmpInfo.vendor
+			}
+			if !isASUSOUIFallbackName(cInfo.name, clientVendor, mac, ip) {
+				name = cInfo.name
+			}
+		}
+		if name == "" && hasNMPInfo && nmpInfo.name != "" && !isASUSOUIFallbackName(nmpInfo.name, nmpInfo.vendor, mac, ip) {
+			name = nmpInfo.name
+		}
+		if name == "" && rec.isSelf {
+			name = routerModel
+		}
+
+		network := ""
+		sdnIdx := 0
+		if hasClient && cInfo.sdnIdx > 0 {
+			sdnIdx = cInfo.sdnIdx
+		} else if hasNMPInfo && nmpInfo.sdnIdx > 0 {
+			sdnIdx = nmpInfo.sdnIdx
+		}
+		if sdnIdx > 0 {
+			network = sdnNames[sdnIdx]
+		}
+		if network == "" && hasClient {
+			band := ""
+			switch cInfo.isWL {
+			case "1":
+				band = "2G"
+			case "2":
+				band = "5G"
+			case "3":
+				band = "5G2"
+			}
+			if band != "" {
+				network = matchASUSSSID(nvram, "", band, func(s string) string {
+					return redact(u.sanitizeName(s))
+				})
+			}
+		}
+
+		model := ""
+		if rec.isSelf && routerModel != "" {
+			model = routerModel
+		} else if hasClient && cInfo.dpiDevice != "" && !isASUSPlaceholderOrIdentity(cInfo.dpiDevice, mac, ip) {
+			model = cInfo.dpiDevice
+		}
+
+		entry := M{
+			"source":   rec.source,
+			"name":     name,
+			"hostname": hostname,
+			"mac":      mac,
+			"online":   online,
+		}
+		if vendor != "" {
+			entry["vendor"] = vendor
+		}
+		if network != "" {
+			entry["network"] = network
+		}
+		if model != "" {
+			entry["model"] = model
+		}
+		if wiredVal != nil {
+			entry["wired"] = *wiredVal
+		}
+		clients[ip] = entry
+	}
+	return clients, sources, routerModel, nil
 }

@@ -5,10 +5,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -495,4 +501,393 @@ func TestASUSOutboundTargetPolicy(t *testing.T) {
 	if _, err := as.Probe(context.Background(), ASUSProbeOptions{TrustUnknown: true}); err == nil {
 		t.Fatal("expected DNS resolution to 127.0.0.1 to be rejected")
 	}
+}
+
+func dialHTTPTestServer(srv *httptest.Server) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	addr := srv.Listener.Addr().String()
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+	}
+}
+
+func TestParseASUSHTTPURLAndSSRF(t *testing.T) {
+	valid := []struct {
+		rawHost string
+		rawUser string
+		wantURL string
+		wantUsr string
+	}{
+		{"http://10.0.0.1", "admin", "http://10.0.0.1", "admin"},
+		{"http://10.0.0.1:80/", "", "http://10.0.0.1", "admin"},
+		{"https://10.0.0.1:8443/", "asusadmin", "https://10.0.0.1:8443", "asusadmin"},
+		{"https://10.0.0.1:443", "admin", "https://10.0.0.1", "admin"},
+		{"10.0.0.1", "admin", "http://10.0.0.1", "admin"},
+		{"10.0.0.1:8080", "admin", "http://10.0.0.1:8080", "admin"},
+		{"fd00::1", "admin", "http://[fd00::1]", "admin"},
+		{"[fd00::1]:8443", "admin", "http://[fd00::1]:8443", "admin"},
+		{"https://router.asus.com:8443", "admin", "https://router.asus.com:8443", "admin"},
+	}
+	for _, tc := range valid {
+		gotURL, gotUsr, err := ParseASUSHTTPURL(tc.rawHost, tc.rawUser)
+		if err != nil || gotURL != tc.wantURL || gotUsr != tc.wantUsr {
+			t.Errorf("ParseASUSHTTPURL(%q, %q) = (%q, %q, %v), want (%q, %q, nil)", tc.rawHost, tc.rawUser, gotURL, gotUsr, err, tc.wantURL, tc.wantUsr)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"127.0.0.1",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+		"http://localhost",
+		"http://sub.localhost",
+		"http://169.254.169.254",
+		"http://[fd00:ec2::254]",
+		"ftp://10.0.0.1",
+		"http://user:pass@10.0.0.1",
+		"http://10.0.0.1/path",
+		"http://10.0.0.1?q=1",
+		"http://10.0.0.1#frag",
+		"http://10.0.0.1:99999",
+	}
+	for _, raw := range invalid {
+		if got, _, err := ParseASUSHTTPURL(raw, "admin"); err == nil {
+			t.Errorf("ParseASUSHTTPURL(%q) unexpectedly succeeded with %q", raw, got)
+		}
+	}
+}
+
+func TestASUSHTTPProbeProtocol1AndParsing(t *testing.T) {
+	const (
+		user     = "asusadmin"
+		pass     = "WebUISecret!2026"
+		tok      = "tok-secret-1234"
+		wantAuth = "YXN1c2FkbWluOldlYlVJU2VjcmV0ITIwMjY="
+	)
+	if base64.StdEncoding.EncodeToString([]byte(user+":"+pass)) != wantAuth {
+		t.Fatal("test fixture base64 mismatch")
+	}
+
+	var gotLoginUA, gotAppUA atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+		gotLoginUA.Store(r.Header.Get("User-Agent"))
+		if err := r.ParseForm(); err != nil || r.FormValue("login_authorization") != wantAuth {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"error_status":"3"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"asus_token":"%s"}`, tok)
+	})
+	mux.HandleFunc("/appGet.cgi", func(w http.ResponseWriter, r *http.Request) {
+		gotAppUA.Store(r.Header.Get("User-Agent"))
+		ck, err := r.Cookie("asus_token")
+		if err != nil || ck.Value != tok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"get_clientlist": {
+				"maclist": ["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"],
+				"clientAPILevel": "2.0.0",
+				"AA:BB:CC:DD:EE:01": {
+					"mac": "AA:BB:CC:DD:EE:01",
+					"ip": "10.0.0.211",
+					"name": "PS5",
+					"nickName": "客厅 PS5&amp;HDR",
+					"vendor": "Sony Interactive",
+					"dpiDevice": "PlayStation 5",
+					"isOnline": "1",
+					"isWL": "0",
+					"ipMethod": "Manual"
+				},
+				"AA:BB:CC:DD:EE:02": {
+					"mac": "AA:BB:CC:DD:EE:02",
+					"ip": "10.0.0.220",
+					"name": "ACME Corp.",
+					"nickName": "",
+					"vendor": "ACME Corp. Ltd.",
+					"dpiDevice": "Smart Plug",
+					"isOnline": "1",
+					"isWL": "2",
+					"sdn_idx": "2"
+				},
+				"AA:BB:CC:DD:EE:03": {
+					"mac": "AA:BB:CC:DD:EE:03",
+					"ip": "10.0.0.211",
+					"name": "StaleCrossMAC",
+					"isOnline": "0",
+					"isWL": "0"
+				},
+				"AA:BB:CC:DD:EE:04": {
+					"mac": "AA:BB:CC:DD:EE:04",
+					"ip": "10.0.0.214",
+					"name": "Leaked ` + tok + ` and ` + pass + `",
+					"isOnline": "0",
+					"ipMethod": "Static"
+				},
+				"AA:BB:CC:DD:EE:05": {
+					"mac": "AA:BB:CC:DD:EE:05",
+					"ip": "offline",
+					"name": "NoIPDevice",
+					"isOnline": "0"
+				}
+			},
+			"get_clientlist_from_json_database": {
+				"maclist": ["AA:BB:CC:DD:EE:02"],
+				"AA:BB:CC:DD:EE:02": {
+					"mac": "AA:BB:CC:DD:EE:02",
+					"name": "ACME",
+					"vendor": "ACME Corp. Ltd.",
+					"wireless": "1"
+				}
+			},
+			"model": "RT-AX86U_PRO",
+			"lan_ipaddr": "10.0.0.1",
+			"lan_hwaddr": "B0:82:E2:B6:EA:18",
+			"custom_clientlist": "<主卧 MacBook>AA:BB:CC:DD:EE:06>0>0>>",
+			"dhcp_staticlist": "<AA:BB:CC:DD:EE:06>10.0.0.216>10.0.0.1>mbp-host<AA:BB:CC:DD:EE:03>10.0.0.211>>collision-host",
+			"sdn_rl": "<1>Main<2>IoT-SDN",
+			"wl0_ssid": "Home2G",
+			"wl1_ssid": "Home5G"
+		}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	as := ASUS{
+		Host:        "http://10.0.0.1",
+		Username:    user,
+		AuthMode:    ASUSAuthModeHTTP,
+		Password:    pass,
+		DialContext: dialHTTPTestServer(srv),
+	}
+	res, err := as.Probe(context.Background(), ASUSProbeOptions{})
+	if err != nil {
+		t.Fatalf("HTTP Protocol 1 probe failed: %v", err)
+	}
+	if gotLoginUA.Load() != asusHTTPUserAgent || gotAppUA.Load() != asusHTTPUserAgent {
+		t.Fatalf("unexpected User-Agent: login=%v app=%v", gotLoginUA.Load(), gotAppUA.Load())
+	}
+	if res.RouterModel != "RT-AX86U_PRO" || res.SourcesPresent["clientlist"] != true || res.SourcesPresent["nmp_cl_json"] != true || res.SourcesPresent["nvram"] != true {
+		t.Fatalf("unexpected probe metadata: model=%q sources=%+v", res.RouterModel, res.SourcesPresent)
+	}
+	if res.SourcesPresent["dhcp_leases"] != false || res.SourcesPresent["arp"] != false {
+		t.Fatalf("expected SSH-only sources false in HTTP mode: %+v", res.SourcesPresent)
+	}
+	if len(res.Clients) != 5 {
+		t.Fatalf("expected 5 IP-bearing clients (router + 2 online + 1 offline + 1 static), got %d: %+v", len(res.Clients), res.Clients)
+	}
+	if res.OnlineCount != 3 {
+		t.Fatalf("expected 3 online clients, got %d", res.OnlineCount)
+	}
+
+	ps5 := res.Clients["10.0.0.211"]
+	if ps5["name"] != "客厅 PS5&HDR" || ps5["source"] != "asus-wired" || ps5["wired"] != true || ps5["model"] != "PlayStation 5" || ps5["online"] != true {
+		t.Fatalf("unexpected PS5 entry: %+v", ps5)
+	}
+	if ps5["hostname"] == "collision-host" {
+		t.Fatalf("cross-MAC static hostname bled into PS5: %+v", ps5)
+	}
+	iot := res.Clients["10.0.0.220"]
+	if iot["name"] != "" || iot["source"] != "asus-wireless" || iot["wired"] != false || iot["network"] != "IoT-SDN" || iot["model"] != "Smart Plug" {
+		t.Fatalf("expected OUI fallback suppressed & SDN network set on IoT entry: %+v", iot)
+	}
+	leaked := res.Clients["10.0.0.214"]
+	if strings.Contains(api.S(leaked, "name"), tok) || strings.Contains(api.S(leaked, "name"), pass) {
+		t.Fatalf("expected secret/token redacted from device name, got %q", leaked["name"])
+	}
+	mbp := res.Clients["10.0.0.216"]
+	if mbp["name"] != "主卧 MacBook" || mbp["hostname"] != "mbp-host" || mbp["source"] != "asus-static" {
+		t.Fatalf("unexpected static MBP entry: %+v", mbp)
+	}
+}
+
+func TestASUSHTTPProbeProtocol2FallbackAndLogout(t *testing.T) {
+	const (
+		user  = "admin"
+		pass  = "Merlin3006!Pass"
+		nonce = "srv-nonce-99"
+		tok   = "v2-session-tok-7788"
+	)
+	var logoutCalled atomic.Bool
+	var loginV2OK atomic.Bool
+	var gotLogoutCookie atomic.Value
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/get_Nonce.cgi", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body["id"]) != 10 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"nonce":"%s","sresp":""}`, nonce)
+	})
+	mux.HandleFunc("/login_v2.cgi", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		cnonce := r.FormValue("cnonce")
+		if len(cnonce) != 32 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sum := sha256.Sum256([]byte(user + ":" + nonce + ":" + pass + ":" + cnonce))
+		wantHex := hex.EncodeToString(sum[:])
+		if r.FormValue("login_authorization") != wantHex {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		loginV2OK.Store(true)
+		http.SetCookie(w, &http.Cookie{Name: "asus_token", Value: tok, Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/appGet.cgi", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("asus_token")
+		if err != nil || ck.Value != tok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"RT-AX86U_PRO","lan_ipaddr":"10.0.0.1","lan_hwaddr":"B0:82:E2:B6:EA:18","get_clientlist":{"maclist":[]}}`))
+	})
+	mux.HandleFunc("/Logout.asp", func(w http.ResponseWriter, r *http.Request) {
+		logoutCalled.Store(true)
+		if ck, err := r.Cookie("asus_token"); err == nil {
+			gotLogoutCookie.Store(ck.Value)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	as := ASUS{
+		Host:        "http://10.0.0.1",
+		Username:    user,
+		AuthMode:    ASUSAuthModeHTTP,
+		Password:    pass,
+		DialContext: dialHTTPTestServer(srv),
+	}
+	res, err := as.Probe(context.Background(), ASUSProbeOptions{})
+	if err != nil {
+		t.Fatalf("Protocol 2 fallback probe failed: %v", err)
+	}
+	if !loginV2OK.Load() || !logoutCalled.Load() || gotLogoutCookie.Load() != tok {
+		t.Fatalf("expected login_v2 & Logout.asp with token cookie: v2=%v logout=%v cookie=%v", loginV2OK.Load(), logoutCalled.Load(), gotLogoutCookie.Load())
+	}
+	if res.RouterModel != "RT-AX86U_PRO" || len(res.Clients) != 1 {
+		t.Fatalf("unexpected fallback result: %+v", res)
+	}
+}
+
+func TestASUSHTTPProbeErrorsAndSecurity(t *testing.T) {
+	// 1. error_status=3 fails immediately without calling /get_Nonce.cgi
+	t.Run("error_status_no_fallback", func(t *testing.T) {
+		cases := []struct {
+			body string
+			want string
+		}{
+			{`{"error_status":"3"}`, "用户名或密码错误"},
+			{`{"error_status":"7","captcha_on":"1"}`, "图形验证码"},
+			{`{"error_status":"11","remaining_lock_time":"55"}`, "55 秒"},
+		}
+		for _, tc := range cases {
+			var nonceCalls atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			})
+			mux.HandleFunc("/get_Nonce.cgi", func(w http.ResponseWriter, r *http.Request) {
+				nonceCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			srv := httptest.NewServer(mux)
+			as := ASUS{Host: "http://10.0.0.1", Username: "admin", AuthMode: ASUSAuthModeHTTP, Password: "SecretPassword!", DialContext: dialHTTPTestServer(srv)}
+			_, err := as.Probe(context.Background(), ASUSProbeOptions{})
+			srv.Close()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("body=%s: err=%v, want substring %q", tc.body, err, tc.want)
+			}
+			if nonceCalls.Load() != 0 {
+				t.Errorf("body=%s: expected 0 /get_Nonce.cgi calls, got %d", tc.body, nonceCalls.Load())
+			}
+			if strings.Contains(err.Error(), "SecretPassword!") {
+				t.Errorf("body=%s: password leaked in error %q", tc.body, err.Error())
+			}
+		}
+	})
+
+	// 2. 302 redirect to HTTPS is not followed and gives clear hint
+	t.Run("redirect_refused", func(t *testing.T) {
+		var targetHits atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://10.0.0.1:8443/Main_Login.asp", http.StatusFound)
+		})
+		mux.HandleFunc("/Main_Login.asp", func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		as := ASUS{Host: "http://10.0.0.1", Username: "admin", AuthMode: ASUSAuthModeHTTP, Password: "pw", DialContext: dialHTTPTestServer(srv)}
+		_, err := as.Probe(context.Background(), ASUSProbeOptions{})
+		if err == nil || !strings.Contains(err.Error(), "HTTPS") || targetHits.Load() != 0 {
+			t.Fatalf("expected HTTPS redirect refusal, err=%v targetHits=%d", err, targetHits.Load())
+		}
+	})
+
+	// 3. Self-signed HTTPS respects VerifySSL
+	t.Run("verify_ssl", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"asus_token":"tls-tok-9999"}`))
+		})
+		mux.HandleFunc("/appGet.cgi", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"model":"RT-AX86U_PRO","get_clientlist":{"maclist":[]}}`))
+		})
+		srv := httptest.NewTLSServer(mux)
+		defer srv.Close()
+
+		strict := ASUS{Host: "https://10.0.0.1:8443", Username: "admin", AuthMode: ASUSAuthModeHTTP, Password: "pw", VerifySSL: true, DialContext: dialHTTPTestServer(srv)}
+		if _, err := strict.Probe(context.Background(), ASUSProbeOptions{}); err == nil || !strings.Contains(err.Error(), "证书") {
+			t.Fatalf("expected TLS verification failure when VerifySSL=true, got %v", err)
+		}
+		insecure := strict
+		insecure.VerifySSL = false
+		if res, err := insecure.Probe(context.Background(), ASUSProbeOptions{}); err != nil || res.RouterModel != "RT-AX86U_PRO" {
+			t.Fatalf("expected success with VerifySSL=false, res=%+v err=%v", res, err)
+		}
+	})
+
+	// 4. DNS SSRF protection blocks loopback & link-local before dialing
+	t.Run("dns_ssrf", func(t *testing.T) {
+		for _, ip := range []string{"127.0.0.1", "169.254.169.254"} {
+			var dialed atomic.Bool
+			as := ASUS{
+				Host:     "http://router.example.test",
+				Username: "admin",
+				AuthMode: ASUSAuthModeHTTP,
+				Password: "pw",
+				lookupNetIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr(ip)}, nil
+				},
+				dialIP: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					dialed.Store(true)
+					return nil, fmt.Errorf("should not dial")
+				},
+			}
+			if _, err := as.Probe(context.Background(), ASUSProbeOptions{}); err == nil || dialed.Load() {
+				t.Fatalf("expected DNS IP %s blocked before dial, err=%v dialed=%v", ip, err, dialed.Load())
+			}
+		}
+	})
 }

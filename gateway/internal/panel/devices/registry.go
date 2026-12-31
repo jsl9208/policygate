@@ -815,6 +815,7 @@ func (d *DeviceRegistry) ASUSView() M {
 		"has_private_key":      authMode == ASUSAuthModeKey && keyFP != "",
 		"key_fingerprint":      keyFP,
 		"has_password":         as.Password != "",
+		"verify_ssl":           as.VerifySSL,
 		"host_key_trusted":     hostTrusted,
 		"host_key_fingerprint": hostFP,
 		"router_model":         d.asusRouterModel,
@@ -832,7 +833,7 @@ func (d *DeviceRegistry) SyncASUS(ctx context.Context, force bool) M {
 	result := M{"ok": false, "configured": as.Configured(), "synced_count": len(d.asusClients), "updated_at": d.asusUpdated, "error": nil}
 	if !as.Configured() {
 		d.mu.Unlock()
-		result["error"] = "未配置 SECRETS_DIR/asus.env（华硕路由器 SSH 地址与私钥或密码）"
+		result["error"] = "未配置 SECRETS_DIR/asus.env（华硕路由器地址与认证凭据）"
 		return result
 	}
 	if !force && float64(time.Now().Unix())-d.asusTimestamp < 600 {

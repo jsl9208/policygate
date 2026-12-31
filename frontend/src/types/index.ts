@@ -2054,7 +2054,7 @@ export interface OpenWrtTestResponse {
   error: string | null;
 }
 
-export type ASUSAuthMode = "key" | "password";
+export type ASUSAuthMode = "key" | "password" | "http";
 export type ASUSKeySource = "pasted" | "managed" | "path";
 
 export interface ASUSSampleDevice {
@@ -2078,6 +2078,7 @@ export interface ASUSSettingsResponse {
   has_private_key: boolean;
   key_fingerprint: string;
   has_password: boolean;
+  verify_ssl?: boolean;
   host_key_trusted: boolean;
   host_key_fingerprint: string;
   router_model: string;

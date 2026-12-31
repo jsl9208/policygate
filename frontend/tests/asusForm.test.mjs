@@ -7,6 +7,7 @@ import {
   canSaveASUSForm,
   createEmptyASUSFormState,
   hydrateASUSFormFromResponse,
+  isSameASUSTarget,
   resetASUSFormAfterDelete,
   updateASUSFormField,
 } from "../src/utils/asusForm.ts";
@@ -233,4 +234,69 @@ test("wizardMode preserves existing managed/path key source when left blank and 
   assert.equal(overrideSave.payload.key_source, "pasted");
   assert.equal(overrideSave.payload.key_path, undefined);
   assert.ok(overrideSave.payload.private_key.includes("BEGIN OPENSSH PRIVATE KEY"));
+});
+
+test("http mode hydrates verify_ssl, ignores SSH port, omits host-key fields, and resets transient flags on mode switch", () => {
+  const httpSaved = {
+    ...hostASavedResponse,
+    auth_mode: "http",
+    host: "https://10.0.0.1:8443",
+    port: 22,
+    verify_ssl: true,
+    host_key_trusted: false,
+    host_key_fingerprint: "",
+  };
+
+  let state = hydrateASUSFormFromResponse(httpSaved);
+  assert.equal(state.authMode, "http");
+  assert.equal(state.verifySsl, true);
+  assert.equal(state.savedVerifySsl, true);
+
+  // Port string can be empty or non-numeric in http mode without blocking save/test
+  state = updateASUSFormField(state, { port: "invalid", host: "https://10.0.0.1:8443/" });
+  assert.equal(isSameASUSTarget(state), true);
+  assert.equal(canSaveASUSForm(state), true);
+
+  const testBuilt = buildASUSTestPayload(state);
+  assert.equal(testBuilt.error, undefined);
+  assert.equal(testBuilt.payload.auth_mode, "http");
+  assert.equal(testBuilt.payload.port, undefined);
+  assert.equal(testBuilt.payload.verify_ssl, true);
+  assert.equal(testBuilt.payload.use_saved_password, true);
+  assert.equal(testBuilt.payload.reset_host_key, undefined);
+  assert.equal(testBuilt.payload.expected_host_key_fingerprint, undefined);
+
+  const saveBuilt = buildASUSSavePayload(state);
+  assert.equal(saveBuilt.error, undefined);
+  assert.equal(saveBuilt.payload.auth_mode, "http");
+  assert.equal(saveBuilt.payload.port, undefined);
+  assert.equal(saveBuilt.payload.verify_ssl, true);
+  assert.equal(saveBuilt.payload.reset_host_key, undefined);
+
+  // Changing host normalization from http:// bare host matches saved http:// host
+  const bareSaved = hydrateASUSFormFromResponse({ ...httpSaved, host: "http://10.0.0.1", verify_ssl: false });
+  assert.equal(isSameASUSTarget(updateASUSFormField(bareSaved, { host: "10.0.0.1/" })), true);
+
+  // Toggling verifySsl clears testRes
+  const withRes = applyASUSTestResponse(state, {
+    ...mismatchResponse,
+    ok: true,
+    auth_mode: "http",
+    host_key_mismatch: false,
+    error: null,
+  });
+  assert.ok(withRes.testRes);
+  assert.equal(updateASUSFormField(withRes, { verifySsl: false }).testRes, null);
+
+  // Switching mode clears showPassword, clearPassword, and testRes
+  const dirty = updateASUSFormField(withRes, { showPassword: true, clearPassword: true });
+  const switched = updateASUSFormField(dirty, { authMode: "password" });
+  assert.equal(switched.showPassword, false);
+  assert.equal(switched.clearPassword, false);
+  assert.equal(switched.testRes, null);
+
+  // Switching back to http on a new host without password cannot save
+  const newTarget = updateASUSFormField(bareSaved, { host: "http://10.0.0.2" });
+  assert.equal(canSaveASUSForm(newTarget), false);
+  assert.match(buildASUSSavePayload(newTarget).error || "", /WebUI 登录密码/);
 });

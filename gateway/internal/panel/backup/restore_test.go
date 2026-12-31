@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -475,5 +476,29 @@ func TestRestoreASUSWithoutKeyDeletesStaleKeyAndRollsBack(t *testing.T) {
 	gotKey, rerr := os.ReadFile(keyPath)
 	if err != nil || rerr != nil || fi.Mode().Perm() != 0600 || string(gotKey) != privBPEM {
 		t.Fatalf("asus_id not rolled back cleanly: statErr=%v readErr=%v mode=%v", err, rerr, fi.Mode())
+	}
+
+	// HTTP(S) WebUI mode bundle with ASUS_VERIFY_SSL passes validation, restores cleanly, and removes stale asus_id
+	st3, svc3 := makeTargetWithHostB(t)
+	httpBundle := Bundle{
+		Schema: 1, Product: "policygate", Version: "test", Exported: time.Now().UTC(), Secrets: true,
+		Files: map[string]string{
+			"data/policy.yaml": "version: 1\n",
+			"secrets/asus.env": "ASUS_AUTH_MODE=http\nASUS_HOST=https://10.0.0.1:8443\nASUS_USERNAME=admin\nASUS_PASSWORD=host-a-web\nASUS_VERIFY_SSL=false\n",
+		},
+	}
+	httpBundle.Hash = checksum(httpBundle.Files)
+	if _, err := svc3.validate(httpBundle); err != nil {
+		t.Fatalf("http asus bundle should validate: %v", err)
+	}
+	if _, err := svc3.restore(httpBundle, true, true); err != nil {
+		t.Fatalf("restore http asus bundle failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st3.SecretsDir, "asus_id")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale asus_id deleted after http asus restore, err=%v", err)
+	}
+	gotEnv, err := os.ReadFile(filepath.Join(st3.SecretsDir, "asus.env"))
+	if err != nil || !strings.Contains(string(gotEnv), "ASUS_AUTH_MODE=http") || !strings.Contains(string(gotEnv), "ASUS_VERIFY_SSL=false") {
+		t.Fatalf("restored http asus.env unexpected: err=%v body=%q", err, string(gotEnv))
 	}
 }

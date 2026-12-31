@@ -11,6 +11,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -2395,7 +2396,7 @@ export function SetupWizard({
                               [
                                 { id: "unifi", label: "UniFi" },
                                 { id: "openwrt", label: "OpenWrt (SSH)" },
-                                { id: "asus", label: "华硕 (SSH)" },
+                                { id: "asus", label: "华硕" },
                               ] as const
                             ).map((tab) => {
                               const active = routerSyncTab === tab.id;
@@ -2691,6 +2692,7 @@ export function SetupWizard({
                           (() => {
                             const sameAsTarget = isSameASUSTarget(asForm);
                             const validAsPort = parseASUSFormPort(asForm.port) !== null;
+                            const isAsHttp = asForm.authMode === "http";
                             const canSaveAsWizard = canSaveASUSForm(asForm, {
                               hasManagedKey: Boolean(sshInfo?.has_managed_key),
                               wizardMode: true,
@@ -2706,37 +2708,60 @@ export function SetupWizard({
                                 : "粘贴无口令 OpenSSH / PEM 私钥";
                             return (
                               <>
-                                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                                  <input
-                                    type="text"
-                                    className="pp-input mono sm:col-span-6"
-                                    placeholder="10.0.0.1 或 router.asus.com"
-                                    value={asForm.host}
-                                    onChange={(e) =>
-                                      setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))
-                                    }
-                                  />
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={65535}
-                                    className="pp-input mono sm:col-span-3"
-                                    placeholder="端口（22）"
-                                    value={asForm.port}
-                                    onChange={(e) =>
-                                      setAsForm((prev) => updateASUSFormField(prev, { port: e.target.value }))
-                                    }
-                                  />
-                                  <input
-                                    type="text"
-                                    className="pp-input mono sm:col-span-3"
-                                    placeholder="用户名（admin）"
-                                    value={asForm.username}
-                                    onChange={(e) =>
-                                      setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))
-                                    }
-                                  />
-                                </div>
+                                {isAsHttp ? (
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                                    <input
+                                      type="text"
+                                      className="pp-input mono sm:col-span-8"
+                                      placeholder="http://10.0.0.1 或 https://10.0.0.1:8443"
+                                      value={asForm.host}
+                                      onChange={(e) =>
+                                        setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))
+                                      }
+                                    />
+                                    <input
+                                      type="text"
+                                      className="pp-input mono sm:col-span-4"
+                                      placeholder="WebUI 用户名（admin）"
+                                      value={asForm.username}
+                                      onChange={(e) =>
+                                        setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))
+                                      }
+                                    />
+                                  </div>
+                                ) : (
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                                    <input
+                                      type="text"
+                                      className="pp-input mono sm:col-span-6"
+                                      placeholder="10.0.0.1 或 router.asus.com"
+                                      value={asForm.host}
+                                      onChange={(e) =>
+                                        setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))
+                                      }
+                                    />
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={65535}
+                                      className="pp-input mono sm:col-span-3"
+                                      placeholder="端口（22）"
+                                      value={asForm.port}
+                                      onChange={(e) =>
+                                        setAsForm((prev) => updateASUSFormField(prev, { port: e.target.value }))
+                                      }
+                                    />
+                                    <input
+                                      type="text"
+                                      className="pp-input mono sm:col-span-3"
+                                      placeholder="用户名（admin）"
+                                      value={asForm.username}
+                                      onChange={(e) =>
+                                        setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))
+                                      }
+                                    />
+                                  </div>
+                                )}
                                 <div className="flex items-center gap-2 flex-wrap">
                                   <button
                                     type="button"
@@ -2769,8 +2794,25 @@ export function SetupWizard({
                                   >
                                     <Lock size={11} /> SSH 密码
                                   </button>
+                                  <button
+                                    type="button"
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] cursor-pointer"
+                                    style={{
+                                      background: isAsHttp ? "var(--accent-soft)" : "var(--surface-2)",
+                                      color: isAsHttp ? "var(--accent)" : "var(--text-secondary)",
+                                      border: "1px solid var(--border)",
+                                      fontWeight: isAsHttp ? 600 : 500,
+                                    }}
+                                    onClick={() =>
+                                      setAsForm((prev) => updateASUSFormField(prev, { authMode: "http" }))
+                                    }
+                                  >
+                                    <Globe size={11} /> HTTP(S) WebUI
+                                  </button>
                                   <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                                    公钥填入「系统管理 → 系统设置 → Authorized Keys」（更多私钥来源可在系统设置页调整）
+                                    {isAsHttp
+                                      ? "免开 SSH 只读登录，优先 DUTUtil 令牌并自动兼容 3006+ 固件"
+                                      : "公钥填入「系统管理 → 系统设置 → Authorized Keys」（更多私钥来源可在系统设置页调整）"}
                                   </span>
                                 </div>
                                 {asForm.authMode === "key" ? (
@@ -2786,41 +2828,62 @@ export function SetupWizard({
                                     }
                                   />
                                 ) : (
-                                  <div className="relative flex items-center">
-                                    <input
-                                      type={asForm.showPassword ? "text" : "password"}
-                                      className="pp-input mono w-full pr-9"
-                                      placeholder={
-                                        asForm.hasPassword && asForm.savedAuthMode === "password"
-                                          ? "已保存密码（留空保留）"
-                                          : "华硕路由器 SSH 登录密码"
-                                      }
-                                      value={asForm.password}
-                                      onChange={(e) =>
-                                        setAsForm((prev) =>
-                                          updateASUSFormField(prev, { password: e.target.value })
-                                        )
-                                      }
-                                    />
-                                    <button
-                                      type="button"
-                                      className="absolute right-2 p-1 rounded cursor-pointer"
-                                      style={{
-                                        color: "var(--text-secondary)",
-                                        background: "transparent",
-                                        border: "none",
-                                      }}
-                                      onClick={() =>
-                                        setAsForm((prev) =>
-                                          updateASUSFormField(prev, { showPassword: !prev.showPassword })
-                                        )
-                                      }
-                                    >
-                                      {asForm.showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
-                                    </button>
+                                  <div className="space-y-1.5">
+                                    <div className="relative flex items-center">
+                                      <input
+                                        type={asForm.showPassword ? "text" : "password"}
+                                        className="pp-input mono w-full pr-9"
+                                        placeholder={
+                                          asForm.hasPassword && asForm.savedAuthMode === asForm.authMode
+                                            ? "已保存密码（留空保留）"
+                                            : isAsHttp
+                                            ? "华硕路由器 WebUI 登录密码"
+                                            : "华硕路由器 SSH 登录密码"
+                                        }
+                                        value={asForm.password}
+                                        onChange={(e) =>
+                                          setAsForm((prev) =>
+                                            updateASUSFormField(prev, { password: e.target.value })
+                                          )
+                                        }
+                                      />
+                                      <button
+                                        type="button"
+                                        className="absolute right-2 p-1 rounded cursor-pointer"
+                                        style={{
+                                          color: "var(--text-secondary)",
+                                          background: "transparent",
+                                          border: "none",
+                                        }}
+                                        onClick={() =>
+                                          setAsForm((prev) =>
+                                            updateASUSFormField(prev, { showPassword: !prev.showPassword })
+                                          )
+                                        }
+                                      >
+                                        {asForm.showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                                      </button>
+                                    </div>
+                                    {isAsHttp && (
+                                      <label
+                                        className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer"
+                                        style={{ color: "var(--text-secondary)" }}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={asForm.verifySsl}
+                                          onChange={(e) =>
+                                            setAsForm((prev) =>
+                                              updateASUSFormField(prev, { verifySsl: e.target.checked })
+                                            )
+                                          }
+                                        />
+                                        <span>校验 HTTPS 证书（路由器自签名证书请保持关闭）</span>
+                                      </label>
+                                    )}
                                   </div>
                                 )}
-                                {asTestRes?.host_key_mismatch && asForm.mismatchFingerprint && (
+                                {!isAsHttp && asTestRes?.host_key_mismatch && asForm.mismatchFingerprint && (
                                   <div
                                     className="rounded-lg px-2.5 py-1.5 text-xs space-y-0.5"
                                     style={{
@@ -2854,7 +2917,7 @@ export function SetupWizard({
                                   <button
                                     type="button"
                                     className="pp-btn text-xs"
-                                    disabled={testingAsus || !asForm.host.trim() || !validAsPort}
+                                    disabled={testingAsus || !asForm.host.trim() || (!isAsHttp && !validAsPort)}
                                     onClick={() => void handleTestAsus()}
                                   >
                                     {testingAsus ? (
@@ -2887,7 +2950,9 @@ export function SetupWizard({
                                     }}
                                   >
                                     {asTestRes.ok
-                                      ? `华硕路由器 SSH 正常${
+                                      ? `华硕路由器 ${
+                                          (asTestRes.auth_mode || asForm.authMode) === "http" ? "HTTP(S) WebUI" : "SSH"
+                                        } 正常${
                                           asTestRes.router_model ? `（${asTestRes.router_model}）` : ""
                                         }，已获取到 ${asTestRes.device_count} 台终端记录（在线 ${asTestRes.online_count} 台 · 具名 ${asTestRes.named_count} 台 · ${asTestRes.latency_ms} ms）`
                                       : asTestRes.error}

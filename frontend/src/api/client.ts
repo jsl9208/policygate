@@ -1061,6 +1061,7 @@ export const api = {
     clear_private_key?: boolean;
     password?: string;
     clear_password?: boolean;
+    verify_ssl?: boolean;
     reset_host_key?: boolean;
     expected_host_key_fingerprint?: string;
   }) =>
@@ -1083,6 +1084,7 @@ export const api = {
     use_saved_private_key?: boolean;
     password?: string;
     use_saved_password?: boolean;
+    verify_ssl?: boolean;
     trust_host_key?: boolean;
     reset_host_key?: boolean;
     expected_host_key_fingerprint?: string;

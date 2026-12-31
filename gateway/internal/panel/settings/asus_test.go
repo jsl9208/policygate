@@ -306,3 +306,159 @@ func TestASUSSettingsLifecycleSecurityAndSyncRoute(t *testing.T) {
 		t.Fatal("expected env fallback to remain suppressed after DELETE")
 	}
 }
+
+func TestASUSSettingsHTTPModeLifecycle(t *testing.T) {
+	const webPass = "ASUSWebUIPass!2026"
+	const webTok = "webui-tok-8888"
+	privPEM, _, _ := genSettingsTestKey(t)
+
+	httpMux := http.NewServeMux()
+	httpMux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"asus_token":"%s"}`, webTok)
+	})
+	httpMux.HandleFunc("/appGet.cgi", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("asus_token")
+		if err != nil || ck.Value != webTok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "RT-AX86U_PRO",
+			"lan_ipaddr": "10.0.0.1",
+			"lan_hwaddr": "B0:82:E2:B6:EA:18",
+			"get_clientlist": {
+				"maclist": ["AA:BB:CC:DD:EE:01"],
+				"AA:BB:CC:DD:EE:01": {"mac":"AA:BB:CC:DD:EE:01","ip":"10.0.0.211","name":"PS5","isOnline":"1","isWL":"0"}
+			}
+		}`))
+	})
+	httpSrv := httptest.NewServer(httpMux)
+	defer httpSrv.Close()
+	tlsSrv := httptest.NewTLSServer(httpMux)
+	defer tlsSrv.Close()
+
+	httpDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		target := httpSrv.Listener.Addr().String()
+		if strings.HasSuffix(addr, ":8443") || strings.HasSuffix(addr, ":443") {
+			target = tlsSrv.Listener.Addr().String()
+		}
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, target)
+	}
+
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asEnvPath := filepath.Join(st.SecretsDir, "asus.env")
+	asKeyPath := filepath.Join(st.SecretsDir, "asus_id")
+	cfg := config.Settings{
+		DataDir:        st.DataDir,
+		SecretsDir:     st.SecretsDir,
+		UnifiEnvPath:   filepath.Join(st.SecretsDir, "unifi.env"),
+		IkuaiEnvPath:   filepath.Join(st.SecretsDir, "ikuai.env"),
+		OpenWrtEnvPath: filepath.Join(st.SecretsDir, "openwrt.env"),
+		ASUSEnvPath:    asEnvPath,
+		AGHEnvPath:     filepath.Join(st.SecretsDir, "agh.env"),
+	}
+	state := &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}
+	reg := devices.New(state)
+	reg.ASUSDialContext = httpDial
+	svc := &Service{Manager: &gwdriver.Manager{State: state}, Devices: reg, asusDialContext: httpDial}
+	collector, err := traffic.New(state, reg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.Close()
+
+	mux := http.NewServeMux()
+	svc.Register(mux)
+	collector.Register(mux)
+
+	doReq := func(method, path string, body any) (*httptest.ResponseRecorder, api.M) {
+		t.Helper()
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out api.M
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec, out
+	}
+
+	// 1. Draft HTTP test succeeds
+	rec, testRes := doReq("POST", "/api/settings/asus/test", api.M{
+		"auth_mode": "http",
+		"host":      "10.0.0.1",
+		"username":  "admin",
+		"password":  webPass,
+	})
+	if rec.Code != 200 || testRes["ok"] != true || testRes["auth_mode"] != "http" || testRes["router_model"] != "RT-AX86U_PRO" || api.Int(testRes["device_count"]) != 2 {
+		t.Fatalf("draft HTTP test failed: code=%d body=%+v", rec.Code, testRes)
+	}
+
+	// 2. Seed key mode (creates asus_id), then switch to HTTPS http mode with verify_ssl=false
+	rec, _ = doReq("PUT", "/api/settings/asus", api.M{
+		"auth_mode":   "key",
+		"host":        "10.0.0.1",
+		"port":        22,
+		"username":    "admin",
+		"key_source":  "pasted",
+		"private_key": privPEM,
+	})
+	if rec.Code != 200 {
+		t.Fatalf("seed key mode failed: code=%d", rec.Code)
+	}
+	rec, view := doReq("PUT", "/api/settings/asus", api.M{
+		"auth_mode":  "http",
+		"host":       "https://10.0.0.1:8443",
+		"username":   "admin",
+		"password":   webPass,
+		"verify_ssl": false,
+	})
+	if rec.Code != 200 || view["configured"] != true || view["auth_mode"] != "http" || view["verify_ssl"] != false || view["has_password"] != true || view["has_private_key"] != false || view["host_key_trusted"] != false {
+		t.Fatalf("switch to HTTP mode failed: code=%d body=%+v", rec.Code, view)
+	}
+	if _, err := os.Stat(asKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale asus_id deleted when switching to HTTP mode, err=%v", err)
+	}
+	envRaw, err := os.ReadFile(asEnvPath)
+	if err != nil || !strings.Contains(string(envRaw), "ASUS_AUTH_MODE=http") || !strings.Contains(string(envRaw), "ASUS_VERIFY_SSL=false") {
+		t.Fatalf("unexpected asus.env contents: err=%v body=%q", err, string(envRaw))
+	}
+
+	// 3. Sync works in HTTP mode
+	rec, syncRes := doReq("POST", "/api/traffic/devices/sync-asus", nil)
+	if rec.Code != 200 || syncRes["ok"] != true || syncRes["router_model"] != "RT-AX86U_PRO" || api.Int(syncRes["synced_count"]) != 2 {
+		t.Fatalf("sync-asus in HTTP mode failed: code=%d body=%+v", rec.Code, syncRes)
+	}
+
+	// 4. Changing host without re-entering password is rejected
+	rec, _ = doReq("POST", "/api/settings/asus/test", api.M{
+		"auth_mode":          "http",
+		"host":               "https://10.0.0.2:8443",
+		"username":           "admin",
+		"use_saved_password": true,
+	})
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 when changing HTTP target without password, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. DELETE clears config
+	rec, delRes := doReq("DELETE", "/api/settings/asus", nil)
+	if rec.Code != 200 || delRes["ok"] != true || delRes["configured"] != false {
+		t.Fatalf("DELETE in HTTP mode failed: code=%d body=%+v", rec.Code, delRes)
+	}
+}

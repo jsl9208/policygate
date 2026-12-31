@@ -225,7 +225,7 @@ CT10_DOCKER=1 go test -v -count=1 -run TestCT10 ./test/contract/...
 
 ## 路由器配置与文档
 
-常见路由器均支持数据面组网；其中 **UniFi** 内置只读 API 联动（实时连接、流量统计、DNS 日志与设备中心同步设备名，并支持 DDNS 读取主路由 WAN IP），**爱快（iKuai）** 支持 3.x / 4.x 只读设备名同步，**OpenWrt** 支持纯 Go SSH 只读设备名自动同步（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS），**华硕路由器** 支持纯 Go SSH 只读设备名与 AiMesh / 在线状态同步（通吃 ASUSWRT / Merlin / KoolShare）。
+常见路由器均支持数据面组网；其中 **UniFi** 内置只读 API 联动（实时连接、流量统计、DNS 日志与设备中心同步设备名，并支持 DDNS 读取主路由 WAN IP），**爱快（iKuai）** 支持 3.x / 4.x 只读设备名同步，**OpenWrt** 支持纯 Go SSH 只读设备名自动同步（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS），**华硕路由器** 支持纯 Go SSH 与 HTTP(S) WebUI 双模式只读设备名及 AiMesh / 在线状态同步（通吃 ASUSWRT / Merlin / KoolShare）。
 
 | 分类 | 文档与组件 |
 | :--- | :--- |

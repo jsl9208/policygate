@@ -18,6 +18,7 @@ export interface ASUSFormState {
   password: string;
   showPassword: boolean;
   clearPassword: boolean;
+  verifySsl: boolean;
 
   // Host key re-trust authorization bound strictly to current mismatch fingerprint
   resetHostKey: boolean;
@@ -31,6 +32,7 @@ export interface ASUSFormState {
   savedUsername: string;
   savedKeySource: ASUSKeySource;
   savedKeyPath: string;
+  savedVerifySsl: boolean;
   hasPrivateKey: boolean;
   keyFingerprint: string;
   hasPassword: boolean;
@@ -59,6 +61,7 @@ export type ASUSFormPatch = Partial<
     | "password"
     | "showPassword"
     | "clearPassword"
+    | "verifySsl"
     | "resetHostKey"
   >
 >;
@@ -66,7 +69,7 @@ export type ASUSFormPatch = Partial<
 export interface ASUSTestPayload {
   auth_mode: ASUSAuthMode;
   host: string;
-  port: number;
+  port?: number;
   username: string;
   key_source?: ASUSKeySource;
   private_key?: string;
@@ -74,6 +77,7 @@ export interface ASUSTestPayload {
   use_saved_private_key?: boolean;
   password?: string;
   use_saved_password?: boolean;
+  verify_ssl?: boolean;
   trust_host_key?: boolean;
   reset_host_key?: boolean;
   expected_host_key_fingerprint?: string;
@@ -82,7 +86,7 @@ export interface ASUSTestPayload {
 export interface ASUSSavePayload {
   auth_mode: ASUSAuthMode;
   host: string;
-  port: number;
+  port?: number;
   username: string;
   key_source?: ASUSKeySource;
   private_key?: string;
@@ -90,12 +94,27 @@ export interface ASUSSavePayload {
   clear_private_key?: boolean;
   password?: string;
   clear_password?: boolean;
+  verify_ssl?: boolean;
   reset_host_key?: boolean;
   expected_host_key_fingerprint?: string;
 }
 
 export function normalizeASUSAuthMode(raw?: string): ASUSAuthMode {
+  if (raw === "http") return "http";
   return raw === "password" ? "password" : "key";
+}
+
+export function normalizeASUSHTTPHost(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (trimmed.includes("://")) {
+    return trimmed.replace(/^[a-zA-Z]+:\/\//, (prefix) => prefix.toLowerCase());
+  }
+  const colonCount = (trimmed.match(/:/g) || []).length;
+  if (colonCount > 1 && !trimmed.startsWith("[")) {
+    return `http://[${trimmed}]`;
+  }
+  return `http://${trimmed}`;
 }
 
 export function normalizeASUSKeySource(raw?: string): ASUSKeySource {
@@ -131,6 +150,7 @@ export function createEmptyASUSFormState(): ASUSFormState {
     password: "",
     showPassword: false,
     clearPassword: false,
+    verifySsl: false,
 
     resetHostKey: false,
     mismatchFingerprint: "",
@@ -142,6 +162,7 @@ export function createEmptyASUSFormState(): ASUSFormState {
     savedUsername: "admin",
     savedKeySource: "pasted",
     savedKeyPath: "",
+    savedVerifySsl: false,
     hasPrivateKey: false,
     keyFingerprint: "",
     hasPassword: false,
@@ -183,6 +204,7 @@ export function hydrateASUSFormFromResponse(
     password: "",
     showPassword: false,
     clearPassword: false,
+    verifySsl: Boolean(cfg.verify_ssl),
 
     resetHostKey: false,
     mismatchFingerprint: "",
@@ -194,6 +216,7 @@ export function hydrateASUSFormFromResponse(
     savedUsername: username,
     savedKeySource: keySource,
     savedKeyPath: keyPath,
+    savedVerifySsl: Boolean(cfg.verify_ssl),
     hasPrivateKey: Boolean(cfg.has_private_key),
     keyFingerprint: cfg.key_fingerprint || "",
     hasPassword: Boolean(cfg.has_password),
@@ -218,15 +241,21 @@ export function resetASUSFormAfterDelete(
 }
 
 export function isSameASUSTarget(state: ASUSFormState): boolean {
+  const username = state.username.trim() || "admin";
+  const savedUsername = state.savedUsername.trim() || "admin";
+  if (state.authMode === "http") {
+    const host = normalizeASUSHTTPHost(state.host);
+    const savedHost = normalizeASUSHTTPHost(state.savedHost);
+    return Boolean(host && host === savedHost && username === savedUsername);
+  }
   const host = state.host.trim();
   const parsedPort = parseASUSFormPort(state.port);
-  const username = state.username.trim() || "admin";
   return Boolean(
     host &&
       host === state.savedHost.trim() &&
       parsedPort !== null &&
       parsedPort === state.savedPort &&
-      username === (state.savedUsername.trim() || "admin")
+      username === savedUsername
   );
 }
 
@@ -276,7 +305,8 @@ export function updateASUSFormField(
     (patch.port !== undefined && patch.port !== state.port) ||
     (patch.username !== undefined && patch.username !== state.username) ||
     (patch.authMode !== undefined && patch.authMode !== state.authMode) ||
-    (patch.keySource !== undefined && patch.keySource !== state.keySource);
+    (patch.keySource !== undefined && patch.keySource !== state.keySource) ||
+    (patch.verifySsl !== undefined && patch.verifySsl !== state.verifySsl);
 
   let next: ASUSFormState = { ...state, ...patch };
 
@@ -288,6 +318,12 @@ export function updateASUSFormField(
       mismatchFingerprint: "",
       mismatchOldFingerprint: "",
     };
+  }
+
+  if (patch.authMode !== undefined && patch.authMode !== state.authMode) {
+    next.showPassword = false;
+    next.clearPassword = false;
+    next.clearPrivateKey = false;
   }
 
   if (patch.authMode === "key") {
@@ -351,11 +387,20 @@ export function canSaveASUSForm(
   opts?: { hasManagedKey?: boolean; wizardMode?: boolean }
 ): boolean {
   const host = state.host.trim();
+  if (!host) return false;
+  const sameTarget = isSameASUSTarget(state);
+  if (state.authMode === "http") {
+    const canReusePassword =
+      sameTarget &&
+      state.hasPassword &&
+      state.savedAuthMode === "http" &&
+      !state.clearPassword;
+    return Boolean(state.password || canReusePassword || state.clearPassword);
+  }
   const parsedPort = parseASUSFormPort(state.port);
-  if (!host || parsedPort === null) return false;
+  if (parsedPort === null) return false;
   if (state.resetHostKey && !state.mismatchFingerprint) return false;
 
-  const sameTarget = isSameASUSTarget(state);
   if (state.authMode === "key") {
     const { keySource, keyPath } = resolveEffectiveASUSKeySource(
       state,
@@ -392,6 +437,27 @@ export function buildASUSTestPayload(
   if (!host) {
     return { error: "请先填写华硕路由器地址" };
   }
+  const username = state.username.trim() || "admin";
+  const sameTarget = isSameASUSTarget(state);
+
+  if (state.authMode === "http") {
+    return {
+      payload: {
+        auth_mode: "http",
+        host,
+        username,
+        verify_ssl: state.verifySsl,
+        password: state.password || undefined,
+        use_saved_password:
+          !state.password &&
+          !state.clearPassword &&
+          sameTarget &&
+          state.hasPassword &&
+          state.savedAuthMode === "http",
+      },
+    };
+  }
+
   const parsedPort = parseASUSFormPort(state.port);
   if (parsedPort === null) {
     return { error: "SSH 端口必须在 1 到 65535 之间" };
@@ -400,8 +466,6 @@ export function buildASUSTestPayload(
     return { error: "请先执行「测试华硕路由器」以确认新的 SSH 主机指纹" };
   }
 
-  const username = state.username.trim() || "admin";
-  const sameTarget = isSameASUSTarget(state);
   const retrustFields =
     state.resetHostKey && state.mismatchFingerprint
       ? {
@@ -464,6 +528,30 @@ export function buildASUSSavePayload(
   if (!host) {
     return { error: "请先填写华硕路由器地址" };
   }
+  const username = state.username.trim() || "admin";
+  const sameTarget = isSameASUSTarget(state);
+
+  if (state.authMode === "http") {
+    const canReusePassword =
+      sameTarget &&
+      state.hasPassword &&
+      state.savedAuthMode === "http" &&
+      !state.clearPassword;
+    if (!canReusePassword && !state.clearPassword && !state.password) {
+      return { error: "请填写华硕路由器 WebUI 登录密码" };
+    }
+    return {
+      payload: {
+        auth_mode: "http",
+        host,
+        username,
+        verify_ssl: state.verifySsl,
+        password: !state.clearPassword ? state.password || undefined : undefined,
+        clear_password: state.clearPassword ? true : undefined,
+      },
+    };
+  }
+
   const parsedPort = parseASUSFormPort(state.port);
   if (parsedPort === null) {
     return { error: "SSH 端口必须在 1 到 65535 之间" };
@@ -472,8 +560,6 @@ export function buildASUSSavePayload(
     return { error: "请先执行「测试华硕路由器」以确认新的 SSH 主机指纹" };
   }
 
-  const username = state.username.trim() || "admin";
-  const sameTarget = isSameASUSTarget(state);
   const retrustFields =
     state.resetHostKey && state.mismatchFingerprint
       ? {

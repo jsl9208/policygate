@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Compass,
   Copy,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -3432,6 +3433,9 @@ export function SystemSettings({
           const trimmedHost = asForm.host.trim();
           const validPort = parseASUSFormPort(asForm.port) !== null;
           const isKeyMode = asForm.authMode === "key";
+          const isHttpMode = asForm.authMode === "http";
+          const authModeLabel = (mode: string) =>
+            mode === "http" ? "HTTP(S) WebUI" : mode === "key" ? "SSH 私钥" : "SSH 密码";
           const canSaveAsus = canSaveASUSForm(asForm, {
             hasManagedKey: Boolean(sshInfo?.has_managed_key),
           });
@@ -3451,7 +3455,7 @@ export function SystemSettings({
                     }}
                   >
                     {asForm.configured
-                      ? `已配置 · ${asForm.savedAuthMode === "key" ? "SSH 私钥" : "SSH 密码"}${
+                      ? `已配置 · ${authModeLabel(asForm.savedAuthMode)}${
                           asForm.routerModel ? ` · ${asForm.routerModel}` : ""
                         } · 已同步 ${asForm.syncedCount} 台（在线 ${asForm.onlineCount} 台）`
                       : "未配置"}
@@ -3471,7 +3475,7 @@ export function SystemSettings({
                   <button
                     type="button"
                     className="pp-btn text-xs"
-                    disabled={testingAsus || !trimmedHost || !validPort}
+                    disabled={testingAsus || !trimmedHost || (!isHttpMode && !validPort)}
                     onClick={() => void handleTestAsus()}
                   >
                     {testingAsus ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
@@ -3489,11 +3493,11 @@ export function SystemSettings({
                 </div>
               </div>
 
-              {/* 认证方式分段切换 */}
+              {/* 接入方式分段切换 */}
               <div className="flex items-center gap-3 flex-wrap">
                 <SegmentedControl
                   size="sm"
-                  ariaLabel="华硕路由器 SSH 认证方式"
+                  ariaLabel="华硕路由器接入方式"
                   value={asForm.authMode}
                   onChange={(next) => setAsForm((prev) => updateASUSFormField(prev, { authMode: next }))}
                   options={[
@@ -3523,6 +3527,19 @@ export function SystemSettings({
                         </span>
                       ),
                     },
+                    {
+                      value: "http",
+                      label: "HTTP(S) WebUI",
+                      icon: <Globe size={13} />,
+                      badge: (
+                        <span
+                          className="text-[10px] font-medium px-1.5 py-[1px] rounded"
+                          style={{ background: "var(--chip)", color: "var(--text-secondary)" }}
+                        >
+                          免开 SSH
+                        </span>
+                      ),
+                    },
                   ]}
                 />
 
@@ -3543,38 +3560,55 @@ export function SystemSettings({
 
               {switchingAsMode && (
                 <StatusBanner tone="warning" compact>
-                  {isKeyMode
-                    ? `当前仍在使用「SSH 密码」模式同步（已同步 ${asForm.syncedCount} 台）；配置 SSH 私钥并保存后将切换至私钥模式并清理旧密码。`
-                    : `当前正在使用「SSH 私钥」模式同步（已同步 ${asForm.syncedCount} 台）；填写 SSH 密码并保存后将切换至密码模式并移除旧私钥文件。`}
+                  {`当前正在使用「${authModeLabel(asForm.savedAuthMode)}」模式同步（已同步 ${asForm.syncedCount} 台）；填写新凭据并保存后将切换至「${authModeLabel(asForm.authMode)}」模式并清理旧凭据。`}
                 </StatusBanner>
               )}
 
-              {/* 通用主机 / 端口 / 用户名首行 */}
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <input
-                  type="text"
-                  className="pp-input mono sm:col-span-6"
-                  placeholder="10.0.0.1 或 router.asus.com（支持 IPv6）"
-                  value={asForm.host}
-                  onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))}
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  className="pp-input mono sm:col-span-3"
-                  placeholder="端口（默认 22）"
-                  value={asForm.port}
-                  onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { port: e.target.value }))}
-                />
-                <input
-                  type="text"
-                  className="pp-input mono sm:col-span-3"
-                  placeholder="用户名（默认 admin）"
-                  value={asForm.username}
-                  onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))}
-                />
-              </div>
+              {/* 通用地址 / 端口 / 用户名首行 */}
+              {isHttpMode ? (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <input
+                    type="text"
+                    className="pp-input mono sm:col-span-8"
+                    placeholder="http://10.0.0.1 或 https://10.0.0.1:8443"
+                    value={asForm.host}
+                    onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))}
+                  />
+                  <input
+                    type="text"
+                    className="pp-input mono sm:col-span-4"
+                    placeholder="WebUI 用户名（默认 admin）"
+                    value={asForm.username}
+                    onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))}
+                  />
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <input
+                    type="text"
+                    className="pp-input mono sm:col-span-6"
+                    placeholder="10.0.0.1 或 router.asus.com（支持 IPv6）"
+                    value={asForm.host}
+                    onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { host: e.target.value }))}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="pp-input mono sm:col-span-3"
+                    placeholder="端口（默认 22）"
+                    value={asForm.port}
+                    onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { port: e.target.value }))}
+                  />
+                  <input
+                    type="text"
+                    className="pp-input mono sm:col-span-3"
+                    placeholder="用户名（默认 admin）"
+                    value={asForm.username}
+                    onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { username: e.target.value }))}
+                  />
+                </div>
+              )}
 
               {/* 认证凭据输入区 */}
               {isKeyMode ? (
@@ -3683,8 +3717,10 @@ export function SystemSettings({
                   <SecretInput
                     className="mono"
                     placeholder={
-                      asForm.hasPassword && asForm.savedAuthMode === "password" && !asForm.clearPassword
+                      asForm.hasPassword && asForm.savedAuthMode === asForm.authMode && !asForm.clearPassword
                         ? "已保存密码（留空保留）"
+                        : isHttpMode
+                        ? "华硕路由器 WebUI 登录密码"
                         : "华硕路由器 SSH 登录密码"
                     }
                     value={asForm.password}
@@ -3696,26 +3732,45 @@ export function SystemSettings({
                     hideLabel="隐藏密码"
                     onChange={(e) => setAsForm((prev) => updateASUSFormField(prev, { password: e.target.value }))}
                   />
-                  {asForm.hasPassword && asForm.savedAuthMode === "password" && (
-                    <div className="flex items-center justify-end text-[11px]">
-                      <button
-                        type="button"
-                        className={`pg-inline-action ${asForm.clearPassword ? "" : "pg-inline-action-muted"} cursor-pointer bg-transparent border-0`}
-                        style={{
-                          color: asForm.clearPassword ? "var(--accent)" : "var(--text-secondary)",
-                        }}
-                        onClick={() =>
-                          setAsForm((prev) =>
-                            updateASUSFormField(prev, {
-                              clearPassword: !prev.clearPassword,
-                              password: !prev.clearPassword ? "" : prev.password,
-                              showPassword: !prev.clearPassword ? false : prev.showPassword,
-                            })
-                          )
-                        }
-                      >
-                        {asForm.clearPassword ? "撤销清空密码" : "清空已保存密码"}
-                      </button>
+                  {(isHttpMode || (asForm.hasPassword && asForm.savedAuthMode === asForm.authMode)) && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                      {isHttpMode ? (
+                        <label
+                          className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={asForm.verifySsl}
+                            onChange={(e) =>
+                              setAsForm((prev) => updateASUSFormField(prev, { verifySsl: e.target.checked }))
+                            }
+                          />
+                          <span>校验 HTTPS 证书（路由器自签名证书请保持关闭）</span>
+                        </label>
+                      ) : (
+                        <span />
+                      )}
+                      {asForm.hasPassword && asForm.savedAuthMode === asForm.authMode && (
+                        <button
+                          type="button"
+                          className={`pg-inline-action ${asForm.clearPassword ? "" : "pg-inline-action-muted"} cursor-pointer bg-transparent border-0`}
+                          style={{
+                            color: asForm.clearPassword ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                          onClick={() =>
+                            setAsForm((prev) =>
+                              updateASUSFormField(prev, {
+                                clearPassword: !prev.clearPassword,
+                                password: !prev.clearPassword ? "" : prev.password,
+                                showPassword: !prev.clearPassword ? false : prev.showPassword,
+                              })
+                            )
+                          }
+                        >
+                          {asForm.clearPassword ? "撤销清空密码" : "清空已保存密码"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3723,19 +3778,31 @@ export function SystemSettings({
 
               {/* 底部说明与主机指纹提示 */}
               <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                <span className="inline-flex items-center gap-1">
-                  <Shield size={12} />
-                  {asForm.hostKeyTrusted && asForm.hostKeyFingerprint ? (
-                    <span className="mono">已信任主机指纹：{asForm.hostKeyFingerprint}</span>
-                  ) : (
-                    <span>首次连接自动登记 SSH 主机指纹（TOFU），后续变更将严格拦截</span>
-                  )}
-                </span>
-                <span>纯 Go SSH 只读采集 ASUSWRT / Merlin / KoolShare / AiMesh 终端与租约，每 10 分钟自动刷新</span>
+                {isHttpMode ? (
+                  <>
+                    <span className="inline-flex items-center gap-1">
+                      <Globe size={12} />
+                      <span>免开 SSH 只读登录 WebUI；如遇登录锁定请等待倒计时后再试</span>
+                    </span>
+                    <span>优先 DUTUtil 令牌，自动兼容 3006+ 固件，不抢占管理页面会话，每 10 分钟自动刷新</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="inline-flex items-center gap-1">
+                      <Shield size={12} />
+                      {asForm.hostKeyTrusted && asForm.hostKeyFingerprint ? (
+                        <span className="mono">已信任主机指纹：{asForm.hostKeyFingerprint}</span>
+                      ) : (
+                        <span>首次连接自动登记 SSH 主机指纹（TOFU），后续变更将严格拦截</span>
+                      )}
+                    </span>
+                    <span>纯 Go SSH 只读采集 ASUSWRT / Merlin / KoolShare / AiMesh 终端与租约，每 10 分钟自动刷新</span>
+                  </>
+                )}
               </div>
 
-              {/* 仅在主机指纹冲突时渐进披露重新信任勾选，并严格绑定本次冲突返回的新指纹 */}
-              {asTestRes?.host_key_mismatch && asForm.mismatchFingerprint && (
+              {/* 仅在 SSH 主机指纹冲突时渐进披露重新信任勾选，并严格绑定本次冲突返回的新指纹 */}
+              {!isHttpMode && asTestRes?.host_key_mismatch && asForm.mismatchFingerprint && (
                 <StatusBanner tone="warning" compact>
                   <div className="space-y-1">
                     <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
@@ -3767,7 +3834,7 @@ export function SystemSettings({
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span>
                         {asTestRes.ok
-                          ? `连接正常（${asTestRes.auth_mode === "key" ? "SSH 私钥" : "SSH 密码"}${
+                          ? `连接正常（${authModeLabel(asTestRes.auth_mode || asForm.authMode)}${
                               asTestRes.router_model ? ` · ${asTestRes.router_model}` : ""
                             }）：获取到 ${asTestRes.device_count} 台终端（在线 ${asTestRes.online_count} 台 · 具名 ${asTestRes.named_count} 台 · ${asTestRes.latency_ms} ms）`
                           : asTestRes.error}

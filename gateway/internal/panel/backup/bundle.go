@@ -62,6 +62,7 @@ var routerEnvAllowlist = map[string]map[string]bool{
 		"ASUS_AUTH_MODE": true, "ASUS_HOST": true, "ASUS_PORT": true,
 		"ASUS_USERNAME": true, "ASUS_PASSWORD": true,
 		"ASUS_KEY_SOURCE": true, "ASUS_KEY_PATH": true,
+		"ASUS_VERIFY_SSL": true,
 	},
 }
 
