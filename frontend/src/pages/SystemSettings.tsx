@@ -101,7 +101,7 @@ import {
   sourceBadgeMeta,
 } from "../utils/settingsMeta";
 import { deriveControlChannelBridge, deriveMonitorChannelBridge } from "../utils/uiHelpers";
-import { displayVer } from "../utils/systemUpdate";
+import { displayVer, isKernelTask } from "../utils/systemUpdate";
 
 interface SystemSettingsProps {
   admin: boolean;
@@ -1326,7 +1326,7 @@ export function SystemSettings({
                       borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))",
                       color: "var(--accent)",
                     }
-                  : sysUpdate?.has_update
+                  : sysUpdate?.has_update || sysUpdate?.kernel?.has_update
                     ? {
                         borderColor: "color-mix(in srgb, var(--good) 40%, var(--border))",
                         background: "color-mix(in srgb, var(--good-soft) 55%, var(--surface-1))",
@@ -1339,7 +1339,10 @@ export function SystemSettings({
               }}
             >
               {sysUpdate?.task?.state === "running" ? (
-                <span>系统更新中 ({Math.max(0, Math.min(100, sysUpdate.task.progress))}%)</span>
+                <span>
+                  {isKernelTask(sysUpdate.task) ? "内核更新中" : "系统更新中"} (
+                  {Math.max(0, Math.min(100, sysUpdate.task.progress))}%)
+                </span>
               ) : sysUpdate?.has_update && sysUpdate.latest_tag ? (
                 <>
                   <span
@@ -1352,6 +1355,20 @@ export function SystemSettings({
                     style={{ background: "var(--good)", color: "#ffffff" }}
                   >
                     {sysUpdate.latest_tag}
+                  </span>
+                </>
+              ) : sysUpdate?.kernel?.has_update && sysUpdate.kernel.latest_tag ? (
+                <>
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: "var(--good)" }}
+                  />
+                  <span>系统更新</span>
+                  <span
+                    className="mono text-[10.5px] font-semibold px-1.5 py-px rounded-full"
+                    style={{ background: "var(--good)", color: "#ffffff" }}
+                  >
+                    内核 {sysUpdate.kernel.latest_tag}
                   </span>
                 </>
               ) : (
@@ -3518,6 +3535,10 @@ export function SystemSettings({
           onRetry={loadSystemUpdate}
           onClose={handleCloseSystemUpdate}
           onUpdated={handleSystemUpdateUpdated}
+          onKernelChanged={() => {
+            void fetchKernelCapabilities(true);
+            void onSettingsChanged();
+          }}
         />
       )}
     </div>
