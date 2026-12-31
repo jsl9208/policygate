@@ -330,13 +330,13 @@ read_root_manifest_singbox_digest() {
     LC_ALL=C awk '
     { buf = buf $0 "\n" }
     END {
-        if (!match(buf, /"digests"[[:space:]]*:[[:space:]]*\{[^}]*"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{64}"/)) exit 0
+        if (!match(buf, /"digests"[[:space:]]*:[[:space:]]*\{[^}]*"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) exit 0
         seg = substr(buf, RSTART, RLENGTH)
-        if (!match(seg, /"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{64}"/)) exit 0
+        if (!match(seg, /"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) exit 0
         m = substr(seg, RSTART, RLENGTH)
         sub(/^[^:]*:[[:space:]]*"/, "", m)
         sub(/"$/, "", m)
-        print tolower(m)
+        if (length(m) == 64) print tolower(m)
     }' "$mf"
 }
 
