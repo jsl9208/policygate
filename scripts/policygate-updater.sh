@@ -7,10 +7,42 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 app_dir=${POLICYGATE_APP_DIR:-/opt/policygate}
-data_dir=${DATA_DIR:-/var/lib/policygate/data}
-secrets_dir=${SECRETS_DIR:-/var/lib/policygate/secrets}
 etc_dir=${POLICYGATE_ETC_DIR:-/etc/policygate}
 state_dir=${POLICYGATE_STATE_DIR:-/var/lib/policygate-gateway}
+
+read_root_env_value() {
+    local key=$1 env_file="$etc_dir/policygate.env"
+    [[ -d $etc_dir && ! -L $etc_dir && $(stat -c %u "$etc_dir") == 0 ]] || return 0
+    [[ -f $env_file && ! -L $env_file && $(stat -c %u "$env_file") == 0 ]] || return 0
+    local v
+    v=$(awk -v key="$key" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { printf "%s", v }' "$env_file")
+    v=${v%$'\r'}
+    if [[ ${#v} -ge 2 && ( ( ${v:0:1} == '"' && ${v: -1} == '"' ) || ( ${v:0:1} == "'" && ${v: -1} == "'" ) ) ]]; then
+        v=${v:1:${#v}-2}
+    fi
+    printf '%s' "$v"
+}
+
+is_safe_abs_path() {
+    local p=${1:-}
+    [[ -n $p && $p == /* && $p != *"/../"* && $p != *"/.." && $p != *$'\n'* && $p != *$'\r'* ]]
+}
+
+resolve_managed_path() {
+    local env_val=$1 env_key=$2 fallback=$3
+    local val=$env_val
+    if [[ -z $val ]]; then
+        val=$(read_root_env_value "$env_key")
+    fi
+    if [[ -z $val ]]; then
+        val=$fallback
+    fi
+    printf '%s' "$val"
+}
+
+data_dir=$(resolve_managed_path "${DATA_DIR:-}" "DATA_DIR" "/var/lib/policygate/data")
+secrets_dir=$(resolve_managed_path "${SECRETS_DIR:-}" "SECRETS_DIR" "/var/lib/policygate/secrets")
+gateway_config_path=$(resolve_managed_path "${GATEWAY_CONFIG_PATH:-}" "GATEWAY_CONFIG_PATH" "$state_dir/config.json")
 updater_dir="$data_dir/updater"
 req_file="$updater_dir/request.env"
 status_file="$updater_dir/status.json"
@@ -22,7 +54,7 @@ max_kernel_archive_bytes=83886080
 updater_min_free_kib=${POLICYGATE_UPDATER_MIN_FREE_KIB:-307200}
 
 # 防止目录或符号链接被篡改，且严格要求属主为 root
-if [[ ! -d $updater_dir || -L $updater_dir || $(stat -c %u "$updater_dir") != 0 ]]; then
+if ! is_safe_abs_path "$data_dir" || [[ ! -d $updater_dir || -L $updater_dir || $(stat -c %u "$updater_dir") != 0 ]]; then
     exit 0
 fi
 
@@ -80,13 +112,6 @@ valid_explicit_proxy() {
     local raw=${1:-}
     [[ $raw =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]] || return 1
     [[ $raw != *$'\n'* && $raw != *$'\r'* ]]
-}
-
-read_root_env_value() {
-    local key=$1 env_file="$etc_dir/policygate.env"
-    [[ -d $etc_dir && ! -L $etc_dir && $(stat -c %u "$etc_dir") == 0 ]] || return 0
-    [[ -f $env_file && ! -L $env_file && $(stat -c %u "$env_file") == 0 ]] || return 0
-    awk -v key="$key" 'index($0, key "=") == 1 { v = substr($0, length(key) + 2) } END { printf "%s", v }' "$env_file"
 }
 
 read_root_json_string() {
@@ -244,7 +269,7 @@ extract_local_gateway_proxy_from_file() {
                             top = ""; depth--; continue
                         }
                         auth_prefix = ""
-                        if (has_key(top, "users")) {
+                        if (has_key(top, "users") && !match(top, /"users"[[:space:]]*:[[:space:]]*null/)) {
                             ublk = extract_subblock(top, "users", "[", "]")
                             if (ublk == "") {
                                 top = ""; depth--; continue
@@ -294,9 +319,55 @@ extract_local_gateway_proxy_from_file() {
     }' "$cfg"
 }
 
+is_root_dir() {
+    local d=${1:-}
+    is_safe_abs_path "$d" && [[ -d $d && ! -L $d && $(stat -c %u "$d") == 0 ]]
+}
+
+read_root_manifest_singbox_digest() {
+    local mf=$1
+    [[ -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]] || return 0
+    LC_ALL=C awk '
+    { buf = buf $0 "\n" }
+    END {
+        if (!match(buf, /"digests"[[:space:]]*:[[:space:]]*\{[^}]*"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{64}"/)) exit 0
+        seg = substr(buf, RSTART, RLENGTH)
+        if (!match(seg, /"singbox"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{64}"/)) exit 0
+        m = substr(seg, RSTART, RLENGTH)
+        sub(/^[^:]*:[[:space:]]*"/, "", m)
+        sub(/"$/, "", m)
+        print tolower(m)
+    }' "$mf"
+}
+
+# 安全尝试从单个 root 属主配置文件提取本地回环代理 URL：
+# 返回码：0=找到合法回环代理（已输出到 stdout）；2=文件含 authoritative inbounds 但无可用本地代理；1=文件不可用或无 inbounds。
+try_local_proxy_config_file() {
+    local cfg=$1
+    is_safe_abs_path "$cfg" || return 1
+    local parent
+    parent=$(dirname "$cfg")
+    is_root_dir "$parent" || return 1
+    [[ -f $cfg && ! -L $cfg && $(stat -c %u "$cfg") == 0 ]] || return 1
+    local cand="" rc=0
+    if cand=$(extract_local_gateway_proxy_from_file "$cfg"); then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [[ $rc == 0 && $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    if [[ $rc == 2 ]]; then
+        return 2
+    fi
+    return 1
+}
+
 resolve_local_gateway_proxy() {
     local rt="$secrets_dir/runtime_settings.json"
-    if [[ -d $secrets_dir && ! -L $secrets_dir && $(stat -c %u "$secrets_dir") == 0 && -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
+    if is_root_dir "$secrets_dir" && [[ -f $rt && ! -L $rt && $(stat -c %u "$rt") == 0 ]]; then
         local dep_mode gw_driver gw_ctl_url
         dep_mode=$(read_root_json_string "$rt" "deployment_mode")
         gw_driver=$(read_root_json_string "$rt" "gateway_driver")
@@ -307,44 +378,104 @@ resolve_local_gateway_proxy() {
         if [[ -n $gw_driver && $gw_driver != native_agent ]]; then
             return 0
         fi
-        if [[ -n $gw_ctl_url && ! $gw_ctl_url =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$ ]]; then
-            return 0
+        if [[ -n $gw_ctl_url ]]; then
+            local sock_path=${gw_ctl_url#unix://}
+            if [[ $sock_path == /* && $sock_path != //* ]]; then
+                :
+            elif [[ ! $gw_ctl_url =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$ ]]; then
+                return 0
+            fi
         fi
     fi
 
     local cand="" rc=0 live_dir="$data_dir/live"
-    if [[ -d $live_dir && ! -L $live_dir && $(stat -c %u "$live_dir") == 0 && -f $live_dir/sing-box.json ]]; then
-        if cand=$(extract_local_gateway_proxy_from_file "$live_dir/sing-box.json"); then
-            rc=0
+
+    # 1. 现行已发布 sing-box 产物（与面板 LocalFetchProxy / publishedSingbox 对齐）：
+    #    - 若 manifest.json 声明 artifact_storage=private 且存在合法 private_generation，读取 SECRETS_DIR/remote-access/generations/<gen>/singbox.json；
+    #    - 标准现行产物：DATA_DIR/live/rendered/singbox.json（若缺失则按 manifest.json digests.singbox 回退 DATA_DIR/live/artifacts/<digest>）；
+    #    - 兼容旧版产物：DATA_DIR/live/sing-box.json。
+    #    已发布产物存在 authoritative inbounds 字段但无可用回环入站（rc=2）时立即终止，绝不回退至旧 overlay 或状态配置。
+    if is_root_dir "$data_dir" && is_root_dir "$live_dir"; then
+        local mf="$live_dir/manifest.json" live_checked=0
+        if [[ -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]]; then
+            local art_storage priv_gen
+            art_storage=$(read_root_json_string "$mf" "artifact_storage")
+            priv_gen=$(read_root_json_string "$mf" "private_generation")
+            if [[ $art_storage == private ]]; then
+                live_checked=1
+                if [[ $priv_gen =~ ^[A-Za-z0-9._-]+$ && $priv_gen != .* ]]; then
+                    local priv_dir="$secrets_dir/remote-access/generations/$priv_gen"
+                    if is_root_dir "$secrets_dir" && is_root_dir "$secrets_dir/remote-access" && \
+                       is_root_dir "$secrets_dir/remote-access/generations" && is_root_dir "$priv_dir"; then
+                        if cand=$(try_local_proxy_config_file "$priv_dir/singbox.json"); then
+                            printf '%s' "$cand"
+                            return 0
+                        else
+                            rc=$?
+                            if [[ $rc == 2 ]]; then return 0; fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+
+        if [[ $live_checked == 0 ]]; then
+            if is_root_dir "$live_dir/rendered"; then
+                if cand=$(try_local_proxy_config_file "$live_dir/rendered/singbox.json"); then
+                    printf '%s' "$cand"
+                    return 0
+                else
+                    rc=$?
+                    if [[ $rc == 2 ]]; then return 0; fi
+                fi
+            fi
+            if [[ ! -f $live_dir/rendered/singbox.json && -f $mf && ! -L $mf && $(stat -c %u "$mf") == 0 ]]; then
+                local sb_digest
+                sb_digest=$(read_root_manifest_singbox_digest "$mf")
+                if [[ $sb_digest =~ ^[0-9a-f]{64}$ ]] && is_root_dir "$live_dir/artifacts"; then
+                    if cand=$(try_local_proxy_config_file "$live_dir/artifacts/$sb_digest"); then
+                        printf '%s' "$cand"
+                        return 0
+                    else
+                        rc=$?
+                        if [[ $rc == 2 ]]; then return 0; fi
+                    fi
+                fi
+            fi
+        fi
+
+        if cand=$(try_local_proxy_config_file "$live_dir/sing-box.json"); then
+            printf '%s' "$cand"
+            return 0
         else
             rc=$?
+            if [[ $rc == 2 ]]; then return 0; fi
         fi
-        if [[ $rc == 0 && $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
+    fi
+
+    # 2. 未发布态策略库 overlay（与 store.OverlayPath 及 local_proxy.go 顺序一致）：
+    #    SECRETS_DIR/singbox-momo-overlay.json -> SECRETS_DIR/singbox-overlay.json -> 兼容旧 DATA_DIR/singbox-overlay.json
+    if is_root_dir "$secrets_dir"; then
+        if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-momo-overlay.json"); then
             printf '%s' "$cand"
             return 0
         fi
-        # live/sing-box.json 含有 authoritative inbounds 字段时不再回退至旧 overlay
-        if [[ $rc == 2 ]]; then
+        if cand=$(try_local_proxy_config_file "$secrets_dir/singbox-overlay.json"); then
+            printf '%s' "$cand"
+            return 0
+        fi
+    fi
+    if is_root_dir "$data_dir"; then
+        if cand=$(try_local_proxy_config_file "$data_dir/singbox-overlay.json"); then
+            printf '%s' "$cand"
             return 0
         fi
     fi
 
-    if [[ -d $data_dir && ! -L $data_dir && $(stat -c %u "$data_dir") == 0 && -f $data_dir/singbox-overlay.json ]]; then
-        if cand=$(extract_local_gateway_proxy_from_file "$data_dir/singbox-overlay.json"); then
-            if [[ $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
-                printf '%s' "$cand"
-                return 0
-            fi
-        fi
-    fi
-
-    if [[ -d $state_dir && ! -L $state_dir && $(stat -c %u "$state_dir") == 0 && -f $state_dir/config.json ]]; then
-        if cand=$(extract_local_gateway_proxy_from_file "$state_dir/config.json"); then
-            if [[ $cand =~ ^http://([^[:space:]\"\\@]+@)?(127\.0\.0\.1|\[::1\]|localhost):[0-9]{1,5}$ ]]; then
-                printf '%s' "$cand"
-                return 0
-            fi
-        fi
+    # 3. 原生网关有效配置路径（优先受管环境变量 GATEWAY_CONFIG_PATH，默认回退 state_dir/config.json）
+    if cand=$(try_local_proxy_config_file "$gateway_config_path"); then
+        printf '%s' "$cand"
+        return 0
     fi
 }
 
