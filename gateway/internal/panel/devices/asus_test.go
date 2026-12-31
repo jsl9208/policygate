@@ -845,6 +845,42 @@ func TestASUSHTTPProbeErrorsAndSecurity(t *testing.T) {
 		}
 	})
 
+	// 2b. 302 redirect carrying error_status=3/7/11 fails immediately without calling /get_Nonce.cgi
+	t.Run("redirect_error_status_no_fallback", func(t *testing.T) {
+		cases := []struct {
+			loc  string
+			want string
+		}{
+			{"/Main_Login.asp?error_status=3", "用户名或密码错误"},
+			{"/Main_Login.asp?error_status=7&captcha_on=1", "图形验证码"},
+			{"/Main_Login.asp?error_status=11&remaining_lock_time=45", "45 秒"},
+		}
+		for _, tc := range cases {
+			var nonceCalls atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/login.cgi", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, tc.loc, http.StatusFound)
+			})
+			mux.HandleFunc("/get_Nonce.cgi", func(w http.ResponseWriter, r *http.Request) {
+				nonceCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			srv := httptest.NewServer(mux)
+			as := ASUS{Host: "http://10.0.0.1", Username: "admin", AuthMode: ASUSAuthModeHTTP, Password: "SecretPassword!", DialContext: dialHTTPTestServer(srv)}
+			_, err := as.Probe(context.Background(), ASUSProbeOptions{})
+			srv.Close()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("loc=%s: err=%v, want substring %q", tc.loc, err, tc.want)
+			}
+			if nonceCalls.Load() != 0 {
+				t.Errorf("loc=%s: expected 0 /get_Nonce.cgi calls, got %d", tc.loc, nonceCalls.Load())
+			}
+			if strings.Contains(err.Error(), "SecretPassword!") {
+				t.Errorf("loc=%s: password leaked in error %q", tc.loc, err.Error())
+			}
+		}
+	})
+
 	// 3. Self-signed HTTPS respects VerifySSL
 	t.Run("verify_ssl", func(t *testing.T) {
 		mux := http.NewServeMux()

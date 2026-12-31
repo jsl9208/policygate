@@ -1299,13 +1299,15 @@ export function SystemSettings({
       const res = await api.testAsusSettings(built.payload);
       setAsForm((prev) => applyASUSTestResponse(prev, res));
       if (res.ok) {
+        const modeLabel = built.payload.auth_mode === "http" ? "HTTP(S) WebUI" : "SSH";
         const modelTip = res.router_model ? `${res.router_model} · ` : "";
         flash(
           "ok",
-          `华硕路由器 SSH 连接正常（${modelTip}获取到 ${res.device_count} 台设备，在线 ${res.online_count} 台，具名 ${res.named_count} 台）`
+          `华硕路由器 ${modeLabel} 连接正常（${modelTip}获取到 ${res.device_count} 台设备，在线 ${res.online_count} 台，具名 ${res.named_count} 台）`
         );
       } else {
-        flash("error", res.error || "华硕路由器 SSH 连接测试失败");
+        const modeLabel = built.payload.auth_mode === "http" ? "HTTP(S) WebUI" : "SSH";
+        flash("error", res.error || `华硕路由器 ${modeLabel} 连接测试失败`);
       }
     } catch (ex) {
       setAsForm((prev) => ({ ...prev, resetHostKey: false }));
@@ -1353,7 +1355,8 @@ export function SystemSettings({
             }));
             flash("ok", `华硕路由器配置已保存并立即同步了 ${syncRes.synced_count} 台终端设备`);
           } else {
-            flash("warn", `华硕路由器配置已保存，首次同步失败：${syncRes.error || "请检查 SSH 连通性或凭据"}`);
+            const modeLabel = (res.auth_mode || built.payload.auth_mode) === "http" ? "HTTP(S) WebUI" : "SSH";
+            flash("warn", `华硕路由器配置已保存，首次同步失败：${syncRes.error || `请检查 ${modeLabel} 连通性或凭据`}`);
           }
         } catch (syncEx) {
           flash("warn", `华硕路由器配置已保存，首次同步失败：${syncEx instanceof Error ? syncEx.message : String(syncEx)}`);

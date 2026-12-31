@@ -1754,16 +1754,14 @@ func (u ASUS) probeHTTP(ctx context.Context) (ASUSProbeResult, error) {
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(loc)), "https://") && strings.HasPrefix(baseURL, "http://") {
 			return res, errors.New("华硕路由器 WebUI 已启用 HTTPS 跳转，请改填 https:// 地址及端口（如 https://10.0.0.1:8443）")
 		}
-		needFallback = true
-	} else {
-		var errStatus, captchaOn, lockTime string
-		token, errStatus, captchaOn, lockTime = extractASUSLoginFields(resp, loginBody)
-		if token == "" {
-			if errStatus == "3" || errStatus == "7" || errStatus == "11" {
-				return res, asusLoginStatusError(errStatus, captchaOn, lockTime)
-			}
-			needFallback = true
+	}
+	var errStatus, captchaOn, lockTime string
+	token, errStatus, captchaOn, lockTime = extractASUSLoginFields(resp, loginBody)
+	if token == "" {
+		if errStatus == "3" || errStatus == "7" || errStatus == "11" {
+			return res, asusLoginStatusError(errStatus, captchaOn, lockTime)
 		}
+		needFallback = true
 	}
 
 	// Protocol 2: 3006+ SHA-256 challenge-response fallback (get_Nonce.cgi -> login_v2.cgi)
