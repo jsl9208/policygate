@@ -3,6 +3,7 @@
 package backup
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,7 @@ var paths = []string{
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
 	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json",
 	"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id",
+	"secrets/asus.env", "secrets/asus_id",
 }
 
 var routerEnvAllowlist = map[string]map[string]bool{
@@ -56,6 +58,12 @@ var routerEnvAllowlist = map[string]map[string]bool{
 		"OPENWRT_AUTH_MODE": true, "OPENWRT_HOST": true, "OPENWRT_PORT": true,
 		"OPENWRT_USERNAME": true, "OPENWRT_PASSWORD": true,
 		"OPENWRT_KEY_SOURCE": true, "OPENWRT_KEY_PATH": true,
+	},
+	"secrets/asus.env": {
+		"ASUS_AUTH_MODE": true, "ASUS_HOST": true, "ASUS_PORT": true,
+		"ASUS_USERNAME": true, "ASUS_PASSWORD": true,
+		"ASUS_KEY_SOURCE": true, "ASUS_KEY_PATH": true,
+		"ASUS_VERIFY_SSL": true,
 	},
 }
 
@@ -111,14 +119,14 @@ func parseRouterEnvMap(raw []byte) map[string]string {
 	return out
 }
 
-func openWrtEnvAllowsPastedKey(raw []byte) bool {
+func routerEnvAllowsPastedKey(raw []byte, prefix string) bool {
 	kv := parseRouterEnvMap(raw)
-	if strings.TrimSpace(kv["OPENWRT_HOST"]) == "" {
+	if strings.TrimSpace(kv[prefix+"_HOST"]) == "" {
 		return false
 	}
-	mode := strings.ToLower(strings.TrimSpace(kv["OPENWRT_AUTH_MODE"]))
+	mode := strings.ToLower(strings.TrimSpace(kv[prefix+"_AUTH_MODE"]))
 	if mode == "" {
-		if kv["OPENWRT_PASSWORD"] != "" && strings.TrimSpace(kv["OPENWRT_KEY_SOURCE"]) == "" && strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) == "" {
+		if kv[prefix+"_PASSWORD"] != "" && strings.TrimSpace(kv[prefix+"_KEY_SOURCE"]) == "" && strings.TrimSpace(kv[prefix+"_KEY_PATH"]) == "" {
 			return false
 		}
 		mode = "key"
@@ -126,14 +134,22 @@ func openWrtEnvAllowsPastedKey(raw []byte) bool {
 	if mode != "key" {
 		return false
 	}
-	ks := strings.ToLower(strings.TrimSpace(kv["OPENWRT_KEY_SOURCE"]))
+	ks := strings.ToLower(strings.TrimSpace(kv[prefix+"_KEY_SOURCE"]))
 	if ks == "" {
-		if strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) != "" {
+		if strings.TrimSpace(kv[prefix+"_KEY_PATH"]) != "" {
 			return false
 		}
 		ks = "pasted"
 	}
-	return ks == "pasted" && strings.TrimSpace(kv["OPENWRT_KEY_PATH"]) == ""
+	return ks == "pasted" && strings.TrimSpace(kv[prefix+"_KEY_PATH"]) == ""
+}
+
+func openWrtEnvAllowsPastedKey(raw []byte) bool {
+	return routerEnvAllowsPastedKey(raw, "OPENWRT")
+}
+
+func asusEnvAllowsPastedKey(raw []byte) bool {
+	return routerEnvAllowsPastedKey(raw, "ASUS")
 }
 
 func validateOpenWrtPrivateKey(raw []byte) error {
@@ -242,6 +258,11 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 		if err != nil {
 			return err
 		}
+		if name == "data/policy.yaml" {
+			if canonical, cerr := store.CanonicalYAML(raw); cerr == nil {
+				raw = canonical
+			}
+		}
 		remaining -= len(raw)
 		if remaining < 0 || !utf8.Valid(raw) {
 			return invalid
@@ -256,6 +277,12 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 		if name == "secrets/openwrt_id" {
 			envRaw, hasEnv := b.Files["secrets/openwrt.env"]
 			if !hasEnv || !openWrtEnvAllowsPastedKey([]byte(envRaw)) {
+				continue
+			}
+		}
+		if name == "secrets/asus_id" {
+			envRaw, hasEnv := b.Files["secrets/asus.env"]
+			if !hasEnv || !asusEnvAllowsPastedKey([]byte(envRaw)) {
 				continue
 			}
 		}
@@ -276,13 +303,26 @@ func (s *Service) export(withSecrets bool) (Bundle, error) {
 	return b, nil
 }
 
+// marshalSnapshotJSON serializes a backup bundle with readable 2-space
+// indentation and unescaped HTML characters so embedded YAML and regexes stay legible.
+func marshalSnapshotJSON(b Bundle) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(b); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // ExportSnapshot 导出序列化后的策略配置快照，供系统升级前自动归档复用。
 func (s *Service) ExportSnapshot(withSecrets bool) ([]byte, error) {
 	b, err := s.export(withSecrets)
 	if err != nil {
 		return nil, err
 	}
-	return json.MarshalIndent(b, "", "  ")
+	return marshalSnapshotJSON(b)
 }
 
 func (s *Service) validate(b Bundle) (api.M, error) {
@@ -324,6 +364,11 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 		} else if name == "secrets/openwrt_id" {
 			envRaw, hasEnv := b.Files["secrets/openwrt.env"]
 			if !hasEnv || !openWrtEnvAllowsPastedKey([]byte(envRaw)) || validateOpenWrtPrivateKey(raw) != nil {
+				return nil, invalid
+			}
+		} else if name == "secrets/asus_id" {
+			envRaw, hasEnv := b.Files["secrets/asus.env"]
+			if !hasEnv || !asusEnvAllowsPastedKey([]byte(envRaw)) || validateOpenWrtPrivateKey(raw) != nil {
 				return nil, invalid
 			}
 		} else {
