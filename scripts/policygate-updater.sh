@@ -52,9 +52,6 @@ utc_now() {
 
 write_status() {
     local id=$1 action=$2 state=$3 target=$4 progress=$5 message=$6 source=$7 rolled_back=$8 err=$9
-    if [[ $state == succeeded || $state == failed ]]; then
-        final_status_written=1
-    fi
     local tmp
     tmp=$(mktemp "$updater_dir/.status.XXXXXXXX")
     printf '{"id":"%s","action":"%s","state":"%s","target":"%s","progress":%d,"message":"%s","source":"%s","rolled_back":%s,"error":"%s","updated_at":"%s"}\n' \
@@ -70,6 +67,9 @@ write_status() {
         "$(utc_now)" > "$tmp"
     chmod 600 "$tmp"
     mv -f "$tmp" "$status_file"
+    if [[ $state == succeeded || $state == failed ]]; then
+        final_status_written=1
+    fi
 }
 
 # 读取有效代理地址：优先环境变量 SUB_FETCH_PROXY，其次读取 root 属主的 runtime_settings.json
@@ -440,11 +440,12 @@ elif [[ $req_action == kernel_upgrade ]]; then
         write_status "$req_id" "kernel_upgrade" "failed" "$target_tag" 0 "内核归档包含非法链接或特殊文件，已拒绝安装" "$req_source" false "tar 条目类型校验失败"
         exit 1
     fi
-    if tar -tzf "$verify_dir/$want_archive" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+    tar_entries=$(tar -tzf "$verify_dir/$want_archive")
+    if grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)' <<< "$tar_entries"; then
         write_status "$req_id" "kernel_upgrade" "failed" "$target_tag" 0 "内核归档包含非法路径穿越，已拒绝安装" "$req_source" false "tar 路径安全校验失败"
         exit 1
     fi
-    sb_entries=$(tar -tzf "$verify_dir/$want_archive" | awk '($0 ~ /(^|\/)sing-box$/) {print}')
+    sb_entries=$(awk '($0 ~ /(^|\/)sing-box$/) {print}' <<< "$tar_entries")
     if [[ $(printf '%s\n' "$sb_entries" | sed '/^$/d' | wc -l) != 1 ]]; then
         write_status "$req_id" "kernel_upgrade" "failed" "$target_tag" 0 "内核归档中未找到唯一的 sing-box 二进制" "$req_source" false "tar 归档中 sing-box 条目异常"
         exit 1

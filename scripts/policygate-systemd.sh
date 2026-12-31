@@ -81,9 +81,10 @@ json_escape() {
 }
 
 is_singbox_wrapper() {
-    local p=$1
+    local p=$1 header
     [[ -f $p && ! -L $p ]] || return 1
-    head -n 2 "$p" 2>/dev/null | grep -Fq "exec $kernel_current/sing-box"
+    header=$(head -n 2 "$p" 2>/dev/null) || return 1
+    grep -Fq "exec $kernel_current/sing-box" <<< "$header"
 }
 
 write_singbox_wrapper() {
@@ -158,7 +159,8 @@ verify_singbox_binary() {
     fi
 
     tags_line=$(awk 'tolower($0) ~ /^tags:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$ver_out")
-    local normalized_tags=" $(tr ',' ' ' <<< "$tags_line" | tr -s '[:space:]' ' ') "
+    local normalized_tags
+    normalized_tags=" $(tr ',' ' ' <<< "$tags_line" | tr -s '[:space:]' ' ') "
     for tag in "${required_singbox_tags[@]}"; do
         [[ $normalized_tags == *" $tag "* ]] || fail "Candidate sing-box missing required build tag: $tag"
     done
@@ -489,7 +491,7 @@ check_credentials() {
     done
     [[ -d $data/secrets && ! -L $data/secrets && $(stat -c %u:%a "$data/secrets") == 0:700 ]] ||
         fail "Restore root ownership and chmod 700 $data/secrets"
-    if [[ ! $(stat -c %s "$token") =~ ^6[45]$ ]] || ! head -n 1 "$token" | LC_ALL=C grep -aExq '[[:xdigit:]]{64}'; then
+    if [[ ! $(stat -c %s "$token") =~ ^6[45]$ ]] || ! LC_ALL=C grep -aExq '[[:xdigit:]]{64}' < <(head -n 1 "$token"); then
         fail "Restore $token or regenerate with openssl rand -hex 32 and restart both roles"
     fi
     [[ $(value "$envfile" GATEWAY_CTL_TOKEN_FILE) == "$token" && $(value "$envfile" SECRETS_DIR) == "$data/secrets" ]] ||
