@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -22,8 +23,13 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 	dp := NewDataplaneHook(cfg.DataplaneScript, logs)
 	dp.NetworkMode = cfg.NetworkMode
 	sup := NewSupervisor(cfg, logs, dp)
-	stop := context.AfterFunc(ctx, sup.BeginShutdown)
-	defer stop()
+	stopLifecycle := context.AfterFunc(ctx, sup.BeginShutdown)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			stopLifecycle()
+		}
+	}()
 	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := sup.Initialize(initCtx); err != nil {
@@ -37,8 +43,10 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	sup.StartDataplaneWatcher()
 	s := NewServer(cfg, sup, logs, dp, Version)
+	s.stopLifecycle = stopLifecycle
+	handedOff = true
 	if err := s.dns.Start(); err != nil {
-		sup.Shutdown(context.Background())
+		s.StopEmbedded()
 		return nil, err
 	}
 	if os.Getenv("GATEWAY_CTL_SOCKET") != "" && cfg.SocketPath != "" && os.Getenv("GATEWAY_CTL_SOCKET") == cfg.SocketPath {
@@ -47,7 +55,12 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 			s.StopEmbedded()
 			return nil, e
 		}
-		s.localUDS = &http.Server{Handler: s.Handler(transportUDS), ReadHeaderTimeout: 10 * time.Second}
+		s.localUDSSocket = cfg.SocketPath
+		s.localUDS = &http.Server{
+			BaseContext:       func(net.Listener) context.Context { return sup.lifecycle },
+			Handler:           s.Handler(transportUDS),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		go s.localUDS.Serve(ln)
 	}
 	return s, nil
@@ -58,14 +71,28 @@ func (s *Server) DispatchLocal(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTransportKindKey, transportUDS)))
 }
 func (s *Server) StopEmbedded() {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	if s.localUDS != nil {
-		_ = s.localUDS.Shutdown(ctx)
+	if s.stopLifecycle != nil {
+		s.stopLifecycle()
 	}
+	// Cancel lifecycle first so SSE streams and BaseContext-bound UDS handlers unwind immediately.
 	s.supervisor.BeginShutdown()
-	_ = s.dns.Shutdown(ctx)
-	s.supervisor.Shutdown(ctx)
+	if s.localUDS != nil {
+		udsCtx, udsCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		if err := s.localUDS.Shutdown(udsCtx); err != nil {
+			_ = s.localUDS.Close()
+		}
+		udsCancel()
+	}
+	if s.localUDSSocket != "" {
+		_ = os.Remove(s.localUDSSocket)
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	_ = s.dns.Shutdown(dnsCtx)
+	dnsCancel()
+
+	supCtx, supCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	s.supervisor.Shutdown(supCtx)
+	supCancel()
 }
 
 func (s *Server) Ready(ctx context.Context) bool {

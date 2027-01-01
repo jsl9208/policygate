@@ -38,6 +38,14 @@ case "$*" in
  *) exit 1 ;;
 esac
 `, 0755)
+	writeTestFile(t, filepath.Join(dir, "nft"), `#!/bin/sh
+case "$*" in
+ "list table inet policygate_tproxy") echo 'table inet policygate_tproxy {}' ;;
+ "list table inet policygate_tun") echo 'table inet policygate_tun {}' ;;
+ "list table inet policygate_pbr") echo 'table inet policygate_pbr {}' ;;
+ *) exit 1 ;;
+esac
+`, 0755)
 }
 
 func waitUntil(t *testing.T, condition func() bool) {

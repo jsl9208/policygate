@@ -5,19 +5,28 @@ package gateway
 import (
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
+)
+
+const (
+	// Linux <linux/in6.h> ABI constants for preferring public (non-temporary) IPv6 source addresses.
+	ipv6AddrPreferences = 72
+	ipv6PreferSrcPublic = 0x0002
 )
 
 // wanProbeDialControl enforces Linux SO_MARK (anti-transparent-proxy loopback) and optional
 // SO_BINDTODEVICE on direct WAN probe sockets. Fails closed if the requested sockopt fails.
+// For IPv6 sockets, it also hints IPV6_PREFER_SRC_PUBLIC (best-effort) so kernel route-based
+// source selection avoids privacy temporary addresses when no explicit LocalAddr is bound.
 // Calls onMarkApplied(mark) only after setsockopt(SO_MARK) genuinely succeeds.
 func wanProbeDialControl(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error {
-	if mark <= 0 && bindIface == "" {
-		return nil
-	}
 	return func(network, address string, c syscall.RawConn) error {
 		var sockErr error
 		ctrlErr := c.Control(func(fd uintptr) {
+			if strings.HasSuffix(network, "6") {
+				_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, ipv6AddrPreferences, ipv6PreferSrcPublic)
+			}
 			if mark > 0 {
 				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, mark); err != nil {
 					sockErr = fmt.Errorf("setsockopt SO_MARK(0x%x): %w", mark, err)

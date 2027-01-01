@@ -440,6 +440,11 @@ func (p policyRoute) routePresent(ctx context.Context) bool {
 	return false
 }
 
+func nftTablePresent(ctx context.Context, table string) bool {
+	_, err := runReadOnlyCmd(ctx, "nft", "list", "table", "inet", table)
+	return err == nil
+}
+
 func dataplaneReady(ctx context.Context, cfg Config) bool {
 	if cfg.NetworkMode == "" || cfg.NetworkMode == "none" {
 		return true
@@ -451,15 +456,18 @@ func dataplaneReady(ctx context.Context, cfg Config) bool {
 	rules := extractPolicyIPRules(raw)
 	check := func(p policyRoute) bool { return p.matches(rules) && p.routePresent(ctx) }
 	if cfg.ProxyEngine == "tun" {
-		return probeTunInterfaceUp(cfg.TunIface) && check(tunPolicy(cfg))
+		return probeTunInterfaceUp(cfg.TunIface) && check(tunPolicy(cfg)) && nftTablePresent(ctx, "policygate_tun")
 	}
 	if cfg.NetworkMode == "pbr_return" {
 		cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
 		if cfg.TransitIface == "" || !check(pbrPolicy(cfg)) {
 			return false
 		}
+		if !nftTablePresent(ctx, "policygate_pbr") && !nftTablePresent(ctx, "pbr_return") {
+			return false
+		}
 	}
-	return check(tproxyPolicy())
+	return check(tproxyPolicy()) && nftTablePresent(ctx, "policygate_tproxy")
 }
 
 func parsePBRTableOutput(out string) ([]string, map[string]int) {

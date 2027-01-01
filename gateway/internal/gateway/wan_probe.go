@@ -73,24 +73,26 @@ type localInterfaceAddr struct {
 
 // wanProbeOptions holds internal test hooks ONLY (never populated from HTTP requests).
 type wanProbeOptions struct {
-	v4Sources         []wanEchoSource
-	v6Sources         []wanEchoSource
-	rootCAs           *x509.CertPool
-	listInterfaces    func() ([]localInterfaceAddr, error)
-	sourceTimeout     time.Duration
-	totalTimeout      time.Duration
-	allowLoopbackDial bool
-	disableRateLimit  bool
-	minInterval       time.Duration
-	burstLimit        int
-	nowFunc           func() time.Time
-	socketMarkSet     bool
-	socketMark        int
-	bindIfaceSet      bool
-	bindIface         string
+	v4Sources          []wanEchoSource
+	v6Sources          []wanEchoSource
+	rootCAs            *x509.CertPool
+	listInterfaces     func() ([]localInterfaceAddr, error)
+	sourceTimeout      time.Duration
+	totalTimeout       time.Duration
+	allowLoopbackDial  bool
+	disableRateLimit   bool
+	minInterval        time.Duration
+	burstLimit         int
+	nowFunc            func() time.Time
+	socketMarkSet      bool
+	socketMark         int
+	bindIfaceSet       bool
+	bindIface          string
 	directVerifiedSet  bool
 	directVerified     bool
 	dialControlFactory func(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error
+	lookupNetIP        func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	dialAttemptFunc    func(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error)
 }
 
 // WANProbeConfigSummary reports non-secret probe transport settings.
@@ -294,10 +296,10 @@ func (p *WANProber) probeFamily(
 	localChecked := countEligibleLocalInterfaces(localAddrs, family, bindIface)
 	localCGNAT := hasLocalCGNAT(localAddrs, bindIface)
 
-	// Select an optional stable global IPv6 LocalAddr to bind source IP on real networks.
-	var localBindIP netip.Addr
+	// Collect optional stable global IPv6 LocalAddr candidates (with default-route fallback).
+	var localBindCandidates []netip.Addr
 	if family == "ipv6" && !p.opts.allowLoopbackDial {
-		localBindIP = pickStableGlobalIPv6Source(localAddrs, bindIface)
+		localBindCandidates = pickStableGlobalIPv6Candidates(localAddrs, bindIface)
 	}
 
 	type echoOutcome struct {
@@ -312,7 +314,7 @@ func (p *WANProber) probeFamily(
 		wg.Add(1)
 		go func(idx int, s wanEchoSource) {
 			defer wg.Done()
-			addr, bypassApplied, errCode := p.queryEchoSource(ctx, family, s, mark, bindIface, localBindIP)
+			addr, bypassApplied, errCode := p.queryEchoSource(ctx, family, s, mark, bindIface, localBindCandidates)
 			if errCode == "" && addr.IsValid() {
 				outcomes[idx] = echoOutcome{addr: addr, ok: true, bypassMarkApplied: bypassApplied}
 			} else {
@@ -461,13 +463,38 @@ func hasBypassMarkBit(mark int) bool {
 	return mark > 0 && (mark&defaultWANProbeMark) == defaultWANProbeMark
 }
 
+func newWANProbeResolver(
+	mark int,
+	bindIface string,
+	timeout time.Duration,
+	dialControlBuilder func(mark int, bindIface string, onMarkApplied func(int)) func(network, address string, c syscall.RawConn) error,
+) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(rctx context.Context, network, address string) (net.Conn, error) {
+			dnsBindIface := bindIface
+			if host, _, err := net.SplitHostPort(address); err == nil {
+				if nsIP, err := netip.ParseAddr(host); err == nil && nsIP.IsLoopback() {
+					// Binding SO_BINDTODEVICE to an external WAN interface cannot reach a loopback nameserver.
+					dnsBindIface = ""
+				}
+			}
+			dnsDialer := &net.Dialer{
+				Timeout: minDuration(timeout, 2*time.Second),
+				Control: dialControlBuilder(mark, dnsBindIface, nil),
+			}
+			return dnsDialer.DialContext(rctx, network, address)
+		},
+	}
+}
+
 func (p *WANProber) queryEchoSource(
 	ctx context.Context,
 	family string,
 	src wanEchoSource,
 	mark int,
 	bindIface string,
-	localBindIP netip.Addr,
+	localBindCandidates []netip.Addr,
 ) (netip.Addr, bool, string) {
 	parsedURL, err := url.Parse(src.URL)
 	if err != nil || !strings.EqualFold(parsedURL.Scheme, "https") || parsedURL.Hostname() == "" {
@@ -488,11 +515,6 @@ func (p *WANProber) queryEchoSource(
 		ipLookupNet = "ip6"
 	}
 
-	var localTCPAddr net.Addr
-	if localBindIP.IsValid() {
-		localTCPAddr = &net.TCPAddr{IP: net.IP(localBindIP.AsSlice())}
-	}
-
 	var (
 		markApplied atomic.Bool
 		appliedMark atomic.Int64
@@ -506,11 +528,35 @@ func (p *WANProber) queryEchoSource(
 		dialControlBuilder = p.opts.dialControlFactory
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   minDuration(sourceWait, 3*time.Second),
-		LocalAddr: localTCPAddr,
-		Control:   dialControlBuilder(mark, bindIface, onMarkApplied),
+	resolver := newWANProbeResolver(mark, bindIface, sourceWait, dialControlBuilder)
+	lookupFn := resolver.LookupNetIP
+	if p.opts.lookupNetIP != nil {
+		lookupFn = p.opts.lookupNetIP
 	}
+	dialFn := func(actx context.Context, d *net.Dialer, network, address string) (net.Conn, error) {
+		return d.DialContext(actx, network, address)
+	}
+	if p.opts.dialAttemptFunc != nil {
+		dialFn = p.opts.dialAttemptFunc
+	}
+
+	// Build LocalAddr candidate attempts: try verified stable global IPv6 sources first,
+	// then always fall back to an unbound LocalAddr (kernel default route + IPV6_PREFER_SRC_PUBLIC).
+	bindAttempts := make([]netip.Addr, 0, len(localBindCandidates)+1)
+	if family == "ipv6" && !p.opts.allowLoopbackDial {
+		seenLocal := make(map[netip.Addr]struct{}, len(localBindCandidates))
+		for _, cand := range localBindCandidates {
+			if !cand.IsValid() {
+				continue
+			}
+			if _, exists := seenLocal[cand]; exists {
+				continue
+			}
+			seenLocal[cand] = struct{}{}
+			bindAttempts = append(bindAttempts, cand)
+		}
+	}
+	bindAttempts = append(bindAttempts, netip.Addr{})
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -526,12 +572,11 @@ func (p *WANProber) queryEchoSource(
 		ResponseHeaderTimeout: sourceWait,
 		TLSClientConfig:       tlsCfg,
 		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-			markApplied.Store(false)
-			appliedMark.Store(0)
 			host, port, splitErr := net.SplitHostPort(addr)
 			if splitErr != nil {
 				return nil, splitErr
 			}
+			var targetIPs []netip.Addr
 			// If host is already an IP literal, validate it directly.
 			if literalIP, parseErr := netip.ParseAddr(host); parseErr == nil {
 				if family == "ipv4" && !literalIP.Is4() {
@@ -543,34 +588,90 @@ func (p *WANProber) queryEchoSource(
 				if !p.opts.allowLoopbackDial && !isStrictGlobalPublicIP(literalIP) {
 					return nil, errors.New("echo target resolved to non-global address")
 				}
-				return dialer.DialContext(dctx, tcpNet, net.JoinHostPort(literalIP.String(), port))
+				targetIPs = []netip.Addr{literalIP}
+			} else {
+				ips, lookupErr := lookupFn(dctx, ipLookupNet, host)
+				if lookupErr != nil || len(ips) == 0 {
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					return nil, errors.New("no DNS records for echo target")
+				}
+				seenTarget := make(map[netip.Addr]struct{}, len(ips))
+				for _, candidate := range ips {
+					if family == "ipv4" && !candidate.Is4() {
+						continue
+					}
+					if family == "ipv6" && (!candidate.Is6() || candidate.Is4In6()) {
+						continue
+					}
+					if !p.opts.allowLoopbackDial && !isStrictGlobalPublicIP(candidate) {
+						continue
+					}
+					if _, exists := seenTarget[candidate]; exists {
+						continue
+					}
+					seenTarget[candidate] = struct{}{}
+					targetIPs = append(targetIPs, candidate)
+				}
+				if len(targetIPs) == 0 {
+					return nil, errors.New("echo target resolved only to non-global addresses")
+				}
 			}
 
-			ips, lookupErr := net.DefaultResolver.LookupNetIP(dctx, ipLookupNet, host)
-			if lookupErr != nil || len(ips) == 0 {
-				if lookupErr != nil {
-					return nil, lookupErr
+			totalAttempts := len(bindAttempts) * len(targetIPs)
+			attemptIdx := 0
+			var lastErr error
+			for _, localIP := range bindAttempts {
+				var localTCPAddr net.Addr
+				if localIP.IsValid() {
+					localTCPAddr = &net.TCPAddr{IP: net.IP(localIP.AsSlice())}
 				}
-				return nil, errors.New("no DNS records for echo target")
+				for _, targetIP := range targetIPs {
+					if err := dctx.Err(); err != nil {
+						if lastErr != nil {
+							return nil, lastErr
+						}
+						return nil, err
+					}
+					markApplied.Store(false)
+					appliedMark.Store(0)
+
+					remainingAttempts := totalAttempts - attemptIdx
+					attemptIdx++
+
+					attemptTimeout := minDuration(sourceWait, 3*time.Second)
+					if remainingAttempts > 1 {
+						if deadline, ok := dctx.Deadline(); ok {
+							rem := time.Until(deadline)
+							if rem > 0 {
+								slice := rem / time.Duration(remainingAttempts)
+								if slice < 300*time.Millisecond {
+									slice = minDuration(rem, 300*time.Millisecond)
+								}
+								attemptTimeout = minDuration(attemptTimeout, slice)
+							}
+						}
+					}
+
+					attemptDialer := &net.Dialer{
+						Timeout:   attemptTimeout,
+						LocalAddr: localTCPAddr,
+						Control:   dialControlBuilder(mark, bindIface, onMarkApplied),
+					}
+					attemptCtx, attemptCancel := context.WithTimeout(dctx, attemptTimeout)
+					conn, dialErr := dialFn(attemptCtx, attemptDialer, tcpNet, net.JoinHostPort(targetIP.String(), port))
+					attemptCancel()
+					if dialErr == nil {
+						return conn, nil
+					}
+					lastErr = dialErr
+				}
 			}
-			var chosen netip.Addr
-			for _, candidate := range ips {
-				if family == "ipv4" && !candidate.Is4() {
-					continue
-				}
-				if family == "ipv6" && (!candidate.Is6() || candidate.Is4In6()) {
-					continue
-				}
-				if !p.opts.allowLoopbackDial && !isStrictGlobalPublicIP(candidate) {
-					continue
-				}
-				chosen = candidate
-				break
+			if lastErr != nil {
+				return nil, lastErr
 			}
-			if !chosen.IsValid() {
-				return nil, errors.New("echo target resolved only to non-global addresses")
-			}
-			return dialer.DialContext(dctx, tcpNet, net.JoinHostPort(chosen.String(), port))
+			return nil, errors.New("all echo dial attempts failed")
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -758,21 +859,21 @@ var (
 	cgnatV4Prefix       = netip.MustParsePrefix("100.64.0.0/10")
 	globalUnicastV6Root = netip.MustParsePrefix("2000::/3")
 	excludedV6Prefixes  = mustParsePrefixes([]string{
-		"::/128",           // Unspecified
-		"::1/128",          // Loopback
-		"::ffff:0:0/96",    // IPv4-mapped
-		"64:ff9b::/96",     // NAT64 well-known
-		"64:ff9b:1::/48",   // NAT64 local-use
-		"100::/64",         // Discard
-		"2001::/32",        // Teredo
-		"2001:2::/48",      // Benchmarking
-		"2001:10::/28",     // ORCHID
-		"2001:20::/28",     // ORCHIDv2
-		"2001:db8::/32",    // Documentation RFC 3849
-		"2002::/16",        // 6to4
-		"fc00::/7",         // ULA private
-		"fe80::/10",        // Link-local
-		"ff00::/8",         // Multicast
+		"::/128",            // Unspecified
+		"::1/128",           // Loopback
+		"::ffff:0:0/96",     // IPv4-mapped
+		"64:ff9b::/96",      // NAT64 well-known
+		"64:ff9b:1::/48",    // NAT64 local-use
+		"100::/64",          // Discard
+		"2001::/32",         // Teredo
+		"2001:2::/48",       // Benchmarking
+		"2001:10::/28",      // ORCHID
+		"2001:20::/28",      // ORCHIDv2
+		"2001:db8::/32",     // Documentation RFC 3849
+		"2002::/16",         // 6to4
+		"fc00::/7",          // ULA private
+		"fe80::/10",         // Link-local
+		"ff00::/8",          // Multicast
 		"fd00:ec2::254/128", // Cloud metadata
 	})
 )
@@ -941,14 +1042,29 @@ func parseLinuxProcIfInet6(raw string) map[string]ipv6AddrFlags {
 	return res
 }
 
+func isDockerBridgeIfaceName(lower string) bool {
+	if !strings.HasPrefix(lower, "br-") || len(lower) != 15 {
+		return false
+	}
+	for i := 3; i < len(lower); i++ {
+		c := lower[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isVirtualOrTunnelIfaceName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" || lower == "lo" {
 		return true
 	}
+	if isDockerBridgeIfaceName(lower) {
+		return true
+	}
 	for _, pfx := range []string{
 		"docker",
-		"br-",
 		"veth",
 		"tun",
 		"tap",
@@ -1040,7 +1156,10 @@ func matchLocalInterfaceAddr(
 	return "", false, tempOrDeprecatedMatch, unknownFlagsMatch
 }
 
-func pickStableGlobalIPv6Source(addrs []localInterfaceAddr, bindIface string) netip.Addr {
+func pickStableGlobalIPv6Candidates(addrs []localInterfaceAddr, bindIface string) []netip.Addr {
+	const maxCandidates = 4
+	var out []netip.Addr
+	seen := make(map[netip.Addr]struct{}, maxCandidates)
 	for _, item := range addrs {
 		if !item.IsUp {
 			continue
@@ -1057,11 +1176,27 @@ func pickStableGlobalIPv6Source(addrs []localInterfaceAddr, bindIface string) ne
 		if !item.FlagsKnown || item.Temporary || item.Deprecated || item.Tentative || item.DADFailed {
 			continue
 		}
-		if isStrictGlobalPublicIP(item.Addr) {
-			return item.Addr
+		if !isStrictGlobalPublicIP(item.Addr) {
+			continue
+		}
+		if _, exists := seen[item.Addr]; exists {
+			continue
+		}
+		seen[item.Addr] = struct{}{}
+		out = append(out, item.Addr)
+		if len(out) >= maxCandidates {
+			break
 		}
 	}
-	return netip.Addr{}
+	return out
+}
+
+func pickStableGlobalIPv6Source(addrs []localInterfaceAddr, bindIface string) netip.Addr {
+	candidates := pickStableGlobalIPv6Candidates(addrs, bindIface)
+	if len(candidates) == 0 {
+		return netip.Addr{}
+	}
+	return candidates[0]
 }
 
 func minDuration(a, b time.Duration) time.Duration {

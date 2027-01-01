@@ -538,8 +538,18 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	}
 
 	// Steps 2–3: verify a recoverable snapshot before replacing any active bytes.
+	skipAutoRestartOnExit := false
 	s.setManagedPause(true)
-	defer s.setManagedPause(false)
+	defer func() {
+		if skipAutoRestartOnExit {
+			s.mu.Lock()
+			s.managedPause = false
+			s.cancelRestartLocked()
+			s.mu.Unlock()
+			return
+		}
+		s.setManagedPause(false)
+	}()
 	hadConfigFile := fileExists(s.cfg.ConfigPath)
 	backup, err := s.backupActive(ctx)
 	if err != nil || ctx.Err() != nil {
@@ -617,8 +627,12 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	if probeErr != nil && len(persistedRevoked) > 0 {
 		s.enforceRevocationsOnRunningProcess(opCtx, persistedRevoked, verifyTimeout)
 	}
+	candidateStarted := false
 	if probeErr == nil {
 		probeErr = s.restartAndProbe(opCtx, s.cfg.ConfigPath, verifyTimeout)
+		if probeErr == nil {
+			candidateStarted = true
+		}
 	}
 	if probeErr == nil {
 		probeErr = writeGenerationMeta(s.cfg.GenerationMetaPath(), candBytes, generation, appliedAt)
@@ -650,6 +664,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	// Step 6: Automatic dual rollback (certificate + LKG config) on runtime crash, probe failure, or commit error.
 	s.logs.Append("agent", "error", fmt.Sprintf("candidate config failed readiness probe (%v); initiating automatic rollback to LKG", probeErr))
 	rolledBack := false
+	restoredRunning := false
 	rollbackNote := ""
 	errCode := "RA_GATEWAY_APPLY_FAILED"
 
@@ -673,8 +688,11 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			s.mu.Unlock()
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
-					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil {
+					restoredRunning = true
+					if certRollbackOK && certSnap != nil && s.certManager != nil {
+						_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+					}
 				}
 			}
 		} else if hits := findRevokedUsersInRaw(backup.raw, revoked, req.RevokedUsers); len(hits) > 0 {
@@ -687,14 +705,18 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			// Safe degradation: strip ra-* inbounds from backup so base gateway can recover without revoked user.
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
-					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil {
+					restoredRunning = true
+					if certRollbackOK && certSnap != nil && s.certManager != nil {
+						_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+					}
 				}
 			}
 		} else if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout, false); err != nil {
 			rollbackNote += fmt.Sprintf("; LKG recovery failed: %v", err)
 			s.logs.Append("agent", "error", rollbackNote)
 		} else {
+			restoredRunning = true
 			certFinalized := true
 			if certSnap != nil && s.certManager != nil {
 				if certRollbackOK {
@@ -718,6 +740,24 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	} else {
 		rollbackNote += "; no LKG backup existed"
 		s.logs.Append("agent", "error", rollbackNote)
+	}
+
+	// Never leave an uncommitted candidate sing-box process running when commit failed and rollback did not restore a verified state.
+	if candidateStarted && !restoredRunning {
+		s.stopCurrent(s.cfg.StopGraceTimeout)
+		skipAutoRestartOnExit = true
+		s.mu.Lock()
+		s.activeGeneration = s.committedGeneration
+		s.appliedAt = s.committedAppliedAt
+		s.activeSHA256 = s.committedSHA256
+		s.raListeners = append([]ManagedInboundSummary(nil), s.committedListeners...)
+		s.allListeners = append([]ManagedInboundSummary(nil), s.committedAllListeners...)
+		if s.raErrorCode == "" {
+			s.raErrorCode = errCode
+		}
+		s.mu.Unlock()
+		rollbackNote += "; stopped uncommitted sing-box process"
+		s.logs.Append("agent", "error", "stopped uncommitted sing-box process after commit failure without rollback")
 	}
 
 	errText := s.logs.Redact(fmt.Sprintf("new config failed runtime verification: %v%s", probeErr, rollbackNote))
@@ -775,7 +815,11 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 
-	if err := s.restartAndProbe(ctx, target, verifyTimeout); err != nil {
+	// Decouple restart/probe from caller HTTP/UDS ctx so client disconnect never kills a healthy new sing-box child.
+	opCtx, opCancel := context.WithTimeout(s.lifecycle, verifyTimeout+s.cfg.StopGraceTimeout+5*time.Second)
+	defer opCancel()
+
+	if err := s.restartAndProbe(opCtx, target, verifyTimeout); err != nil {
 		msg := s.logs.Redact(fmt.Sprintf("reload failed: %v", err))
 		return ApplyResponse{
 			OK:           false,
@@ -1117,10 +1161,15 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 		interval = defaultProbeInterval
 	}
 	stability := s.cfg.StabilityWindow
+	dataplaneMissing := false
+	reconcileAttempted := false
 
 	for {
 		select {
 		case <-ctx.Done():
+			if dataplaneMissing && errors.Is(ctx.Err(), context.DeadlineExceeded) && s.lifecycle.Err() == nil {
+				return fmt.Errorf("required dataplane rule or route missing: %w", ctx.Err())
+			}
 			return ctx.Err()
 		case <-doneCh:
 			return errors.New("sing-box process exited prematurely during startup verification")
@@ -1129,16 +1178,29 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 
 		clashReady := s.ProbeClashAPI(ctx)
 		if clashReady && time.Since(startedAt) >= stability && ctx.Err() == nil {
-			if !dataplaneReady(ctx, s.cfg) {
-				return errors.New("required dataplane rule or route missing")
+			dpReady := s.checkDataplaneReady(ctx)
+			if !dpReady {
+				dataplaneMissing = true
+				if !reconcileAttempted && s.dataplane != nil && s.dataplane.Available() && s.cfg.NetworkMode != "" && s.cfg.NetworkMode != "none" {
+					reconcileAttempted = true
+					reconcileCtx, reconcileCancel := context.WithTimeout(ctx, dataplaneWatchReconcileTimeout)
+					reconcileErr := s.dataplane.Run(reconcileCtx, "reconcile")
+					reconcileCancel()
+					if reconcileErr != nil && s.logs != nil {
+						s.logs.Append("agent", "warn", fmt.Sprintf("dataplane reconcile during restart probe failed: %v", reconcileErr))
+					}
+					dpReady = s.checkDataplaneReady(ctx)
+				}
 			}
-			// Final liveness double-check after stability window.
-			select {
-			case <-doneCh:
-				return errors.New("sing-box process exited during stability window")
-			default:
-				verified = true
-				return nil
+			if dpReady {
+				// Final liveness double-check after stability window.
+				select {
+				case <-doneCh:
+					return errors.New("sing-box process exited during stability window")
+				default:
+					verified = true
+					return nil
+				}
 			}
 		}
 
@@ -1146,6 +1208,9 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if dataplaneMissing && errors.Is(ctx.Err(), context.DeadlineExceeded) && s.lifecycle.Err() == nil {
+				return fmt.Errorf("required dataplane rule or route missing: %w", ctx.Err())
+			}
 			return ctx.Err()
 		case <-doneCh:
 			timer.Stop()
@@ -1346,9 +1411,11 @@ func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration,
 		return err
 	}
 	if err := writeGenerationMetaWithCert(s.cfg.GenerationMetaPath(), snap.raw, snap.generation, snap.appliedAt, snap.certGeneration, snap.watchConfig); err != nil {
+		s.stopCurrent(s.cfg.StopGraceTimeout)
 		return fmt.Errorf("restore generation metadata: %w", err)
 	}
 	if err := writeFallbackSpec(s.cfg.FallbackSpecPath(), snap.fallbackSpec); err != nil {
+		s.stopCurrent(s.cfg.StopGraceTimeout)
 		return fmt.Errorf("restore fallback spec: %w", err)
 	}
 	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)

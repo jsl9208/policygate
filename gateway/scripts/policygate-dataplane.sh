@@ -390,11 +390,13 @@ clear_rules() {
   if [ "$MODE" = "pbr_return" ]; then
     delete_optional nft delete table inet policygate_pbr
     clear_ip_rule -4 "$PBR_PREF" "$PBR_MARK" "$PBR_TABLE"
-    if ! resolve_transit_iface; then
-      cleanup_failed=1
-    elif [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
+    if resolve_transit_iface 2>/dev/null && [ -n "$PBR_GW" ] && [ -n "$TRANSIT_IFACE" ]; then
       delete_optional ip -4 route del default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
     fi
+    if [ -n "$PBR_GW" ]; then
+      delete_optional ip -4 route del default via "$PBR_GW" table "$PBR_TABLE"
+    fi
+    delete_optional ip -4 route flush table "$PBR_TABLE"
   fi
 }
 
@@ -864,6 +866,10 @@ ensure_ip_rule() {
   replace_ip_rule "$family" "$pref" "$mark" "$table"
 }
 
+nft_contains_literal() {
+  printf '%s\n' "$1" | grep -Fq -- "$2"
+}
+
 reconcile_dataplane() {
   if [ "$MODE" = "none" ]; then
     return 0
@@ -872,7 +878,13 @@ reconcile_dataplane() {
   validate_inputs
   case "$MODE:$ENGINE" in
     pbr_return:tproxy)
-      if nft list table inet policygate_pbr >/dev/null 2>&1 && nft list table inet policygate_tproxy >/dev/null 2>&1; then
+      pbr_rules="$(nft list table inet policygate_pbr 2>/dev/null || true)"
+      tproxy_rules="$(nft list table inet policygate_tproxy 2>/dev/null || true)"
+      if [ -n "$pbr_rules" ] && [ -n "$tproxy_rules" ] \
+        && nft_contains_literal "$pbr_rules" "iifname \"${TRANSIT_IFACE}\"" \
+        && nft_contains_literal "$pbr_rules" "iifname != \"${TRANSIT_IFACE}\"" \
+        && nft_contains_literal "$pbr_rules" "oifname \"${LAN_IFACE}\"" \
+        && nft_contains_literal "$tproxy_rules" "iifname != \"${TRANSIT_IFACE}\""; then
         if ! route_present -4 "$PBR_TABLE" "default via ${PBR_GW} dev ${TRANSIT_IFACE}"; then
           ip -4 route replace default via "$PBR_GW" dev "$TRANSIT_IFACE" table "$PBR_TABLE"
         fi
@@ -895,7 +907,8 @@ reconcile_dataplane() {
       apply_ra_acl
       ;;
     side_router:tproxy)
-      if nft list table inet policygate_tproxy >/dev/null 2>&1; then
+      tproxy_rules="$(nft list table inet policygate_tproxy 2>/dev/null || true)"
+      if [ -n "$tproxy_rules" ] && nft_contains_literal "$tproxy_rules" "iifname != \"${LAN_IFACE}\""; then
         if ! route_present -4 "$TPROXY_TABLE" "local default dev lo"; then
           ip -4 route replace local default dev lo table "$TPROXY_TABLE"
         fi
@@ -914,7 +927,8 @@ reconcile_dataplane() {
       apply_ra_acl
       ;;
     side_router:tun)
-      if nft list table inet policygate_tun >/dev/null 2>&1; then
+      tun_rules="$(nft list table inet policygate_tun 2>/dev/null || true)"
+      if [ -n "$tun_rules" ] && nft_contains_literal "$tun_rules" "iifname != \"${LAN_IFACE}\""; then
         ensure_ip_rule -4 "$TUN_PREF" "$TUN_MARK" "$TUN_TABLE"
         if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
           if ! route_present -4 "$TUN_TABLE" "default dev ${TUN_IFACE}"; then

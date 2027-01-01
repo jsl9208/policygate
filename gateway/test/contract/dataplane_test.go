@@ -504,6 +504,17 @@ ip() {
       return 1 ;;
     "link show tun0")
       [ "${HAS_TUN_LINK:-1}" = "1" ] && return 0 || return 1 ;;
+    "-4 route get 192.0.2.1")
+      if [ "${FAIL_TRANSIT_RESOLVE:-0}" = "1" ]; then
+        echo "RTNETLINK answers: Network is unreachable" >&2
+        return 2
+      fi
+      echo "192.0.2.1 dev ${RESOLVED_TRANSIT:-transit0} src 192.0.2.2 uid 0"
+      return 0 ;;
+    "-4 -o addr show")
+      echo "2: ${RESOLVED_LAN:-lan0} inet 198.51.100.2/24 scope global ${RESOLVED_LAN:-lan0}"
+      echo "3: ${RESOLVED_TRANSIT:-transit0} inet 192.0.2.2/24 scope global ${RESOLVED_TRANSIT:-transit0}"
+      return 0 ;;
     *)
       echo "IP:$*" >&3
       return 0 ;;
@@ -512,11 +523,41 @@ ip() {
 nft() {
   case "$*" in
     "list table inet policygate_pbr")
-      [ "${HAS_PBR_TABLE:-1}" = "1" ] && return 0 || return 1 ;;
+      [ "${HAS_PBR_TABLE:-1}" = "1" ] || return 1
+      if [ -n "${PBR_TABLE_RULES:-}" ]; then
+        printf '%s\n' "$PBR_TABLE_RULES"
+      else
+        cat <<'EOF'
+table inet policygate_pbr {
+    chain prerouting {
+        iifname "transit0" ct direction original ct mark set ct mark | 0x00001000 counter
+        iifname != "transit0" ct direction reply ct mark & 0x00001000 == 0x00001000 meta mark set meta mark | 0x00001000 counter
+    }
+    chain postrouting {
+        oifname "lan0" ct direction original ct mark & 0x00001000 == 0x00001000 counter masquerade
+    }
+}
+EOF
+      fi
+      return 0 ;;
     "list table inet policygate_tproxy")
-      [ "${HAS_TPROXY_TABLE:-1}" = "1" ] && return 0 || return 1 ;;
+      [ "${HAS_TPROXY_TABLE:-1}" = "1" ] || return 1
+      if [ -n "${TPROXY_TABLE_RULES:-}" ]; then
+        printf '%s\n' "$TPROXY_TABLE_RULES"
+      elif [ "$MODE" = "pbr_return" ]; then
+        printf 'table inet policygate_tproxy {\n    chain prerouting {\n        iifname != "transit0" return\n    }\n}\n'
+      else
+        printf 'table inet policygate_tproxy {\n    chain prerouting {\n        iifname != "lan0" return\n    }\n}\n'
+      fi
+      return 0 ;;
     "list table inet policygate_tun")
-      [ "${HAS_TUN_TABLE:-1}" = "1" ] && return 0 || return 1 ;;
+      [ "${HAS_TUN_TABLE:-1}" = "1" ] || return 1
+      if [ -n "${TUN_TABLE_RULES:-}" ]; then
+        printf '%s\n' "$TUN_TABLE_RULES"
+      else
+        printf 'table inet policygate_tun {\n    chain prerouting {\n        iifname != "lan0" return\n    }\n}\n'
+      fi
+      return 0 ;;
     "-a list chain "*" filter DOCKER-USER") return 1 ;;
     "-f -")
       echo "NFT_APPLY_BEGIN" >&3
@@ -668,6 +709,55 @@ nft() {
 		}
 		if !strings.Contains(out, "SYSCTL") || !strings.Contains(out, "table inet policygate_tun") {
 			t.Fatalf("expected full fallback apply when tun table missing:\n%s", out)
+		}
+	})
+
+	t.Run("pbr_return auto transit iface rename forces full nft rebuild", func(t *testing.T) {
+		// Existing tables still reference stale transit0, while auto resolution now returns eth2.
+		out, err := runDataplaneWithStubs(t, "reconcile", stubs,
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+			"GATEWAY_TRANSIT_IFACE=auto",
+			"GATEWAY_LAN_IFACE=auto",
+			"RESOLVED_TRANSIT=eth2",
+			"RESOLVED_LAN=lan0",
+			"HAS_PBR_TABLE=1",
+			"HAS_TPROXY_TABLE=1",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"SYSCTL",
+			"NFT_APPLY_BEGIN",
+			`iifname "eth2" ct direction original`,
+			`iifname != "eth2" return`,
+			"IP:-4 route replace default via 192.0.2.1 dev eth2 table 90",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected full rebuild with new transit iface eth2 (%q missing):\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("pbr_return clear flushes table 90 even when auto transit interface is down", func(t *testing.T) {
+		out, err := runDataplaneWithStubs(t, "clear", stubs,
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+			"GATEWAY_TRANSIT_IFACE=auto",
+			"FAIL_TRANSIT_RESOLVE=1",
+		)
+		if err != nil {
+			t.Fatalf("clear must succeed and flush table 90 even when transit iface is down: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"NFT:delete table inet policygate_pbr",
+			"IP:-4 route del default via 192.0.2.1 table 90",
+			"IP:-4 route flush table 90",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q during down-iface clear:\n%s", want, out)
+			}
 		}
 	})
 

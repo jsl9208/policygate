@@ -337,14 +337,19 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commi
 	}
 
 	cmd := exec.Command(s.cfg.SingBoxBin, "run", "-c", cfgPath)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("stderr pipe: %w", err)
-	}
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	pipesHandedOff := false
+	defer func() {
+		if !pipesHandedOff {
+			_ = stdoutW.Close()
+			_ = stdoutR.Close()
+			_ = stderrW.Close()
+			_ = stderrR.Close()
+		}
+	}()
 
 	s.mu.Lock()
 	if s.stopped || s.running {
@@ -358,6 +363,7 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commi
 		s.mu.Unlock()
 		return fmt.Errorf("start sing-box: %w", err)
 	}
+	pipesHandedOff = true
 
 	doneCh := make(chan struct{})
 	pid := cmd.Process.Pid
@@ -377,9 +383,19 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commi
 
 	s.logs.Append("agent", "info", fmt.Sprintf("started sing-box (pid=%d, config=%s)", pid, cfgPath))
 
-	go s.streamOutput(stdout, "singbox", "info")
-	go s.streamOutput(stderr, "singbox", "warn")
-	go s.watchChild(cmd, doneCh, pid, generation)
+	var streamWg sync.WaitGroup
+	streamWg.Add(2)
+	go func() {
+		defer streamWg.Done()
+		defer stdoutR.Close()
+		s.streamOutput(stdoutR, "singbox", "info")
+	}()
+	go func() {
+		defer streamWg.Done()
+		defer stderrR.Close()
+		s.streamOutput(stderrR, "singbox", "warn")
+	}()
+	go s.watchChild(cmd, doneCh, pid, generation, stdoutW, stderrW, &streamWg)
 	if s.cfg.ProxyEngine == "tun" && s.cfg.NetworkMode == "side_router" {
 		if err := s.ensureTunRoute(ctx, doneCh); err != nil {
 			s.stopCurrent(s.cfg.StopGraceTimeout)
@@ -389,16 +405,60 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commi
 	return nil
 }
 
+const maxSingBoxLogLineBytes = 512 * 1024
+
 func (s *Supervisor) streamOutput(r io.Reader, source, defaultLevel string) {
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 512*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	reader := bufio.NewReaderSize(r, 64*1024)
+	var lineBuf []byte
+	truncated := false
+	flushLine := func() {
+		if len(lineBuf) == 0 && !truncated {
+			return
+		}
+		line := strings.TrimSpace(string(lineBuf))
+		if truncated {
+			if line != "" {
+				line += " [truncated]"
+			} else {
+				line = "[truncated]"
+			}
+		}
+		if line != "" {
+			s.logs.Append(source, normalizeLogLevel("", line), line)
+		}
+		lineBuf = lineBuf[:0]
+		truncated = false
+	}
+
+	for {
+		fragment, isPrefix, err := reader.ReadLine()
+		if len(fragment) > 0 && !truncated {
+			remaining := maxSingBoxLogLineBytes - len(lineBuf)
+			if remaining > 0 {
+				if len(fragment) <= remaining {
+					lineBuf = append(lineBuf, fragment...)
+				} else {
+					lineBuf = append(lineBuf, fragment[:remaining]...)
+					truncated = true
+				}
+			} else {
+				truncated = true
+			}
+		} else if len(fragment) > 0 {
+			truncated = true
+		}
+
+		if isPrefix {
+			if err != nil {
+				flushLine()
+				return
+			}
 			continue
 		}
-		s.logs.Append(source, normalizeLogLevel("", line), line)
+		flushLine()
+		if err != nil {
+			return
+		}
 	}
 }
 
@@ -424,7 +484,7 @@ func (s *Supervisor) ensureTunRoute(ctx context.Context, done <-chan struct{}) e
 	if err := s.dataplane.Run(ctx, "tun-route"); err != nil {
 		return err
 	}
-	if !dataplaneReady(ctx, s.cfg) {
+	if !s.checkDataplaneReady(ctx) {
 		return fmt.Errorf("TUN rule or default route via %s missing in table %s", s.cfg.TunIface, tunPolicy(s.cfg).table)
 	}
 	select {
@@ -435,8 +495,17 @@ func (s *Supervisor) ensureTunRoute(ctx context.Context, done <-chan struct{}) e
 	}
 }
 
-func (s *Supervisor) watchChild(cmd *exec.Cmd, doneCh chan struct{}, pid int, generation uint64) {
+func (s *Supervisor) watchChild(cmd *exec.Cmd, doneCh chan struct{}, pid int, generation uint64, stdoutW, stderrW *io.PipeWriter, streamWg *sync.WaitGroup) {
 	waitErr := cmd.Wait()
+	if stdoutW != nil {
+		_ = stdoutW.Close()
+	}
+	if stderrW != nil {
+		_ = stderrW.Close()
+	}
+	if streamWg != nil {
+		streamWg.Wait()
+	}
 	s.mu.Lock()
 	if s.generation == generation && s.cmd == cmd {
 		s.running = false
@@ -651,7 +720,7 @@ func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	s.mu.Unlock()
 
 	clashReady := running && s.ProbeClashAPI(ctx)
-	routeReady := running && dataplaneReady(ctx, s.cfg)
+	routeReady := running && s.checkDataplaneReady(ctx)
 	status := "degraded"
 	s.mu.Lock()
 	running = running && s.running && generation == s.generation && !s.stopped
