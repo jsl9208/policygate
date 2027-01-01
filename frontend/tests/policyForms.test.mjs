@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   applyAutoRegionType,
   applyRegionPatch,
@@ -10,6 +11,8 @@ import {
   compileError,
   draftWarning,
   evaluateDnsEnhancementsCardState,
+  evaluateEvalFallbackWarning,
+  formatEvalFallbackDefaultOption,
   needsEvaluationRepair,
   normalizeAutoRegionType,
   normalizeRegionType,
@@ -230,4 +233,39 @@ test("auto region type normalizes smart/urltest and omits default urltest on sav
   const backToDefault = applyAutoRegionType(withSmart, "urltest");
   assert.equal("auto_type" in backToDefault, false);
   assert.deepEqual(backToDefault, regions);
+});
+
+test("evaluate_cn_fallback default option and self-fallback warning avoid hardcoded public assumption", () => {
+  assert.equal(formatEvalFallbackDefaultOption("foreign"), "默认沿用 dns.final (foreign)");
+  assert.equal(formatEvalFallbackDefaultOption("  "), "自动推导（建议显式指定）");
+  assert.equal(formatEvalFallbackDefaultOption(undefined), "自动推导（建议显式指定）");
+  assert.equal(formatEvalFallbackDefaultOption(undefined).includes("public"), false);
+
+  // Disabled evaluation produces no warning.
+  assert.equal(evaluateEvalFallbackWarning(false, "local", "local", "local").kind, null);
+
+  // Explicit fallback_server == server warns immediately.
+  const sameExplicit = evaluateEvalFallbackWarning(true, "local", "local", "foreign");
+  assert.equal(sameExplicit.kind, "same_server");
+  assert.match(sameExplicit.message, /不能与国内评估服务器相同/);
+
+  // Omitted fallback_server with dns.final == server warns immediately.
+  const sameFinal = evaluateEvalFallbackWarning(true, "local", "", "local");
+  assert.equal(sameFinal.kind, "same_server");
+  assert.match(sameFinal.message, /dns\.final 与国内评估服务器相同/);
+
+  // Double omission (no fallback_server and no dns.final) warns gently.
+  const implicitFinal = evaluateEvalFallbackWarning(true, "local", "", "");
+  assert.equal(implicitFinal.kind, "implicit_final");
+  assert.match(implicitFinal.message, /自动推导/);
+
+  // Distinct fallback_server or distinct dns.final produces no warning.
+  assert.equal(evaluateEvalFallbackWarning(true, "local", "foreign", "").kind, null);
+  assert.equal(evaluateEvalFallbackWarning(true, "local", "", "foreign").kind, null);
+
+  // Contract check: DnsSingboxEnhancementsCard must not hardcode "public" fallback copy.
+  const cardSource = readFileSync(new URL("../src/components/DnsSingboxEnhancementsCard.tsx", import.meta.url), "utf8");
+  assert.equal(cardSource.includes('dns.final || "public"'), false);
+  assert.equal(cardSource.includes("formatEvalFallbackDefaultOption"), true);
+  assert.equal(cardSource.includes("evaluateEvalFallbackWarning"), true);
 });

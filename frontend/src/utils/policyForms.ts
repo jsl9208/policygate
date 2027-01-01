@@ -37,6 +37,52 @@ export function needsEvaluationRepair(dns: PolicyDnsConfig, enabled: boolean, se
   return Boolean(enabled && dns.evaluate_cn_fallback?.server && server !== dns.evaluate_cn_fallback.server);
 }
 
+export function formatEvalFallbackDefaultOption(dnsFinal?: string): string {
+  const configured = text(dnsFinal);
+  if (configured) {
+    return `默认沿用 dns.final (${configured})`;
+  }
+  return "自动推导（建议显式指定）";
+}
+
+export interface EvalFallbackWarning {
+  kind: "same_server" | "implicit_final" | null;
+  message: string;
+}
+
+export function evaluateEvalFallbackWarning(
+  evalEnabled: boolean,
+  evalServer: string,
+  evalFallbackServer: string,
+  dnsFinal?: string
+): EvalFallbackWarning {
+  const server = text(evalServer);
+  if (!evalEnabled || !server) {
+    return { kind: null, message: "" };
+  }
+  const fallback = text(evalFallbackServer);
+  const configuredFinal = text(dnsFinal);
+  if (fallback && fallback === server) {
+    return {
+      kind: "same_server",
+      message: `回退服务器不能与国内评估服务器相同（${server}），否则非国内域名评估失败后仍将回退至同一服务器导致 DNS 泄露，请选择其他海外上游。`,
+    };
+  }
+  if (!fallback && configuredFinal && configuredFinal === server) {
+    return {
+      kind: "same_server",
+      message: `未指定回退服务器且 dns.final 与国内评估服务器相同（${server}），非国内域名将无法回退至海外上游，请显式指定不同的回退服务器。`,
+    };
+  }
+  if (!fallback && !configuredFinal) {
+    return {
+      kind: "implicit_final",
+      message: "当前未配置 dns.final 且未指定回退服务器，回退目标将由系统自动推导，建议显式指定海外回退服务器以防 DNS 泄露。",
+    };
+  }
+  return { kind: null, message: "" };
+}
+
 export interface DnsEnhancementsCardStateInput {
   loadingCaps: boolean;
   evalSupported: boolean;
