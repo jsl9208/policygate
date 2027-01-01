@@ -500,6 +500,38 @@ func (s *Service) reorder(b M) *api.Failure {
 	return nil
 }
 
+func providerUsesAPIKey(provider string) bool {
+	return provider != dstatusProvider
+}
+
+func providerUsesAPIHash(provider string) bool {
+	return provider == "solusvm" || provider == cdtProvider
+}
+
+func providerUsesHost(provider string) bool {
+	return provider == "solusvm" || provider == nezhaProvider || provider == dstatusProvider
+}
+
+func providerUsesVEID(provider string) bool {
+	return provider == "kiwivm" || provider == nezhaProvider || provider == dstatusProvider
+}
+
+func scrubProviderCredentials(m M) {
+	p := api.S(m, "provider")
+	if !providerUsesAPIKey(p) {
+		m["api_key"] = ""
+	}
+	if !providerUsesAPIHash(p) {
+		m["api_hash"] = ""
+	}
+	if !providerUsesHost(p) {
+		m["api_host"] = ""
+	}
+	if !providerUsesVEID(p) {
+		m["veid"] = ""
+	}
+}
+
 func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove bool) (M, *api.Failure) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -566,8 +598,17 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	// KiwiVM always uses its fixed endpoint, regardless of a stale api_host.
 	changed := old != nil && (oldProvider != newProvider ||
 		(newProvider == "solusvm" || newProvider == nezhaProvider || newProvider == dstatusProvider) && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
+	if old != nil && oldProvider != newProvider {
+		if !providerUsesHost(newProvider) {
+			m["api_host"] = ""
+		}
+		if !providerUsesVEID(newProvider) {
+			m["veid"] = ""
+		}
+	}
 	for _, k := range []string{"api_key", "api_hash"} {
-		if newProvider == dstatusProvider {
+		used := (k == "api_key" && providerUsesAPIKey(newProvider)) || (k == "api_hash" && providerUsesAPIHash(newProvider))
+		if !used {
 			m[k] = ""
 			continue
 		}
@@ -575,12 +616,13 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 			m[k] = value
 		} else if changed {
 			// Nezha tokens are optional: drop the old one instead of forwarding it.
-			if newProvider != nezhaProvider && (k == "api_key" || newProvider != "kiwivm") {
+			if newProvider != nezhaProvider {
 				return api.Bad("更换提供商或 API Host 需显式输入密钥")
 			}
 			m[k] = ""
 		}
 	}
+	scrubProviderCredentials(m)
 	if newProvider == cdtProvider {
 		for _, k := range []string{"cdt_scope", "quota_gb", "fuse_enabled", "fuse_region", "fuse_instance_id", "fuse_threshold_pct"} {
 			if b[k] != nil {

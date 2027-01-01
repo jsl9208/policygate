@@ -99,3 +99,156 @@ func TestGuardRefreshesBeforeOffload(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderSwitchScrubsStaleCredentials(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := []M{
+		{
+			"id":                 "solus-1",
+			"name":               "Solus Box",
+			"provider":           "solusvm",
+			"api_host":           "solus.example.test",
+			"api_key":            "solus-secret-key",
+			"api_hash":           "solus-secret-hash",
+			"warn_threshold_pct": 80.0,
+			"enabled":            true,
+		},
+		{
+			"id":                 "kiwi-1",
+			"name":               "Kiwi Box",
+			"provider":           "kiwivm",
+			"veid":               "123456",
+			"api_key":            "kiwi-secret-key",
+			"api_hash":           "legacy-orphan-hash",
+			"warn_threshold_pct": 80.0,
+			"enabled":            true,
+		},
+	}
+	if err := store.WriteJSON(filepath.Join(st.SecretsDir, monitorsFile), M{"monitors": initial}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuth string
+	old := providerClient.Transport
+	t.Cleanup(func() { providerClient.Transport = old })
+	providerClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		gotAuth = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(nezhaRows))}, nil
+	})
+
+	svc := &Service{State: &api.State{PolicyStore: st}}
+
+	// 1. Testing a switch from solusvm -> nezha without a new api_key must NOT send the old SolusVM key as Nezha Bearer,
+	//    and must scrub any stray api_hash.
+	rec, failure := svc.edit(context.Background(), "solus-1", M{
+		"provider": "nezha",
+		"api_host": "nz.example.test",
+		"veid":     "44",
+		"api_hash": "stale-hash-from-client",
+	}, false, true, false)
+	if failure != nil {
+		t.Fatalf("unexpected test switch failure: %+v", failure)
+	}
+	if api.S(rec, "api_key") != "" || api.S(rec, "api_hash") != "" {
+		t.Fatalf("stale credentials leaked on test switch solusvm->nezha: key=%q hash=%q", api.S(rec, "api_key"), api.S(rec, "api_hash"))
+	}
+	if _, err := fetch(context.Background(), rec); err != nil {
+		t.Fatalf("nezha fetch failed: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header on Nezha fetch, got %q", gotAuth)
+	}
+
+	// 2. Testing a switch from kiwivm -> nezha must also drop the old KiwiVM key.
+	gotAuth = ""
+	rec, failure = svc.edit(context.Background(), "kiwi-1", M{
+		"provider": "nezha",
+		"api_host": "nz.example.test",
+		"veid":     "44",
+	}, false, true, false)
+	if failure != nil {
+		t.Fatalf("unexpected test switch failure: %+v", failure)
+	}
+	if api.S(rec, "api_key") != "" || api.S(rec, "api_hash") != "" {
+		t.Fatalf("stale credentials leaked on test switch kiwivm->nezha: %+v", rec)
+	}
+	if _, err := fetch(context.Background(), rec); err != nil {
+		t.Fatalf("nezha fetch failed: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header after kiwivm->nezha switch, got %q", gotAuth)
+	}
+
+	// 3. Saving a switch from solusvm -> nezha with a stray api_hash clears both old api_key and api_hash on disk.
+	saved, failure := svc.edit(context.Background(), "solus-1", M{
+		"provider": "nezha",
+		"api_host": "nz.example.test",
+		"veid":     "44",
+		"api_hash": "orphan-hash",
+	}, false, false, false)
+	if failure != nil {
+		t.Fatalf("save switch solusvm->nezha failed: %+v", failure)
+	}
+	if api.S(saved, "api_key") != "" || api.S(saved, "api_hash") != "" {
+		t.Fatalf("saved nezha monitor retained stale secrets: %+v", saved)
+	}
+
+	// 4. Saving a switch from nezha -> kiwivm with a new key and stray api_hash clears api_hash & api_host.
+	saved, failure = svc.edit(context.Background(), "solus-1", M{
+		"provider": "kiwivm",
+		"veid":     "777",
+		"api_key":  "new-kiwi-key",
+		"api_hash": "orphan-hash",
+	}, false, false, false)
+	if failure != nil {
+		t.Fatalf("save switch nezha->kiwivm failed: %+v", failure)
+	}
+	if api.S(saved, "api_key") != "new-kiwi-key" || api.S(saved, "api_hash") != "" || api.S(saved, "api_host") != "" {
+		t.Fatalf("saved kiwivm monitor retained unused fields: %+v", saved)
+	}
+
+	// 5. Creating a kiwivm / nezha / dstatus monitor strips non-applicable credentials.
+	created, failure := svc.edit(context.Background(), "", M{
+		"name":     "New Nezha",
+		"provider": "nezha",
+		"api_host": "nz2.example.test",
+		"veid":     "99",
+		"api_key":  "nz-token",
+		"api_hash": "should-be-stripped",
+	}, true, false, false)
+	if failure != nil {
+		t.Fatalf("create nezha failed: %+v", failure)
+	}
+	if api.S(created, "api_key") != "nz-token" || api.S(created, "api_hash") != "" {
+		t.Fatalf("created nezha retained api_hash: %+v", created)
+	}
+
+	createdDS, failure := svc.edit(context.Background(), "", M{
+		"name":     "New DStatus",
+		"provider": "dstatus",
+		"api_host": "ds.example.test",
+		"veid":     "node-a",
+		"api_key":  "should-be-stripped",
+		"api_hash": "should-be-stripped",
+	}, true, false, false)
+	if failure != nil {
+		t.Fatalf("create dstatus failed: %+v", failure)
+	}
+	if api.S(createdDS, "api_key") != "" || api.S(createdDS, "api_hash") != "" {
+		t.Fatalf("created dstatus retained credentials: %+v", createdDS)
+	}
+
+	// 6. Updating existing kiwivm monitor scrubs legacy orphan api_hash from disk.
+	updatedKiwi, failure := svc.edit(context.Background(), "kiwi-1", M{
+		"name": "Kiwi Box Renamed",
+	}, false, false, false)
+	if failure != nil {
+		t.Fatalf("update kiwivm failed: %+v", failure)
+	}
+	if api.S(updatedKiwi, "api_key") != "kiwi-secret-key" || api.S(updatedKiwi, "api_hash") != "" {
+		t.Fatalf("updated kiwivm retained orphan api_hash or lost key: %+v", updatedKiwi)
+	}
+}
