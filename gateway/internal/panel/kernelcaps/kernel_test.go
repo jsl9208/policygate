@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
@@ -142,5 +145,160 @@ func TestMaintenanceStandbyDoesNotCapPrimary(t *testing.T) {
 			t.Fatal(got)
 		}
 		k.RecordMember(targets[1], api.M{"singbox": api.M{"version": "1.12.0"}})
+	}
+}
+
+func TestLocalProbeRunsOutsideLockAndCoalesces(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		SingBoxBin: "/nonexistent/sing-box",
+		Runtime:    config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock"},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	k := &Resolver{
+		State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)},
+		probeFn: func(bin string) api.M {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			return api.M{"detected_version": "1.14.3", "source": "local_panel", "tags_known": false, "tags": []string{}}
+		},
+	}
+
+	const workers = 8
+	results := make([]api.M, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = k.Resolve(true, false)
+		}(i)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probe to start")
+	}
+
+	// Wait until all remaining workers have joined the in-flight probe call so
+	// singleflight coalescing is verified deterministically under heavy load.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		k.mu.Lock()
+		joined := 0
+		if k.localProbe != nil {
+			joined = k.localProbe.waiters
+		}
+		k.mu.Unlock()
+		if joined == workers-1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("timed out waiting for %d followers to coalesce (joined=%d)", workers-1, joined)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// While probeFn is blocked, lock-acquiring helpers must return immediately without stalling.
+	nonBlockingDone := make(chan struct{})
+	go func() {
+		_ = k.ProbeEpoch()
+		_ = k.CachedFeature("dns_rule_set")
+		_ = k.Network()
+		close(nonBlockingDone)
+	}()
+	select {
+	case <-nonBlockingDone:
+	case <-time.After(1 * time.Second):
+		close(release)
+		t.Fatal("lock-acquiring methods blocked while local sing-box probe was in flight")
+	}
+
+	close(release)
+	wg.Wait()
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected concurrent local probes to coalesce into 1 call, got %d", calls.Load())
+	}
+	for i, res := range results {
+		if res["local_panel_version"] != "1.14.3" {
+			t.Fatalf("worker %d got local_panel_version=%v, want 1.14.3", i, res["local_panel_version"])
+		}
+	}
+}
+
+func TestInvalidateAndRefreshRejectsStaleInFlightLocalProbe(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{
+		DataDir:    st.DataDir,
+		SecretsDir: st.SecretsDir,
+		SingBoxBin: "/nonexistent/sing-box",
+		Runtime:    config.Runtime{DNSProvider: "auto", GatewayDriver: "native_agent", GatewayCtlSocket: "/run/fixture.sock"},
+	}
+
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var callNum atomic.Int32
+	k := &Resolver{
+		State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)},
+		probeFn: func(bin string) api.M {
+			if callNum.Add(1) == 1 {
+				close(oldStarted)
+				<-releaseOld
+				return api.M{"detected_version": "1.13.0", "source": "local_panel", "tags_known": false, "tags": []string{}}
+			}
+			return api.M{"detected_version": "1.14.5", "source": "local_panel", "tags_known": false, "tags": []string{}}
+		},
+	}
+
+	oldDone := make(chan api.M, 1)
+	go func() {
+		oldDone <- k.Resolve(true, false)
+	}()
+
+	select {
+	case <-oldStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for epoch-0 probe")
+	}
+
+	// InvalidateAndRefresh must advance epoch, bypass the stale epoch-0 call, and finish promptly.
+	refreshDone := make(chan api.M, 1)
+	go func() {
+		refreshDone <- k.InvalidateAndRefresh()
+	}()
+	var refreshed api.M
+	select {
+	case refreshed = <-refreshDone:
+	case <-time.After(2 * time.Second):
+		close(releaseOld)
+		t.Fatal("InvalidateAndRefresh blocked on stale epoch-0 local probe")
+	}
+	if refreshed["local_panel_version"] != "1.14.5" || k.ProbeEpoch() != 1 {
+		close(releaseOld)
+		t.Fatalf("unexpected refreshed state: version=%v epoch=%d", refreshed["local_panel_version"], k.ProbeEpoch())
+	}
+
+	// Now allow the stale epoch-0 probe to complete; it must NOT overwrite epoch-1 cache.
+	close(releaseOld)
+	<-oldDone
+
+	after := k.Resolve(false, false)
+	if after["local_panel_version"] != "1.14.5" {
+		t.Fatalf("stale epoch-0 probe overwrote cached local version: got %v, want 1.14.5", after["local_panel_version"])
 	}
 }
