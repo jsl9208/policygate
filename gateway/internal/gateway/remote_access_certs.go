@@ -37,6 +37,9 @@ const (
 	defaultCertPollJitterMax   = 10 * time.Second
 )
 
+// ErrCertInstallIntentInvalid indicates .install_intent.json is corrupt, unsupported, or violates invariants.
+var ErrCertInstallIntentInvalid = errors.New("invalid or corrupt certificate install intent")
+
 // CertValidationResult holds full X.509 validation metadata without exposing private keys.
 type CertValidationResult struct {
 	Valid         bool     `json:"valid"`
@@ -756,7 +759,7 @@ func NewCertManager(sup *Supervisor) *CertManager {
 		backoffCap:      defaultCertBackoffCap,
 		nowFunc:         func() time.Time { return time.Now().UTC() },
 	}
-	cm.loadPersistedState()
+	_ = cm.loadPersistedState()
 	return cm
 }
 
@@ -820,11 +823,11 @@ func (m *CertManager) readDiskWatchConfig() *CertWatchConfig {
 }
 
 // ReloadPersistedState reloads current.json/watch_config.json from disk and runs startup crash recovery.
-func (m *CertManager) ReloadPersistedState() {
-	m.loadPersistedState()
+func (m *CertManager) ReloadPersistedState() error {
+	return m.loadPersistedState()
 }
 
-func (m *CertManager) loadPersistedState() {
+func (m *CertManager) loadPersistedState() error {
 	diskGen := m.readDiskCurrentGen()
 	diskWatch := m.readDiskWatchConfig()
 	m.mu.Lock()
@@ -832,7 +835,7 @@ func (m *CertManager) loadPersistedState() {
 	m.watchCfg = diskWatch
 	m.mu.Unlock()
 	// Repair any interrupted active cert/config installation intent before startup
-	m.repairIncompleteInstallIntent()
+	return m.repairIncompleteInstallIntent()
 }
 
 func (m *CertManager) writePrivateFile(path string, data []byte, perm os.FileMode) error {
@@ -888,6 +891,12 @@ func (m *CertManager) beginActiveInstallIntent(intent CertInstallIntent) error {
 		return err
 	}
 	intent.SchemaVersion = 1
+	if intent.Operation != "apply" && intent.Operation != "refresh" {
+		return fmt.Errorf("%w: unsupported operation %q", ErrCertInstallIntentInvalid, intent.Operation)
+	}
+	if !validateCertGenID(strings.TrimSpace(intent.NewCertGen)) {
+		return fmt.Errorf("%w: invalid new_cert_gen %q", ErrCertInstallIntentInvalid, intent.NewCertGen)
+	}
 	if intent.StartedAt == "" {
 		intent.StartedAt = m.now().UTC().Format(time.RFC3339)
 	}
@@ -957,21 +966,87 @@ func (m *CertManager) verifyActiveDiskCertLeaf(expectedLeafSHA string) bool {
 	return strings.EqualFold(hex.EncodeToString(sum[:]), expectedLeafSHA)
 }
 
-func (m *CertManager) repairIncompleteInstallIntent() {
+func parseAndValidateInstallIntent(raw []byte, expectedBackupPath string) (CertInstallIntent, error) {
+	var intent CertInstallIntent
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&intent); err != nil {
+		return CertInstallIntent{}, fmt.Errorf("%w: %v", ErrCertInstallIntentInvalid, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return CertInstallIntent{}, fmt.Errorf("%w: trailing data after intent JSON object", ErrCertInstallIntentInvalid)
+	}
+	if intent.SchemaVersion != 1 {
+		return CertInstallIntent{}, fmt.Errorf("%w: unsupported schema_version %d", ErrCertInstallIntentInvalid, intent.SchemaVersion)
+	}
+	if intent.Operation != "apply" && intent.Operation != "refresh" {
+		return CertInstallIntent{}, fmt.Errorf("%w: unsupported operation %q", ErrCertInstallIntentInvalid, intent.Operation)
+	}
+	intent.NewCertGen = strings.TrimSpace(intent.NewCertGen)
+	if !validateCertGenID(intent.NewCertGen) {
+		return CertInstallIntent{}, fmt.Errorf("%w: invalid or missing new_cert_gen %q", ErrCertInstallIntentInvalid, intent.NewCertGen)
+	}
+	intent.PrevCertGen = strings.TrimSpace(intent.PrevCertGen)
+	if intent.PrevCertGen != "" && !validateCertGenID(intent.PrevCertGen) {
+		return CertInstallIntent{}, fmt.Errorf("%w: invalid prev_cert_gen %q", ErrCertInstallIntentInvalid, intent.PrevCertGen)
+	}
+	if intent.NewWatchCfg != nil {
+		if (intent.NewWatchCfg.SchemaVersion != 0 && intent.NewWatchCfg.SchemaVersion != 1) || !isValidWatchConfig(intent.NewWatchCfg) {
+			return CertInstallIntent{}, fmt.Errorf("%w: invalid new_watch_cfg", ErrCertInstallIntentInvalid)
+		}
+	}
+	if intent.PrevWatchCfg != nil {
+		if (intent.PrevWatchCfg.SchemaVersion != 0 && intent.PrevWatchCfg.SchemaVersion != 1) || !isValidWatchConfig(intent.PrevWatchCfg) {
+			return CertInstallIntent{}, fmt.Errorf("%w: invalid prev_watch_cfg", ErrCertInstallIntentInvalid)
+		}
+	}
+	intent.PrevConfigBackupPath = strings.TrimSpace(intent.PrevConfigBackupPath)
+	if intent.PrevConfigBackupPath != "" {
+		if expectedBackupPath == "" || filepath.Clean(intent.PrevConfigBackupPath) != filepath.Clean(expectedBackupPath) {
+			return CertInstallIntent{}, fmt.Errorf("%w: invalid prev_config_backup_path", ErrCertInstallIntentInvalid)
+		}
+	}
+	return intent, nil
+}
+
+func (m *CertManager) repairIncompleteInstallIntent() error {
 	intentPath := m.activeInstallIntentPath()
 	if intentPath == "" || !fileExists(intentPath) {
-		return
+		return nil
+	}
+
+	failClosed := func(err error) error {
+		m.SetLastError("RA_CERT_INTENT_PENDING")
+		if m.sup != nil {
+			m.sup.mu.Lock()
+			if m.sup.raErrorCode == "" {
+				m.sup.raErrorCode = "RA_CERT_INTENT_PENDING"
+			}
+			m.sup.mu.Unlock()
+			if m.sup.logs != nil {
+				m.sup.logs.Append("agent", "error", fmt.Sprintf("RA_CERT_INTENT_PENDING: fail-closed retaining .install_intent.json and active files: %v", err))
+			}
+		}
+		return err
 	}
 
 	rawIntent, err := os.ReadFile(intentPath)
 	if err != nil {
-		return
+		return failClosed(fmt.Errorf("read .install_intent.json: %w", err))
 	}
-	var intent CertInstallIntent
-	_ = json.Unmarshal(rawIntent, &intent)
+	intent, err := parseAndValidateInstallIntent(rawIntent, m.prevConfigBackupPath())
+	if err != nil {
+		// Fail-Closed: preserve .install_intent.json, backup files, active certs, and watch_config untouched.
+		return failClosed(err)
+	}
 
 	// Re-read authoritative single commit point (current.json) from disk.
+	curPtrPath := m.sup.cfg.TLSCurrentPointerPath()
 	diskCurGen := m.readDiskCurrentGen()
+	if curPtrPath != "" && fileExists(curPtrPath) && diskCurGen == nil {
+		return failClosed(fmt.Errorf("%w: current.json exists on disk but is unreadable or corrupt", ErrCertInstallIntentInvalid))
+	}
 	m.mu.Lock()
 	m.currentGen = diskCurGen
 	m.mu.Unlock()
@@ -983,53 +1058,53 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 		chainBytes, err1 := os.ReadFile(filepath.Join(genDir, "chain.pem"))
 		keyBytes, err2 := os.ReadFile(filepath.Join(genDir, "key.pem"))
 		if err1 != nil || err2 != nil {
-			return
+			return failClosed(fmt.Errorf("read committed generation %s cert pair: %v / %v", intent.NewCertGen, err1, err2))
 		}
 		if _, err := tls.X509KeyPair(chainBytes, keyBytes); err != nil {
-			return
+			return failClosed(fmt.Errorf("validate committed generation %s cert pair: %w", intent.NewCertGen, err))
 		}
 		if err := m.writeRestorePrivateFile(m.sup.cfg.TLSActiveChainPath(), chainBytes, 0o600); err != nil {
-			return
+			return failClosed(fmt.Errorf("restore active chain.pem: %w", err))
 		}
 		if err := m.writeRestorePrivateFile(m.sup.cfg.TLSActiveKeyPath(), keyBytes, 0o600); err != nil {
-			return
+			return failClosed(fmt.Errorf("restore active key.pem: %w", err))
 		}
 		if err := verifyDiskCertPairMatches(m.sup.cfg.TLSActiveChainPath(), m.sup.cfg.TLSActiveKeyPath(), chainBytes, keyBytes); err != nil {
-			return
+			return failClosed(err)
 		}
 		if intent.NewWatchCfg == nil {
 			if err := m.restoreWatchConfig(nil); err != nil {
-				return
+				return failClosed(fmt.Errorf("clear watch_config during roll-forward: %w", err))
 			}
-		} else if (intent.NewWatchCfg.Mode == "external" && intent.NewWatchCfg.FQDN != "" && intent.NewWatchCfg.ExternalChainRelpath != "" && intent.NewWatchCfg.ExternalKeyRelpath != "") ||
-			(intent.NewWatchCfg.Mode == "managed" && intent.NewWatchCfg.FQDN != "") {
+		} else {
 			if err := m.restoreWatchConfig(intent.NewWatchCfg); err != nil {
-				return
+				return failClosed(fmt.Errorf("restore watch_config during roll-forward: %w", err))
 			}
 			diskWatch := m.readDiskWatchConfig()
 			if !watchConfigIdentityMatches(diskWatch, intent.NewWatchCfg) {
-				return
+				return failClosed(errors.New("watch_config verification mismatch after roll-forward"))
 			}
 		}
 		if intent.Operation == "apply" {
 			cfgRaw, cfgErr := os.ReadFile(m.sup.cfg.ConfigPath)
 			if cfgErr != nil || !json.Valid(cfgRaw) {
-				return
+				return failClosed(fmt.Errorf("active config unreadable or invalid during roll-forward: %v", cfgErr))
 			}
 		}
-		if err := m.clearActiveInstallIntent(); err == nil {
-			m.mu.Lock()
-			if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
-				m.lastErrorCode = ""
-			}
-			m.mu.Unlock()
-			m.sup.mu.Lock()
-			if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
-				m.sup.raErrorCode = ""
-			}
-			m.sup.mu.Unlock()
+		if err := m.clearActiveInstallIntent(); err != nil {
+			return failClosed(fmt.Errorf("clear .install_intent.json after roll-forward: %w", err))
 		}
-		return
+		m.mu.Lock()
+		if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
+			m.lastErrorCode = ""
+		}
+		m.mu.Unlock()
+		m.sup.mu.Lock()
+		if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
+			m.sup.raErrorCode = ""
+		}
+		m.sup.mu.Unlock()
+		return nil
 	}
 
 	// Case B: Crash occurred BEFORE current.json committed new_cert_gen.
@@ -1039,11 +1114,11 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 		if intent.PrevConfigExisted {
 			if intent.PrevConfigBackupPath == "" || !fileExists(intent.PrevConfigBackupPath) {
 				// Cannot safely restore prior config: keep intent on disk.
-				return
+				return failClosed(errors.New("pre-apply config backup missing during rollback recovery"))
 			}
 			prevRaw, readErr := os.ReadFile(intent.PrevConfigBackupPath)
 			if readErr != nil || !json.Valid(prevRaw) {
-				return
+				return failClosed(fmt.Errorf("pre-apply config backup unreadable or invalid: %v", readErr))
 			}
 			if err := writeSnapshot(m.sup.cfg.ConfigPath, m.sup.cfg.CommitMetaPath(), configSnapshot{
 				raw:        prevRaw,
@@ -1051,17 +1126,17 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 				generation: intent.PrevRAGeneration,
 				appliedAt:  intent.PrevRAAppliedAt,
 			}); err != nil {
-				return
+				return failClosed(fmt.Errorf("restore pre-apply config snapshot: %w", err))
 			}
 			if err := writeGenerationMeta(m.sup.cfg.GenerationMetaPath(), prevRaw, intent.PrevRAGeneration, intent.PrevRAAppliedAt); err != nil {
-				return
+				return failClosed(fmt.Errorf("restore pre-apply generation metadata: %w", err))
 			}
 		} else {
 			// First enable crashed before commit when ConfigPath did not previously exist:
 			// remove uncommitted ConfigPath if BootstrapConfig exists, or restore clean backup snapshot.
 			if m.sup.cfg.BootstrapConfig != "" && fileExists(m.sup.cfg.BootstrapConfig) {
 				if err := os.Remove(m.sup.cfg.ConfigPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return
+					return failClosed(fmt.Errorf("remove uncommitted config.json: %w", err))
 				}
 				_ = os.Remove(m.sup.cfg.CommitMetaPath())
 				_ = os.Remove(m.sup.cfg.CommitMetaPath() + ".pending")
@@ -1069,7 +1144,7 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 			} else if intent.PrevConfigBackupPath != "" && fileExists(intent.PrevConfigBackupPath) {
 				prevRaw, readErr := os.ReadFile(intent.PrevConfigBackupPath)
 				if readErr != nil || !json.Valid(prevRaw) {
-					return
+					return failClosed(fmt.Errorf("pre-apply config backup unreadable or invalid: %v", readErr))
 				}
 				if err := writeSnapshot(m.sup.cfg.ConfigPath, m.sup.cfg.CommitMetaPath(), configSnapshot{
 					raw:        prevRaw,
@@ -1077,7 +1152,7 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 					generation: intent.PrevRAGeneration,
 					appliedAt:  intent.PrevRAAppliedAt,
 				}); err != nil {
-					return
+					return failClosed(fmt.Errorf("restore pre-apply config snapshot: %w", err))
 				}
 				_ = writeGenerationMeta(m.sup.cfg.GenerationMetaPath(), prevRaw, intent.PrevRAGeneration, intent.PrevRAAppliedAt)
 			} else {
@@ -1085,7 +1160,7 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 				if curRaw, readErr := os.ReadFile(m.sup.cfg.ConfigPath); readErr == nil {
 					if stripped, _, stripErr := stripManagedRemoteAccessInbounds(curRaw); stripErr == nil {
 						if err := writeSnapshot(m.sup.cfg.ConfigPath, m.sup.cfg.CommitMetaPath(), configSnapshot{raw: stripped}); err != nil {
-							return
+							return failClosed(fmt.Errorf("write stripped startup config: %w", err))
 						}
 					}
 				}
@@ -1106,51 +1181,65 @@ func (m *CertManager) repairIncompleteInstallIntent() {
 		keyBytes, err2 := os.ReadFile(filepath.Join(genDir, "key.pem"))
 		if err1 != nil || err2 != nil {
 			// Keep intent on disk so retry/operator inspection can see incomplete recovery.
-			return
+			return failClosed(fmt.Errorf("read rollback generation %s cert pair: %v / %v", rollbackGen, err1, err2))
 		}
 		if _, err := tls.X509KeyPair(chainBytes, keyBytes); err != nil {
-			return
+			return failClosed(fmt.Errorf("validate rollback generation %s cert pair: %w", rollbackGen, err))
 		}
 		if err := m.writeRestorePrivateFile(m.sup.cfg.TLSActiveChainPath(), chainBytes, 0o600); err != nil {
-			return
+			return failClosed(fmt.Errorf("restore rollback active chain.pem: %w", err))
 		}
 		if err := m.writeRestorePrivateFile(m.sup.cfg.TLSActiveKeyPath(), keyBytes, 0o600); err != nil {
-			return
+			return failClosed(fmt.Errorf("restore rollback active key.pem: %w", err))
 		}
 		if err := verifyDiskCertPairMatches(m.sup.cfg.TLSActiveChainPath(), m.sup.cfg.TLSActiveKeyPath(), chainBytes, keyBytes); err != nil {
-			return
+			return failClosed(err)
 		}
 		if intent.PrevWatchCfg != nil {
 			if err := m.restoreWatchConfig(intent.PrevWatchCfg); err != nil {
-				return
+				return failClosed(fmt.Errorf("restore previous watch_config: %w", err))
 			}
 		}
-		if err := m.clearActiveInstallIntent(); err == nil {
-			m.mu.Lock()
-			if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
-				m.lastErrorCode = ""
-			}
-			m.mu.Unlock()
-			m.sup.mu.Lock()
-			if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
-				m.sup.raErrorCode = ""
-			}
-			m.sup.mu.Unlock()
+		if err := m.clearActiveInstallIntent(); err != nil {
+			return failClosed(fmt.Errorf("clear .install_intent.json after rollback: %w", err))
 		}
-		return
+		m.mu.Lock()
+		if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
+			m.lastErrorCode = ""
+		}
+		m.mu.Unlock()
+		m.sup.mu.Lock()
+		if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
+			m.sup.raErrorCode = ""
+		}
+		m.sup.mu.Unlock()
+		return nil
 	}
 
 	// No committed currentGen existed prior to crash (first enable): clean up uncommitted active pair & watch_config.
 	if err := os.Remove(m.sup.cfg.TLSActiveChainPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return
+		return failClosed(fmt.Errorf("remove uncommitted active chain.pem: %w", err))
 	}
 	if err := os.Remove(m.sup.cfg.TLSActiveKeyPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return
+		return failClosed(fmt.Errorf("remove uncommitted active key.pem: %w", err))
 	}
 	if err := m.restoreWatchConfig(nil); err != nil {
-		return
+		return failClosed(fmt.Errorf("clear uncommitted watch_config: %w", err))
 	}
-	_ = m.clearActiveInstallIntent()
+	if err := m.clearActiveInstallIntent(); err != nil {
+		return failClosed(fmt.Errorf("clear .install_intent.json after first-enable rollback: %w", err))
+	}
+	m.mu.Lock()
+	if m.lastErrorCode == "RA_CERT_COMMIT_FAILED" || m.lastErrorCode == "RA_CERT_INTENT_PENDING" {
+		m.lastErrorCode = ""
+	}
+	m.mu.Unlock()
+	m.sup.mu.Lock()
+	if m.sup.raErrorCode == "RA_CERT_COMMIT_FAILED" || m.sup.raErrorCode == "RA_CERT_INTENT_PENDING" {
+		m.sup.raErrorCode = ""
+	}
+	m.sup.mu.Unlock()
+	return nil
 }
 
 func newCertGenerationID(now time.Time) string {
@@ -3588,7 +3677,7 @@ func (m *CertManager) StageManagedCert(ctx context.Context, req StageManagedCert
 //   - Verifies active mode == "managed" and FQDN matches current active managed FQDN inside applyMu
 //   - Idempotent "unchanged" (no restart) when new leaf SHA-256 matches currently active disk leaf
 //   - Decoupled lifecycle-bounded critical section for atomic install + fresh local TLS/SNI hot-reload probe
-//     + single controlled restart (compatible with TCP & 1..N pure QUIC listeners) + dual auto-rollback!
+//   - single controlled restart (compatible with TCP & 1..N pure QUIC listeners) + dual auto-rollback!
 func (m *CertManager) InstallManagedCert(ctx context.Context, req InstallManagedCertRequest) (CertRefreshOutcome, int) {
 	if err := ctx.Err(); err != nil {
 		return CertRefreshOutcome{OK: false, Mode: "canceled", ErrorCode: "RA_CONTEXT_CANCELED", Error: err.Error()}, 408

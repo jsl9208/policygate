@@ -538,6 +538,7 @@ func (s *Supervisor) commitLoadedMetadataLocked(clearErrCode bool) {
 	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
 	if clearErrCode {
 		s.raErrorCode = ""
+		s.revocationStopped = false
 	}
 }
 
@@ -553,6 +554,7 @@ func (s *Supervisor) commitAppliedMetadata(generation, appliedAt string, clearEr
 	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
 	if clearErrCode {
 		s.raErrorCode = ""
+		s.revocationStopped = false
 	}
 	s.mu.Unlock()
 }
@@ -567,6 +569,7 @@ func (s *Supervisor) commitAppliedAndFinish(generation, appliedAt string, clearE
 	s.committedAppliedAt = appliedAt
 	s.committedListeners = append([]ManagedInboundSummary(nil), s.raListeners...)
 	s.committedAllListeners = append([]ManagedInboundSummary(nil), s.allListeners...)
+	s.revocationStopped = false
 	if clearErrCode {
 		s.raErrorCode = ""
 	}
@@ -600,6 +603,7 @@ func (s *Supervisor) RemoteAccessStatusSnapshot() RemoteAccessStatusResponse {
 	running := s.running
 	stopped := s.stopped
 	shuttingDown := s.shuttingDown
+	revocationStopped := s.revocationStopped
 	applyInProgress := s.applyInProgress
 	activeSHA := s.committedSHA256
 	if activeSHA == "" && !applyInProgress {
@@ -629,10 +633,13 @@ func (s *Supervisor) RemoteAccessStatusSnapshot() RemoteAccessStatusResponse {
 		certDrift = drift
 		certDriftCode = driftCode
 	}
+	if revocationStopped && raErrCode == "" {
+		raErrCode = "RA_LIVE_REVOCATION_STOPPED"
+	}
 	if certDrift && raErrCode == "" && certDriftCode != "" {
 		raErrCode = certDriftCode
 	}
-	ready := running && !stopped && !shuttingDown && !applyInProgress && raErrCode == "" && !certDrift
+	ready := running && !stopped && !shuttingDown && !revocationStopped && !applyInProgress && raErrCode == "" && !certDrift
 	return RemoteAccessStatusResponse{
 		OK:                           true,
 		ContractVersion:              raContractVersion,
@@ -777,10 +784,22 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 
 	if !running {
 		if diskRaw, rErr := os.ReadFile(s.cfg.ConfigPath); rErr == nil && len(findRevokedUsersInRaw(diskRaw, revoked, nil)) > 0 {
-			if stripped, changed, sErr := stripManagedRemoteAccessInbounds(diskRaw); sErr == nil && changed {
-				_ = writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: stripped, commit: curCommit})
-				_ = writeGenerationMeta(s.cfg.GenerationMetaPath(), stripped, "", "")
+			stripped, changed, sErr := stripManagedRemoteAccessInbounds(diskRaw)
+			if sErr != nil || !changed || writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: stripped, commit: curCommit}) != nil {
+				s.mu.Lock()
+				s.revocationStopped = true
+				s.cancelRestartLocked()
+				s.raErrorCode = "RA_LIVE_REVOCATION_STOPPED"
+				s.activeGeneration = ""
+				s.appliedAt = ""
+				s.raListeners = []ManagedInboundSummary{}
+				s.committedGeneration = ""
+				s.committedAppliedAt = ""
+				s.committedListeners = []ManagedInboundSummary{}
+				s.mu.Unlock()
+				return
 			}
+			_ = writeGenerationMeta(s.cfg.GenerationMetaPath(), stripped, "", "")
 		}
 		return
 	}
@@ -812,6 +831,7 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 				defer cancel()
 				if probeErr := s.restartAndProbe(evictCtx, s.cfg.ConfigPath, verifyTimeout); probeErr == nil {
 					s.mu.Lock()
+					s.revocationStopped = false
 					s.raErrorCode = "RA_LIVE_REVOCATION_DEGRADED"
 					s.mu.Unlock()
 					s.commitAppliedMetadata("", "", false)
@@ -823,13 +843,14 @@ func (s *Supervisor) enforceRevocationsOnRunningProcess(ctx context.Context, rev
 		}
 	}
 
-	// Hard fail-closed fallback: stop the running process IMMEDIATELY without scheduling auto-restart
-	// so the revoked user is disconnected and an unverified/missing disk file cannot be respawned.
+	// Hard fail-closed fallback: stop the running process IMMEDIATELY and latch revocationStopped
+	// so neither watchChild nor outer deferred setManagedPause(false) can respawn the revoked config.
 	s.stopCurrent(s.cfg.StopGraceTimeout)
 	if s.fallback != nil {
 		s.fallback.Stop()
 	}
 	s.mu.Lock()
+	s.revocationStopped = true
 	s.managedPause = prevPaused
 	s.cancelRestartLocked()
 	s.raErrorCode = "RA_LIVE_REVOCATION_STOPPED"

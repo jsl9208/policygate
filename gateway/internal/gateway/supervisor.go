@@ -71,8 +71,12 @@ type Supervisor struct {
 	restarts           int
 	consecutiveCrashes int
 	managedPause       bool
-	stopped            bool
-	shuttingDown       bool
+	// revocationStopped latches when fail-closed revocation enforcement halts sing-box.
+	// While latched, automatic restart scheduling and restartGeneration are blocked until
+	// a subsequent verified clean config is successfully committed.
+	revocationStopped bool
+	stopped           bool
+	shuttingDown      bool
 
 	activePath       string
 	activeSHA256     string
@@ -136,7 +140,9 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 
 	// Reconcile any interrupted certificate/config apply transaction BEFORE opening ConfigPath.
 	if s.certManager != nil {
-		s.certManager.ReloadPersistedState()
+		if err := s.certManager.ReloadPersistedState(); err != nil {
+			s.logs.Append("agent", "error", fmt.Sprintf("RA_CERT_INTENT_PENDING: certificate install intent recovery incomplete: %v", err))
+		}
 	}
 
 	targetPath, err := s.resolveStartupConfigPath()
@@ -281,6 +287,10 @@ func (s *Supervisor) Start() error {
 	if s.stopped {
 		s.mu.Unlock()
 		return errors.New("supervisor already stopped")
+	}
+	if s.revocationStopped {
+		s.mu.Unlock()
+		return errors.New("supervisor halted by fail-closed revocation guard; apply a clean configuration to resume")
 	}
 	if s.running {
 		s.mu.Unlock()
@@ -468,7 +478,7 @@ func (s *Supervisor) cancelRestartLocked() {
 }
 
 func (s *Supervisor) scheduleRestartLocked() {
-	if s.stopped || s.running || s.managedPause || s.restartTimer != nil {
+	if s.stopped || s.running || s.managedPause || s.revocationStopped || s.restartTimer != nil {
 		return
 	}
 	s.restarts++
@@ -483,7 +493,7 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.mu.Lock()
-	if s.stopped || s.managedPause || s.running || s.generation != generation || s.restartTimer == nil {
+	if s.stopped || s.managedPause || s.revocationStopped || s.running || s.generation != generation || s.restartTimer == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -494,6 +504,12 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	defer s.setManagedPause(false)
 	safePath, _, err := s.enforceRevocationGuardOnPath(path)
 	if err != nil {
+		if errors.Is(err, ErrRevokedUser) || errors.Is(err, ErrRevocationsCorrupted) {
+			s.mu.Lock()
+			s.revocationStopped = true
+			s.cancelRestartLocked()
+			s.mu.Unlock()
+		}
 		s.logs.Append("agent", "error", fmt.Sprintf("restart blocked by revocation guard: %v", err))
 		return
 	}
@@ -654,7 +670,7 @@ func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	routeReady := running && dataplaneReady(ctx, s.cfg)
 	status := "degraded"
 	s.mu.Lock()
-	running = running && s.running && generation == s.generation && !s.stopped
+	running = running && s.running && generation == s.generation && !s.stopped && !s.revocationStopped
 	if running && clashReady && routeReady && !s.managedPause && time.Since(s.startedAt) >= s.cfg.StabilityWindow {
 		status = "ready"
 	}

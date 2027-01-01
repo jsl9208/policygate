@@ -395,7 +395,7 @@ func (s *Supervisor) ApplyConfig(ctx context.Context, rawJSON, commitSHA string,
 }
 
 // ApplyConfigWithOptions executes the Phase 1A managed apply state machine with generation/SHA binding and irreversible revocations.
-func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyRequest, verifyTimeout time.Duration) (ApplyResponse, int) {
+func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyRequest, verifyTimeout time.Duration) (res ApplyResponse, httpStatus int) {
 	start := time.Now()
 	rawJSON := req.ConfigJSON
 	commitSHA := strings.TrimSpace(req.CommitSHA)
@@ -485,16 +485,31 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		s.mu.Unlock()
 	}
 
+	// Unified fail-closed guard for ALL failure/early-return paths once persistedRevoked is active:
+	// enforce revocations on any running process BEFORE unpausing managed restarts so an evicted
+	// process is latched (revocationStopped) before setManagedPause(false) can schedule a restart.
+	applyCommitted := false
+	managedPaused := false
+	defer func() {
+		if !applyCommitted && len(persistedRevoked) > 0 {
+			s.enforceRevocationsOnRunningProcess(s.lifecycle, persistedRevoked, verifyTimeout)
+			res.ActiveSHA256 = s.currentCommittedSHA256()
+			res.Generation = s.currentCommittedGeneration()
+			res.AppliedAt = s.currentCommittedAppliedAt()
+			res.PID = s.CurrentPID()
+		}
+		if managedPaused {
+			s.setManagedPause(false)
+		}
+	}()
+
 	// Step 1: Pre-validate candidate configuration (with optional bound staged cert generation, never mutating active/).
-	// If revocations were persisted and pre-check fails, immediately enforce revocations against any running process.
+	// If revocations were persisted and pre-check fails, the unified defer immediately enforces revocations.
 	var candFallbackSpec *fallbackspec.Spec
 	if req.FallbackSpec != nil {
 		candFallbackSpec = req.FallbackSpec.BindConfig([]byte(rawJSON))
 		candFallbackSpec.Normalize()
 		if err := candFallbackSpec.Validate(); err != nil {
-			if len(persistedRevoked) > 0 {
-				s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
-			}
 			errText := s.logs.Redact(fmt.Sprintf("invalid fallback_spec: %v", err))
 			s.logs.Append("agent", "warn", fmt.Sprintf("apply rejected by fallback_spec validation (commit=%s): %s", commitSHA, errText))
 			return ApplyResponse{
@@ -512,9 +527,6 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	}
 	valRes := s.ValidateConfigWithBinding(ctx, rawJSON, false, req.ManagedRemoteAccess, req.RevokedUsers, req.CertBinding)
 	if !valRes.OK {
-		if len(persistedRevoked) > 0 {
-			s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
-		}
 		errText := "validation failed"
 		if valRes.Error != nil && *valRes.Error != "" {
 			errText = *valRes.Error
@@ -539,15 +551,12 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 
 	// Steps 2–3: verify a recoverable snapshot before replacing any active bytes.
 	s.setManagedPause(true)
-	defer s.setManagedPause(false)
+	managedPaused = true
 	hadConfigFile := fileExists(s.cfg.ConfigPath)
 	backup, err := s.backupActive(ctx)
 	if err != nil || ctx.Err() != nil {
 		if err == nil {
 			err = ctx.Err()
-		}
-		if len(persistedRevoked) > 0 {
-			s.enforceRevocationsOnRunningProcess(ctx, persistedRevoked, verifyTimeout)
 		}
 		errCode := ""
 		if errors.Is(err, ErrRevocationsCorrupted) {
@@ -614,9 +623,6 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	candSHA := fallbackspec.ConfigDigest(candBytes)
 	isNewConfig := !strings.EqualFold(prevActiveSHA, candSHA)
 	probeErr := writeSnapshot(s.cfg.ConfigPath, s.cfg.CommitMetaPath(), configSnapshot{raw: candBytes, commit: commitSHA})
-	if probeErr != nil && len(persistedRevoked) > 0 {
-		s.enforceRevocationsOnRunningProcess(opCtx, persistedRevoked, verifyTimeout)
-	}
 	if probeErr == nil {
 		probeErr = s.restartAndProbe(opCtx, s.cfg.ConfigPath, verifyTimeout)
 	}
@@ -630,6 +636,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		probeErr = s.certManager.CommitApplyCertActivation(certSnap)
 	}
 	if probeErr == nil {
+		applyCommitted = true
 		s.commitAppliedAndFinish(generation, appliedAt, true)
 		s.reconfigureFallback(isNewConfig)
 		s.recordLastApply(true, commitSHA, false, "")
@@ -671,11 +678,31 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			s.mu.Lock()
 			s.raErrorCode = errCode
 			s.mu.Unlock()
+			degradedRestored := false
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
-					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil {
+					degradedRestored = true
+					if certRollbackOK && certSnap != nil && s.certManager != nil {
+						_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+					}
 				}
+			}
+			if !degradedRestored {
+				s.stopCurrent(s.cfg.StopGraceTimeout)
+				if s.fallback != nil {
+					s.fallback.Stop()
+				}
+				s.mu.Lock()
+				s.revocationStopped = true
+				s.cancelRestartLocked()
+				s.activeGeneration = ""
+				s.appliedAt = ""
+				s.raListeners = []ManagedInboundSummary{}
+				s.committedGeneration = ""
+				s.committedAppliedAt = ""
+				s.committedListeners = []ManagedInboundSummary{}
+				s.mu.Unlock()
 			}
 		} else if hits := findRevokedUsersInRaw(backup.raw, revoked, req.RevokedUsers); len(hits) > 0 {
 			errCode = "RA_LKG_CONTAINS_REVOKED_USER"
@@ -685,11 +712,31 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 			s.raErrorCode = errCode
 			s.mu.Unlock()
 			// Safe degradation: strip ra-* inbounds from backup so base gateway can recover without revoked user.
+			degradedRestored := false
 			if stripped, _, stripErr := stripManagedRemoteAccessInbounds(backup.raw); stripErr == nil {
 				degradedSnap := configSnapshot{raw: stripped, commit: backup.commit, generation: "", appliedAt: ""}
-				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil && certRollbackOK && certSnap != nil && s.certManager != nil {
-					_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+				if s.restoreSnapshot(degradedSnap, s.cfg.VerifyTimeout, false) == nil {
+					degradedRestored = true
+					if certRollbackOK && certSnap != nil && s.certManager != nil {
+						_ = s.certManager.FinalizeApplyCertRollback(certSnap, degradedSnap.raw, "")
+					}
 				}
+			}
+			if !degradedRestored {
+				s.stopCurrent(s.cfg.StopGraceTimeout)
+				if s.fallback != nil {
+					s.fallback.Stop()
+				}
+				s.mu.Lock()
+				s.revocationStopped = true
+				s.cancelRestartLocked()
+				s.activeGeneration = ""
+				s.appliedAt = ""
+				s.raListeners = []ManagedInboundSummary{}
+				s.committedGeneration = ""
+				s.committedAppliedAt = ""
+				s.committedListeners = []ManagedInboundSummary{}
+				s.mu.Unlock()
 			}
 		} else if err := s.restoreSnapshot(*backup, s.cfg.VerifyTimeout, false); err != nil {
 			rollbackNote += fmt.Sprintf("; LKG recovery failed: %v", err)
@@ -1218,6 +1265,7 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 	s.mu.Lock()
 	path, digest, commit, gen, appliedAt := s.activePath, s.activeSHA256, s.commitSHA, s.activeGeneration, s.appliedAt
 	running := s.running
+	revocationStopped := s.revocationStopped
 	s.mu.Unlock()
 	if path == "" && !running && !fileExists(s.cfg.ConfigPath) {
 		return nil, nil
@@ -1293,6 +1341,10 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 	}
 	backup, lkgErr := s.verifiedLKG(ctx)
 	if lkgErr != nil {
+		if revocationStopped && !running && !errors.Is(lkgErr, ErrRevocationsCorrupted) {
+			s.logs.Append("agent", "warn", "active snapshot unavailable while revocation-stopped; proceeding without LKG for clean recovery")
+			return nil, nil
+		}
 		return nil, fmt.Errorf("active snapshot: %v; existing LKG: %w", err, lkgErr)
 	}
 	s.logs.Append("agent", "warn", "active snapshot unavailable; retaining validated LKG")
@@ -1351,6 +1403,9 @@ func (s *Supervisor) restoreSnapshot(snap configSnapshot, timeout time.Duration,
 	if err := writeFallbackSpec(s.cfg.FallbackSpecPath(), snap.fallbackSpec); err != nil {
 		return fmt.Errorf("restore fallback spec: %w", err)
 	}
+	s.mu.Lock()
+	s.revocationStopped = false
+	s.mu.Unlock()
 	s.commitAppliedMetadata(snap.generation, snap.appliedAt, clearErrCode)
 	s.reconfigureFallback(true)
 	return nil

@@ -28,7 +28,7 @@ func (s *Supervisor) canWatchDataplane() bool {
 		return false
 	}
 	s.mu.Lock()
-	ok := s.running && !s.stopped && !s.shuttingDown && !s.managedPause
+	ok := s.running && !s.stopped && !s.shuttingDown && !s.managedPause && !s.revocationStopped
 	s.mu.Unlock()
 	return ok
 }
