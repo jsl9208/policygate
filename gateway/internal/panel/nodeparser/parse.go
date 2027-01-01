@@ -496,12 +496,15 @@ func pluginName(name string) string {
 
 func decodeShadowTLSOptsJSON(raw string) api.M {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.Contains(s, ";") {
+	if s == "" {
 		return nil
 	}
 	var m api.M
 	if strings.HasPrefix(s, "{") && json.Unmarshal([]byte(s), &m) == nil && m != nil {
 		return m
+	}
+	if strings.Contains(s, ";") {
+		return nil
 	}
 	if idx := strings.IndexByte(s, '='); idx >= 0 && strings.Trim(s[idx:], "=") != "" {
 		return nil
@@ -510,6 +513,69 @@ func decodeShadowTLSOptsJSON(raw string) api.M {
 		return m
 	}
 	return nil
+}
+
+func serializeShadowTLSOpts(pairs [][2]string) string {
+	needsJSON := false
+	for _, kv := range pairs {
+		if strings.ContainsAny(kv[1], ";\r\n") {
+			needsJSON = true
+			break
+		}
+	}
+	if needsJSON {
+		m := api.M{}
+		for _, kv := range pairs {
+			m[kv[0]] = kv[1]
+		}
+		if b, err := json.Marshal(m); err == nil {
+			return string(b)
+		}
+	}
+	parts := make([]string, 0, len(pairs))
+	for _, kv := range pairs {
+		parts = append(parts, kv[0]+"="+kv[1])
+	}
+	return strings.Join(parts, ";")
+}
+
+func mergeShadowTLSFingerprint(opts, fp string) string {
+	fp = strings.TrimSpace(fp)
+	if fp == "" || render.ParseShadowTLSPluginOpts(opts).ClientFingerprint != "" {
+		return opts
+	}
+	if m := decodeShadowTLSOptsJSON(opts); m != nil {
+		m["client-fingerprint"] = fp
+		if b, err := json.Marshal(m); err == nil {
+			return string(b)
+		}
+	}
+	if strings.ContainsAny(fp, ";\r\n") {
+		spec := render.ParseShadowTLSPluginOpts(opts)
+		m := api.M{"client-fingerprint": fp}
+		if spec.Host != "" {
+			m["host"] = spec.Host
+		}
+		if spec.Password != "" {
+			m["password"] = spec.Password
+		}
+		if spec.Version > 0 {
+			m["version"] = spec.Version
+		}
+		if len(spec.ALPN) > 0 {
+			m["alpn"] = strings.Join(spec.ALPN, ",")
+		}
+		if spec.SkipCertVerify {
+			m["skip-cert-verify"] = true
+		}
+		if b, err := json.Marshal(m); err == nil {
+			return string(b)
+		}
+	}
+	if opts != "" {
+		return opts + ";client-fingerprint=" + fp
+	}
+	return "client-fingerprint=" + fp
 }
 
 // ShadowTLSPluginOptsFromOutbound serializes a sing-box shadowtls outbound
@@ -583,26 +649,50 @@ func pluginOptions(name string, raw any) string {
 			add("skip-cert-verify", "true")
 		}
 	case "shadow-tls":
-		add("host", api.Or(api.S(opts, "host"), api.S(opts, "sni")))
-		add("password", scalarString(api.Default(opts["password"], opts["passwd"])))
-		add("version", scalarString(api.Default(opts["version"], opts["v"])))
-		add("client-fingerprint", api.Or(api.S(opts, "client-fingerprint"), api.S(opts, "client_fingerprint"), api.S(opts, "fingerprint"), api.S(opts, "fp")))
+		pairs := [][2]string{}
+		addPair := func(key, value string) {
+			if value != "" {
+				pairs = append(pairs, [2]string{key, value})
+			}
+		}
+		addPair("host", api.Or(api.S(opts, "host"), api.S(opts, "sni")))
+		addPair("password", scalarString(api.Default(opts["password"], opts["passwd"])))
+		rawVer, hasVer := opts["version"]
+		if !hasVer {
+			rawVer, hasVer = opts["v"]
+		}
+		if hasVer && rawVer != nil {
+			verStr := scalarString(rawVer)
+			if verStr == "" {
+				verStr = fmt.Sprint(rawVer)
+				if verStr == "" {
+					verStr = "invalid"
+				}
+			}
+			addPair("version", verStr)
+		}
+		addPair("client-fingerprint", api.Or(api.S(opts, "client-fingerprint"), api.S(opts, "client_fingerprint"), api.S(opts, "fingerprint"), api.S(opts, "fp")))
 		if rawALPN := opts["alpn"]; rawALPN != nil {
 			if list := api.Strings(rawALPN); len(list) > 0 {
-				add("alpn", strings.Join(list, ","))
+				addPair("alpn", strings.Join(list, ","))
 			} else {
-				add("alpn", scalarString(rawALPN))
+				addPair("alpn", scalarString(rawALPN))
 			}
 		}
 		if rawSkip := api.Default(opts["skip-cert-verify"], api.Default(opts["skip_cert_verify"], opts["insecure"])); rawSkip != nil {
 			if b, ok := parseStrictBool(rawSkip); ok {
 				if b {
-					add("skip-cert-verify", "true")
+					addPair("skip-cert-verify", "true")
 				}
 			} else {
-				add("skip-cert-verify", scalarString(rawSkip))
+				skipStr := scalarString(rawSkip)
+				if skipStr == "" {
+					skipStr = fmt.Sprint(rawSkip)
+				}
+				addPair("skip-cert-verify", skipStr)
 			}
 		}
+		return serializeShadowTLSOpts(pairs)
 	default:
 		for _, key := range slices.Sorted(maps.Keys(opts)) {
 			v := opts[key]
@@ -665,12 +755,7 @@ func Clash(p api.M) api.M {
 		m["plugin"] = plugin
 		opts := pluginOptions(plugin, api.Default(p["plugin-opts"], p["plugin_opts"]))
 		if plugin == "shadow-tls" {
-			if fp := api.S(m, "fingerprint"); fp != "" && render.ParseShadowTLSPluginOpts(opts).ClientFingerprint == "" {
-				if opts != "" {
-					opts += ";"
-				}
-				opts += "client-fingerprint=" + fp
-			}
+			opts = mergeShadowTLSFingerprint(opts, api.S(m, "fingerprint"))
 		}
 		m["plugin_opts"] = opts
 	}

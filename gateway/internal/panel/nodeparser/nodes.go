@@ -389,7 +389,9 @@ func Compat(o api.M) api.M {
 	} else if t == "snell" {
 		clash = render.ClashSnellCompatible(snellSpecFromMap(o))
 	} else if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
-		clash = render.ClashShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
+		port := api.Int(o["server_port"])
+		clash = strings.TrimSpace(api.S(o, "server")) != "" && port > 0 && port <= 65535 &&
+			render.ClashShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
 	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
 	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||

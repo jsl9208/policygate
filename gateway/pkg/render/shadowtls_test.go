@@ -140,6 +140,32 @@ func TestShadowTLSCompatibilityMatrix(t *testing.T) {
 			wantSurge:   false,
 			wantVer:     3,
 		},
+		{
+			name:        "surge-empty-ss-password-rejected",
+			tag:         "HK-STLS-empty-ss-pw",
+			server:      "198.51.100.17",
+			port:        443,
+			method:      "aes-256-gcm",
+			ssPass:      "   ",
+			opts:        "host=www.example.com;password=stls-pass;version=3",
+			wantSingbox: true,
+			wantClash:   true,
+			wantSurge:   false,
+			wantVer:     3,
+		},
+		{
+			name:        "raw-json-with-semicolon-password",
+			tag:         "HK-STLS-json-semi",
+			server:      "198.51.100.18",
+			port:        443,
+			method:      "aes-256-gcm",
+			ssPass:      "ss-secret",
+			opts:        `{"host":"cdn.example.com","password":"pw;with;semi","version":3}`,
+			wantSingbox: true,
+			wantClash:   true,
+			wantSurge:   true,
+			wantVer:     3,
+		},
 	}
 
 	for _, tc := range cases {
@@ -156,6 +182,9 @@ func TestShadowTLSCompatibilityMatrix(t *testing.T) {
 			}
 			if got := SurgeShadowTLSCompatible(spec, tc.tag, tc.server, tc.port, tc.method, tc.ssPass); got != tc.wantSurge {
 				t.Fatalf("SurgeShadowTLSCompatible = %v, want %v", got, tc.wantSurge)
+			}
+			if tc.name == "raw-json-with-semicolon-password" && spec.Password != "pw;with;semi" {
+				t.Fatalf("semicolon password corrupted: got %q", spec.Password)
 			}
 		})
 	}

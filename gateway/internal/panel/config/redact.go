@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"policygate/gateway/internal/panel/store"
+	"policygate/gateway/pkg/render"
 )
 
 var (
@@ -55,9 +56,15 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 				add(x)
 			}
 			if strings.EqualFold(key, "plugin_opts") {
+				if spec := render.ParseShadowTLSPluginOpts(x); spec.Password != "" {
+					add(spec.Password)
+				}
 				for _, part := range strings.Split(x, ";") {
-					if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok && sensitive.MatchString(strings.TrimSpace(k)) {
-						add(strings.TrimSpace(v))
+					if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
+						kk := strings.TrimSpace(k)
+						if sensitive.MatchString(kk) || strings.EqualFold(kk, "passwd") {
+							add(strings.TrimSpace(v))
+						}
 					}
 				}
 			}

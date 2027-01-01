@@ -33,12 +33,15 @@ func IsShadowTLSPlugin(name string) bool {
 
 func decodeShadowTLSJSON(raw string) map[string]any {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.Contains(s, ";") {
+	if s == "" {
 		return nil
 	}
 	var m map[string]any
 	if strings.HasPrefix(s, "{") && json.Unmarshal([]byte(s), &m) == nil && m != nil {
 		return m
+	}
+	if strings.Contains(s, ";") {
+		return nil
 	}
 	// Reject regular k=v strings where '=' appears before trailing base64 padding.
 	if idx := strings.IndexByte(s, '='); idx >= 0 && strings.Trim(s[idx:], "=") != "" {
@@ -220,7 +223,7 @@ func ClashShadowTLSCompatible(s ShadowTLSSpec) bool {
 // SurgeShadowTLSCompatible validates Surge Shadowsocks + Shadow TLS parameters
 // (v2/v3, password required, SS2022 cipher allowlist, and anti-injection checks).
 func SurgeShadowTLSCompatible(s ShadowTLSSpec, tag, server string, port any, method, ssPassword string) bool {
-	if s.Invalid || strings.TrimSpace(server) == "" || portNumber(port) == 0 {
+	if s.Invalid || strings.TrimSpace(server) == "" || portNumber(port) == 0 || strings.TrimSpace(ssPassword) == "" {
 		return false
 	}
 	if s.Version != 2 && s.Version != 3 {
@@ -249,6 +252,12 @@ var directDialOptions = []string{
 	"connect_timeout", "tcp_fast_open", "tcp_multi_path",
 	"disable_tcp_keep_alive", "tcp_keep_alive", "tcp_keep_alive_interval",
 	"udp_fragment", "network_strategy", "network_type", "fallback_network_type", "fallback_delay",
+}
+
+// DirectDialOptionKeys returns the sing-box direct-dial outbound option keys
+// carried by a direct outbound (and transferred to/from a shadowtls carrier).
+func DirectDialOptionKeys() []string {
+	return slices.Clone(directDialOptions)
 }
 
 func stripDialOptions(n obj) {

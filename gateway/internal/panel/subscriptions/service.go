@@ -98,15 +98,29 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 				if strings.EqualFold(api.S(o, "type"), "shadowsocks") && api.S(o, "plugin") == "" {
 					if via := api.S(o, "detour"); via != "" {
 						if st := shadowtlsByTag[via]; st != nil {
+							stVia := api.S(st, "detour")
+							if stVia != "" && shadowtlsByTag[stVia] != nil {
+								// Nested shadowtls carriers cannot be represented by a single plugin node.
+								skipped++
+								continue
+							}
 							merged := maps.Clone(o)
 							merged["server"] = st["server"]
 							merged["server_port"] = st["server_port"]
 							merged["plugin"] = "shadow-tls"
 							merged["plugin_opts"] = nodeparser.ShadowTLSPluginOptsFromOutbound(st)
-							if stVia := api.S(st, "detour"); stVia != "" {
+							for _, k := range render.DirectDialOptionKeys() {
+								delete(merged, k)
+							}
+							if stVia != "" {
 								merged["detour"] = stVia
 							} else {
 								delete(merged, "detour")
+								for _, k := range render.DirectDialOptionKeys() {
+									if v, exists := st[k]; exists {
+										merged[k] = v
+									}
+								}
 							}
 							candidate = merged
 							stlsTag = via

@@ -1,6 +1,7 @@
 package subscriptions
 
 import (
+	"strings"
 	"testing"
 
 	"policygate/gateway/internal/panel/api"
@@ -73,11 +74,101 @@ func TestParseShadowTLSSubscriptions(t *testing.T) {
 			t.Fatalf("unexpected sing-box json result: len=%d meta=%+v nodes=%+v", len(nodes), meta, nodes)
 		}
 		st := nodes[0]
-		if st["tag"] != "HK-STLS-JSON" || st["server"] != "198.51.100.20" || st["plugin"] != "shadow-tls" || st["detour"] != "Relay-SG" {
+		if st["type"] != "shadowsocks" || st["tag"] != "HK-STLS-JSON" || st["server"] != "198.51.100.20" || st["plugin"] != "shadow-tls" || st["detour"] != "Relay-SG" {
 			t.Fatalf("folded shadow-tls node mismatch: %+v", st)
 		}
 		if st["plugin_opts"] != "host=cdn.example.com;password=stls-json-password;version=3;client-fingerprint=chrome" {
 			t.Fatalf("unexpected folded plugin_opts: %v", st["plugin_opts"])
+		}
+		relay := nodes[1]
+		if relay["type"] != "socks" || relay["tag"] != "Relay-SG" {
+			t.Fatalf("expected Relay-SG socks outbound preserved and carrier excluded, got %+v", relay)
+		}
+	})
+
+	t.Run("singbox_json_preserves_carrier_dial_options_and_semicolon_password", func(t *testing.T) {
+		body := `{
+  "outbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "HK-STLS-Dial",
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "AAAAAAAAAAAAAAAAAAAAAA==",
+      "detour": "hk-stls-carrier"
+    },
+    {
+      "type": "shadowtls",
+      "tag": "hk-stls-carrier",
+      "server": "node.example.test",
+      "server_port": 443,
+      "version": 3,
+      "password": "stls;semi;password",
+      "domain_resolver": "dns_direct",
+      "routing_mark": 255,
+      "bind_interface": "eth0",
+      "tls": {"enabled": true, "server_name": "cdn.example.com"}
+    }
+  ]
+}`
+		nodes, meta, err := parse(body, api.M{})
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		if len(nodes) != 1 || meta["skipped_unsupported_count"] != 0 {
+			t.Fatalf("unexpected result: len=%d meta=%+v", len(nodes), meta)
+		}
+		st := nodes[0]
+		if st["domain_resolver"] != "dns_direct" || st["bind_interface"] != "eth0" || api.Int(st["routing_mark"]) != 255 {
+			t.Fatalf("carrier direct-dial options lost during folding: %+v", st)
+		}
+		if !strings.HasPrefix(api.S(st, "plugin_opts"), "{") || !strings.Contains(api.S(st, "plugin_opts"), "stls;semi;password") {
+			t.Fatalf("semicolon password not preserved losslessly: %v", st["plugin_opts"])
+		}
+	})
+
+	t.Run("singbox_json_rejects_nested_shadowtls_carriers", func(t *testing.T) {
+		body := `{
+  "outbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "HK-STLS-Nested",
+      "method": "aes-256-gcm",
+      "password": "ss-password",
+      "detour": "stls-inner"
+    },
+    {
+      "type": "shadowtls",
+      "tag": "stls-inner",
+      "server": "198.51.100.30",
+      "server_port": 443,
+      "version": 3,
+      "password": "inner-password",
+      "tls": {"enabled": true, "server_name": "inner.example.com"},
+      "detour": "stls-outer"
+    },
+    {
+      "type": "shadowtls",
+      "tag": "stls-outer",
+      "server": "198.51.100.31",
+      "server_port": 443,
+      "version": 3,
+      "password": "outer-password",
+      "tls": {"enabled": true, "server_name": "outer.example.com"}
+    },
+    {
+      "type": "socks",
+      "tag": "Relay-Keep",
+      "server": "198.51.100.32",
+      "server_port": 1080
+    }
+  ]
+}`
+		nodes, meta, err := parse(body, api.M{})
+		if err != nil {
+			t.Fatalf("parse nested shadowtls failed: %v", err)
+		}
+		if len(nodes) != 1 || nodes[0]["tag"] != "Relay-Keep" || meta["skipped_unsupported_count"] != 3 {
+			t.Fatalf("expected nested shadowtls skipped cleanly: nodes=%+v meta=%+v", nodes, meta)
 		}
 	})
 

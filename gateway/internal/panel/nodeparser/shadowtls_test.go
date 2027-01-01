@@ -92,4 +92,61 @@ func TestShadowTLSParseClashAndCompat(t *testing.T) {
 	if edited == nil || edited["plugin"] != "shadow-tls" || edited["plugin_opts"] != clashNode["plugin_opts"] {
 		t.Fatalf("editing shadowsocks lost plugin/plugin_opts: %+v", edited)
 	}
+
+	// Non-scalar version (e.g. boolean true) must be preserved as invalid rather than defaulting to v1/v2.
+	boolVerNode := Clash(api.M{
+		"type":     "ss",
+		"name":     "HK-STLS-BoolVer",
+		"server":   "198.51.100.15",
+		"port":     443,
+		"cipher":   "aes-256-gcm",
+		"password": "ss-pass",
+		"plugin":   "shadow-tls",
+		"plugin-opts": api.M{
+			"host":     "www.example.com",
+			"password": "stls-pass",
+			"version":  true,
+		},
+	})
+	if c := Compat(boolVerNode); c["singbox"] != false || c["clash"] != false || c["surge"] != false {
+		t.Fatalf("expected non-scalar version incompatible on all clients, got %+v (opts=%v)", c, boolVerNode["plugin_opts"])
+	}
+
+	// Semicolon inside structured password uses lossless JSON encoding and merges top-level fingerprint cleanly.
+	semiNode := Clash(api.M{
+		"type":               "ss",
+		"name":               "HK-STLS-Semi",
+		"server":             "198.51.100.16",
+		"port":               443,
+		"cipher":             "aes-256-gcm",
+		"password":           "ss-pass",
+		"client-fingerprint": "chrome",
+		"plugin":             "shadow-tls",
+		"plugin-opts": api.M{
+			"host":     "www.example.com",
+			"password": "pass;with;semicolon",
+			"version":  3,
+		},
+	})
+	if semiNode == nil || !strings.HasPrefix(api.S(semiNode, "plugin_opts"), "{") {
+		t.Fatalf("expected lossless JSON plugin_opts for semicolon password, got %+v", semiNode)
+	}
+	if c := Compat(semiNode); c["singbox"] != true || c["clash"] != true || c["surge"] != true {
+		t.Fatalf("expected semicolon-password shadow-tls node compatible, got %+v", c)
+	}
+
+	// Clash compat must reject shadow-tls nodes missing server or valid server_port.
+	missingEndpoint := api.M{
+		"type":        "shadowsocks",
+		"tag":         "HK-STLS-NoServer",
+		"server":      "",
+		"server_port": 0,
+		"method":      "aes-256-gcm",
+		"password":    "ss-pass",
+		"plugin":      "shadow-tls",
+		"plugin_opts": "host=www.example.com;password=stls-pass;version=3",
+	}
+	if c := Compat(missingEndpoint); c["clash"] != false || c["surge"] != false {
+		t.Fatalf("expected missing server/port incompatible for clash and surge, got %+v", c)
+	}
 }
