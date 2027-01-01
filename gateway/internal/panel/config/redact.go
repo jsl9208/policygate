@@ -54,6 +54,13 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			if sensitive.MatchString(key) || key == "sub_fetch_proxy" {
 				add(x)
 			}
+			if strings.EqualFold(key, "plugin_opts") {
+				for _, part := range strings.Split(x, ";") {
+					if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok && sensitive.MatchString(strings.TrimSpace(k)) {
+						add(strings.TrimSpace(v))
+					}
+				}
+			}
 			if strings.Contains(x, "://") {
 				if u, err := url.Parse(x); err == nil {
 					if pw, ok := u.User.Password(); ok {

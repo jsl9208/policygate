@@ -444,6 +444,15 @@ func Parse(line string) api.M {
 		m["method"] = user
 		m["password"] = pass
 		m["plugin"], m["plugin_opts"], _ = strings.Cut(get("plugin"), ";")
+		if api.S(m, "plugin") == "" {
+			if stls := get("shadow-tls", "shadow_tls"); stls != "" {
+				m["plugin"] = "shadow-tls"
+				m["plugin_opts"] = stls
+			}
+		}
+		if pluginName(api.S(m, "plugin")) == "shadow-tls" {
+			m["plugin_opts"] = pluginOptions("shadow-tls", m["plugin_opts"])
+		}
 	default:
 		if has {
 			user += ":" + pass
@@ -475,16 +484,76 @@ func Parse(line string) api.M {
 }
 
 func pluginName(name string) string {
-	name = strings.ToLower(name)
-	if name == "obfs" || name == "simple-obfs" {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case "obfs", "simple-obfs":
 		return "obfs-local"
+	case "shadow-tls", "shadowtls":
+		return "shadow-tls"
 	}
 	return name
 }
 
+func decodeShadowTLSOptsJSON(raw string) api.M {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, ";") {
+		return nil
+	}
+	var m api.M
+	if strings.HasPrefix(s, "{") && json.Unmarshal([]byte(s), &m) == nil && m != nil {
+		return m
+	}
+	if idx := strings.IndexByte(s, '='); idx >= 0 && strings.Trim(s[idx:], "=") != "" {
+		return nil
+	}
+	if decoded := Decode(s); decoded != "" && json.Unmarshal([]byte(decoded), &m) == nil && m != nil {
+		return m
+	}
+	return nil
+}
+
+// ShadowTLSPluginOptsFromOutbound serializes a sing-box shadowtls outbound
+// into canonical plugin_opts format for single-node storage.
+func ShadowTLSPluginOptsFromOutbound(st api.M) string {
+	if st == nil {
+		return ""
+	}
+	tls := api.Obj(st["tls"])
+	if tls["enabled"] != true {
+		return ""
+	}
+	opts := api.M{}
+	put(opts, "host", api.S(tls, "server_name"))
+	if pw := scalarString(st["password"]); pw != "" {
+		opts["password"] = pw
+	}
+	if v, exists := st["version"]; exists && v != nil {
+		opts["version"] = v
+	}
+	if fp := api.S(api.Obj(tls["utls"]), "fingerprint"); fp != "" {
+		opts["client-fingerprint"] = fp
+	}
+	if alpn := api.Strings(tls["alpn"]); len(alpn) > 0 {
+		opts["alpn"] = strings.Join(alpn, ",")
+	}
+	if yes(tls["insecure"]) {
+		opts["skip-cert-verify"] = true
+	}
+	return pluginOptions("shadow-tls", opts)
+}
+
 func pluginOptions(name string, raw any) string {
 	if text, ok := raw.(string); ok {
-		return strings.TrimSpace(text)
+		text = strings.TrimSpace(text)
+		if name == "shadow-tls" {
+			if m := decodeShadowTLSOptsJSON(text); m != nil {
+				raw = m
+			} else {
+				return text
+			}
+		} else {
+			return text
+		}
 	}
 	opts := api.Obj(raw)
 	if opts == nil {
@@ -512,6 +581,27 @@ func pluginOptions(name string, raw any) string {
 		}
 		if yes(opts["skip-cert-verify"]) {
 			add("skip-cert-verify", "true")
+		}
+	case "shadow-tls":
+		add("host", api.Or(api.S(opts, "host"), api.S(opts, "sni")))
+		add("password", scalarString(api.Default(opts["password"], opts["passwd"])))
+		add("version", scalarString(api.Default(opts["version"], opts["v"])))
+		add("client-fingerprint", api.Or(api.S(opts, "client-fingerprint"), api.S(opts, "client_fingerprint"), api.S(opts, "fingerprint"), api.S(opts, "fp")))
+		if rawALPN := opts["alpn"]; rawALPN != nil {
+			if list := api.Strings(rawALPN); len(list) > 0 {
+				add("alpn", strings.Join(list, ","))
+			} else {
+				add("alpn", scalarString(rawALPN))
+			}
+		}
+		if rawSkip := api.Default(opts["skip-cert-verify"], api.Default(opts["skip_cert_verify"], opts["insecure"])); rawSkip != nil {
+			if b, ok := parseStrictBool(rawSkip); ok {
+				if b {
+					add("skip-cert-verify", "true")
+				}
+			} else {
+				add("skip-cert-verify", scalarString(rawSkip))
+			}
 		}
 	default:
 		for _, key := range slices.Sorted(maps.Keys(opts)) {
@@ -573,7 +663,16 @@ func Clash(p api.M) api.M {
 	m["disable_sni"] = yes(api.Default(p["disable-sni"], p["disable_sni"]))
 	if plugin := pluginName(api.S(p, "plugin")); plugin != "" {
 		m["plugin"] = plugin
-		m["plugin_opts"] = pluginOptions(plugin, api.Default(p["plugin-opts"], p["plugin_opts"]))
+		opts := pluginOptions(plugin, api.Default(p["plugin-opts"], p["plugin_opts"]))
+		if plugin == "shadow-tls" {
+			if fp := api.S(m, "fingerprint"); fp != "" && render.ParseShadowTLSPluginOpts(opts).ClientFingerprint == "" {
+				if opts != "" {
+					opts += ";"
+				}
+				opts += "client-fingerprint=" + fp
+			}
+		}
+		m["plugin_opts"] = opts
 	}
 	if proto(api.S(p, "type")) == "socks" {
 		if v, exists := p["udp"]; exists && !yes(v) {

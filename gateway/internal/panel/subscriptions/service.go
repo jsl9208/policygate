@@ -76,16 +76,55 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 			}
 		} else {
 			format = "singbox_json"
-			for _, x := range api.Arr(doc["outbounds"]) {
+			outbounds := api.Arr(doc["outbounds"])
+			shadowtlsByTag := map[string]api.M{}
+			for _, x := range outbounds {
+				o := api.Obj(x)
+				if strings.EqualFold(api.S(o, "type"), "shadowtls") {
+					if tag := api.S(o, "tag"); tag != "" {
+						shadowtlsByTag[tag] = o
+					}
+				}
+			}
+			consumedShadowTLS := map[string]bool{}
+			for _, x := range outbounds {
 				o := api.Obj(x)
 				switch strings.ToLower(api.S(o, "type")) {
-				case "direct", "block", "dns", "selector", "urltest":
+				case "direct", "block", "dns", "selector", "urltest", "shadowtls":
 					continue
 				}
-				if nodeparser.Compat(o)["singbox"] == true && api.S(o, "server") != "" && api.Int(o["server_port"]) > 0 {
-					nodeparser.NormalizeSubscriptionDetour(o)
-					a = append(a, o)
+				candidate := o
+				stlsTag := ""
+				if strings.EqualFold(api.S(o, "type"), "shadowsocks") && api.S(o, "plugin") == "" {
+					if via := api.S(o, "detour"); via != "" {
+						if st := shadowtlsByTag[via]; st != nil {
+							merged := maps.Clone(o)
+							merged["server"] = st["server"]
+							merged["server_port"] = st["server_port"]
+							merged["plugin"] = "shadow-tls"
+							merged["plugin_opts"] = nodeparser.ShadowTLSPluginOptsFromOutbound(st)
+							if stVia := api.S(st, "detour"); stVia != "" {
+								merged["detour"] = stVia
+							} else {
+								delete(merged, "detour")
+							}
+							candidate = merged
+							stlsTag = via
+						}
+					}
+				}
+				if nodeparser.Compat(candidate)["singbox"] == true && api.S(candidate, "server") != "" && api.Int(candidate["server_port"]) > 0 {
+					nodeparser.NormalizeSubscriptionDetour(candidate)
+					a = append(a, candidate)
+					if stlsTag != "" {
+						consumedShadowTLS[stlsTag] = true
+					}
 				} else {
+					skipped++
+				}
+			}
+			for tag := range shadowtlsByTag {
+				if !consumedShadowTLS[tag] {
 					skipped++
 				}
 			}
