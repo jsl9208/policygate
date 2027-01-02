@@ -1008,9 +1008,11 @@ export function NodesManager({
           .map((x) => x.trim())
           .filter(Boolean),
         fingerprint: form.fingerprint || undefined,
-        reality_enabled: form.reality_enabled,
-        reality_public_key: form.reality_public_key || undefined,
-        reality_short_id: form.reality_short_id || undefined,
+        reality_enabled: form.type === "vless" ? form.reality_enabled : false,
+        reality_public_key:
+          form.type === "vless" && form.reality_enabled ? form.reality_public_key || undefined : undefined,
+        reality_short_id:
+          form.type === "vless" && form.reality_enabled ? form.reality_short_id.trim() : undefined,
         transport_type: form.transport_type,
         ws_path: form.ws_path || undefined,
         ws_host: form.ws_host || undefined,
@@ -2653,6 +2655,9 @@ export function NodesManager({
                     uuid: switchingSnell ? "" : form.uuid,
                     psk: switchingSnell ? "" : form.psk,
                     tls_enabled: nextType === "shadowsocks" || nextType === "socks" || nextType === "snell" ? false : true,
+                    reality_enabled: nextType === "vless" ? form.reality_enabled : false,
+                    reality_public_key: nextType === "vless" ? form.reality_public_key : "",
+                    reality_short_id: nextType === "vless" ? form.reality_short_id : "",
                   });
                 }}
               >

@@ -676,6 +676,39 @@ export function resolvePolicyDeviceTargets(device?: DeviceConfig): RemoteAccessT
   return targets.length > 0 ? targets : ["clash"];
 }
 
+export function findPolicyDeviceMeta(
+  deviceId: string,
+  policyDevices: Record<string, DeviceConfig>
+): DeviceConfig | undefined {
+  if (!deviceId) return undefined;
+  if (Object.prototype.hasOwnProperty.call(policyDevices, deviceId)) {
+    return policyDevices[deviceId];
+  }
+  const lowered = deviceId.trim().toLowerCase();
+  for (const [id, meta] of Object.entries(policyDevices)) {
+    if (id.trim().toLowerCase() === lowered) {
+      return meta;
+    }
+  }
+  return undefined;
+}
+
+export function findOrphanedEndpointDevices(
+  selectedDevices: string[],
+  policyDevices: Record<string, DeviceConfig>
+): string[] {
+  const seen = new Set<string>();
+  const orphaned: string[] = [];
+  for (const devId of selectedDevices || []) {
+    if (!devId || seen.has(devId)) continue;
+    seen.add(devId);
+    if (!findPolicyDeviceMeta(devId, policyDevices)) {
+      orphaned.push(devId);
+    }
+  }
+  return orphaned;
+}
+
 export function createDefaultEndpointDraft(
   existingEndpoints: Pick<RemoteAccessEndpointDraft, "id" | "listen_port" | "public_port">[],
   preferredBindAddress = "",
@@ -891,6 +924,13 @@ export function buildRemoteAccessUpdatePayload(
     const { ports: allowedPorts, errors: portErrs } = parseAllowedPortsInput(ep.allowed_ports_text);
     if (portErrs.length > 0) epErrs.push(...portErrs);
 
+    const orphanedDevices = findOrphanedEndpointDevices(ep.selected_devices, policyDevices);
+    if (form.enabled && orphanedDevices.length > 0) {
+      epErrs.push(
+        `已授权设备 ${orphanedDevices.join("、")} 已从策略 devices 中删除，请先移除孤立授权后再保存`
+      );
+    }
+
     if (epErrs.length > 0) {
       endpointErrors[idx] = epErrs;
       errors.push(...epErrs.map((m) => `端点 ${epId || `#${idx + 1}`}: ${m}`));
@@ -910,16 +950,27 @@ export function buildRemoteAccessUpdatePayload(
     });
 
     for (const devId of ep.selected_devices) {
-      const devMeta = policyDevices[devId];
+      const devMeta = findPolicyDeviceMeta(devId, policyDevices);
       const existing = reusableGrantByKey.get(`${epId}::${devId}`);
-      // Preserve existing grant targets verbatim so saving never silently expands a device's scope
-      // (e.g. a dual-client device granted only ["surge"] stays ["surge"]).
-      const targets: RemoteAccessTarget[] =
-        existing && existing.targets && existing.targets.length > 0
-          ? Array.from(new Set(existing.targets))
-          : devMeta
-          ? resolvePolicyDeviceTargets(devMeta)
-          : (["clash"] as RemoteAccessTarget[]);
+      // Preserve existing grant targets without expanding scope, while intersecting with current
+      // policy device client types so narrowing a device's clients never triggers a 422 deadlock.
+      let targets: RemoteAccessTarget[];
+      if (devMeta) {
+        const allowedTargets = resolvePolicyDeviceTargets(devMeta);
+        if (existing && existing.targets && existing.targets.length > 0) {
+          const intersected = Array.from(new Set(existing.targets)).filter((t) =>
+            allowedTargets.includes(t)
+          );
+          targets = intersected.length > 0 ? intersected : allowedTargets;
+        } else {
+          targets = allowedTargets;
+        }
+      } else {
+        targets =
+          existing && existing.targets && existing.targets.length > 0
+            ? Array.from(new Set(existing.targets))
+            : (["clash"] as RemoteAccessTarget[]);
+      }
 
       builtGrants.push({
         id: existing ? existing.id : "",
@@ -2007,12 +2058,18 @@ export function evaluateAcmeEnvStatus(
     ? REMOTE_ACCESS_ERROR_LABELS[env.circuit_reason] || env.circuit_reason
     : "持续认证、CAA 或策略错误";
 
+  const isUnpublishedManaged =
+    env.environment === "production" && opts?.activeManagedSameFqdn === false;
+  const effectivePendingDelivery =
+    !isUnpublishedManaged &&
+    (env.status === "delivery_pending" || Boolean((env.pending_delivery_generation || "").trim()));
+
   let statusBadge: { tone: BadgeTone; label: string };
   if (circuitOpen) {
     statusBadge = { tone: "error", label: "已熔断" };
   } else if (backoffActive || (env.status === "backoff" && !hasParsedNextAllowed)) {
     statusBadge = { tone: "warn", label: "退避等待中" };
-  } else if (env.status === "delivery_pending" || Boolean(env.pending_delivery_generation)) {
+  } else if (effectivePendingDelivery) {
     statusBadge = { tone: "warn", label: "待交付到网关" };
   } else if (env.status === "valid" || env.cert_valid) {
     statusBadge = { tone: "ok", label: env.environment === "staging" ? "测试签发通过" : "证书有效" };
@@ -2083,6 +2140,14 @@ export function evaluateAcmeEnvStatus(
         tone: "neutral",
         label: "尚未签发生产证书",
         detail: "请先完成生产证书签发后再执行预检与发布",
+        canRetryDelivery: false,
+      };
+    } else if (isUnpublishedManaged) {
+      gatewayAlignment = {
+        status: "not_published",
+        tone: "accent",
+        label: "已签发待发布",
+        detail: "生产证书已本地落盘，保存草稿并通过预检后，前往「预演与发布」即可自动安装至网关。",
         canRetryDelivery: false,
       };
     } else if (hasPendingDelivery) {

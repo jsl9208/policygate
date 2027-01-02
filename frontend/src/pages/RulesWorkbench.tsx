@@ -1166,11 +1166,15 @@ export function RulesWorkbench({
     return { groupMatch, canMerge, matchedIdx };
   }, [diagMeta, safeRoutes, overrideTarget, overrideWriteMode]);
 
-  // Target inline group for "migrate_inline" (exclude original matchedIdx)
+  // Target inline group for "migrate_inline" (exclude original matchedIdx and must precede matchedIdx)
   const migrateInlinePlan = useMemo(() => {
     if (!diagMeta || diagMeta.situation !== "inline_group" || !diagMeta.matchedInlineEntry) return null;
     const targetGroup = findInlineGroupWithIndex(safeRoutes, overrideTarget, diagMeta.matchedIdx);
-    const canMerge = Boolean(targetGroup) && overrideWriteMode !== "new_inline";
+    const canMerge =
+      Boolean(targetGroup) &&
+      diagMeta.matchedIdx !== null &&
+      targetGroup!.index < diagMeta.matchedIdx &&
+      overrideWriteMode !== "new_inline";
     const willDeleteOrig = diagMeta.origInlineRemaining === 0 && !diagMeta.origHasOtherMatchers;
     const willPreserveOtherMatchers =
       diagMeta.origInlineRemaining === 0 && diagMeta.origHasOtherMatchers;
@@ -1375,7 +1379,7 @@ export function RulesWorkbench({
           removed.deletedRow ? null : origIdx
         );
 
-        if (targetGroupInCopy && overrideWriteMode !== "new_inline") {
+        if (targetGroupInCopy && targetGroupInCopy.index < origIdx && overrideWriteMode !== "new_inline") {
           const grp = routesCopy[targetGroupInCopy.index];
           const existingList = [...(grp[overrideMatchType] || [])];
           const normVal =
@@ -1837,7 +1841,13 @@ export function RulesWorkbench({
       );
     }
 
-    if (overrideScope === "migrate_inline" && diagMeta.matched && diagMeta.matchedIdx !== null && migrateInlinePlan) {
+    if (
+      overrideScope === "migrate_inline" &&
+      overrideDomainGuard.allowMigrateRemoval &&
+      diagMeta.matched &&
+      diagMeta.matchedIdx !== null &&
+      migrateInlinePlan
+    ) {
       const displayTargetVal = effectiveOverrideDomain || migrateInlinePlan.entryVal;
       const deleteNote = migrateInlinePlan.willDeleteOrig
         ? "（原组已空将一并删除）"
@@ -4115,6 +4125,7 @@ export function RulesWorkbench({
           onUpdated={onUpdated}
           allTargets={allTargets}
           policyBusy={saving}
+          yamlDirty={yamlDirty}
           runPolicyMutation={runPolicyMutation}
         />
       ) : viewMode === "yaml" ? (

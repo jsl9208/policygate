@@ -686,9 +686,10 @@ export function evaluateOverrideDomainGuard(
       };
     }
 
+    const matchesExactEntry =
+      Boolean(normEdited) && Boolean(normEntry) && normEdited === normEntry;
     const matchesVerifiedEntry =
-      Boolean(normEdited) &&
-      (normEdited === normTested || (Boolean(normEntry) && normEdited === normEntry));
+      Boolean(normEdited) && (normEdited === normTested || matchesExactEntry);
 
     if (!matchesVerifiedEntry) {
       return {
@@ -726,7 +727,7 @@ export function evaluateOverrideDomainGuard(
 
     return {
       allowed: true,
-      allowMigrateRemoval: true,
+      allowMigrateRemoval: matchesExactEntry,
       reason: "ok",
       message: "",
       effectiveDomain: rawEdited,

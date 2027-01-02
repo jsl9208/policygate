@@ -93,6 +93,14 @@ export function ScenesRegions({
   onViewGroupRules,
 }: ScenesRegionsProps) {
   const policy = policyData.policy;
+  const scenesList = Array.isArray(policy.scenes) ? policy.scenes : [];
+  const regionsObj = policy.regions ?? {
+    probe_interval: "60s",
+    list: [],
+    auto_interval: "10m",
+    auto_tolerance: 100,
+  };
+  const regionsList = Array.isArray(regionsObj.list) ? regionsObj.list : [];
   const [localSaving, setLocalSaving] = useState(false);
   const [reloadingNodes, setReloadingNodes] = useState(false);
   const [nodesReloadError, setNodesReloadError] = useState<string | null>(null);
@@ -113,7 +121,7 @@ export function ScenesRegions({
     prefer: string;
   } | null>(null);
   const [iconTarget, setIconTarget] = useState<{ kind: "service" | "region"; name: string } | null>(null);
-  const iconGroups = iconTarget?.kind === "region" ? policy.regions.list : policy.scenes;
+  const iconGroups = iconTarget?.kind === "region" ? regionsList : scenesList;
   const iconIndex = iconGroups.findIndex((g) => g.name === iconTarget?.name);
 
   const [showAddScene, setShowAddScene] = useState(false);
@@ -336,12 +344,12 @@ export function ScenesRegions({
 
   // --- 场景组操作辅助 ---
   const updateScene = (idx: number, patch: Partial<SceneConfig>): Promise<boolean> => {
-    const scenes = policy.scenes.map((s, i) => (i === idx ? applyScenePatch(s, patch) : s));
+    const scenes = scenesList.map((s, i) => (i === idx ? applyScenePatch(s, patch) : s));
     return savePolicy({ ...policy, scenes });
   };
 
   const changeSceneType = async (idx: number, nextType: SceneGroupType) => {
-    const current = policy.scenes[idx];
+    const current = scenesList[idx];
     if (!current) return;
     if (normalizeSceneType(current.type) === nextType) {
       setOpenMenuKey(null);
@@ -349,17 +357,17 @@ export function ScenesRegions({
     }
     setOpenMenuKey(null);
     const ok = await updateScene(idx, { type: nextType });
-    if (ok && nextType === "urltest" && current.options.includes("DIRECT")) {
+    if (ok && nextType === "urltest" && (current.options || []).includes("DIRECT")) {
       flash("warn", `已将「${current.name}」设为自动测速；候选池含 DIRECT 直连，测速时可能优先选中直连`);
     }
   };
 
   const setSceneDefault = (sceneIdx: number, target: string) => {
-    const current = policy.scenes[sceneIdx];
-    if (!current || current.options[0] === target || saving) return;
-    const scenes = policy.scenes.map((s, idx) => {
+    const current = scenesList[sceneIdx];
+    if (!current || (current.options || [])[0] === target || saving) return;
+    const scenes = scenesList.map((s, idx) => {
       if (idx !== sceneIdx) return s;
-      const rest = s.options.filter((o) => o !== target);
+      const rest = (s.options || []).filter((o) => o !== target);
       return { ...s, options: [target, ...rest] };
     });
     void savePolicy({ ...policy, scenes });
@@ -374,12 +382,12 @@ export function ScenesRegions({
   };
 
   const commitSceneOptionsOrder = (sceneIdx: number, nextOpts: string[]): Promise<boolean> => {
-    const scenes = policy.scenes.map((sc, i) => (i === sceneIdx ? { ...sc, options: nextOpts } : sc));
+    const scenes = scenesList.map((sc, i) => (i === sceneIdx ? { ...sc, options: nextOpts } : sc));
     return savePolicy({ ...policy, scenes });
   };
 
   const stepSceneOption = async (sceneIdx: number, optIdx: number, delta: -1 | 1, opt: string) => {
-    const current = policy.scenes[sceneIdx]?.options || [];
+    const current = scenesList[sceneIdx]?.options || [];
     const { next, moved } = moveItemByStep(current, optIdx, delta);
     if (!moved) return;
     const ok = await commitSceneOptionsOrder(sceneIdx, next);
@@ -398,8 +406,8 @@ export function ScenesRegions({
   };
 
   const deleteScene = async (idx: number) => {
-    const deletedName = policy.scenes[idx]?.name;
-    const scenes = policy.scenes.filter((_, i) => i !== idx);
+    const deletedName = scenesList[idx]?.name;
+    const scenes = scenesList.filter((_, i) => i !== idx);
     const ok = await savePolicy({ ...policy, scenes });
     if (ok) {
       setPendingDelete(null);
@@ -409,13 +417,13 @@ export function ScenesRegions({
     }
   };
 
-  const pickerIndex = policy.scenes.findIndex((scene) => scene.name === pickerScene);
-  const picker = policy.scenes[pickerIndex];
+  const pickerIndex = scenesList.findIndex((scene) => scene.name === pickerScene);
+  const picker = scenesList[pickerIndex];
 
   const commitSceneNote = async () => {
     if (!noteModal || saving) return;
     const trimmed = noteModal.value.trim();
-    const orig = (policy.scenes[noteModal.idx]?.note || "").trim();
+    const orig = (scenesList[noteModal.idx]?.note || "").trim();
     if (trimmed === orig) {
       setNoteModal(null);
       return;
@@ -456,7 +464,7 @@ export function ScenesRegions({
       },
       { icon: newScene.icon, note: newScene.note, type: newScene.type }
     );
-    const ok = await savePolicy({ ...policy, scenes: [...policy.scenes, sc] });
+    const ok = await savePolicy({ ...policy, scenes: [...scenesList, sc] });
     if (ok) {
       setShowAddScene(false);
       setNewScene({
@@ -562,13 +570,13 @@ export function ScenesRegions({
 
   // --- 地区组操作辅助 ---
   const updateAutoRegionType = (nextType: AutoRegionGroupType) => {
-    if (normalizeAutoRegionType(policy.regions.auto_type) === nextType) return;
-    void savePolicy({ ...policy, regions: applyAutoRegionType(policy.regions, nextType) });
+    if (normalizeAutoRegionType(regionsObj.auto_type) === nextType) return;
+    void savePolicy({ ...policy, regions: applyAutoRegionType(regionsObj, nextType) });
   };
 
   const updateRegion = (idx: number, patch: Partial<RegionConfig>): Promise<boolean> => {
-    const list = policy.regions.list.map((r, i) => (i === idx ? applyRegionPatch(r, patch) : r));
-    return savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    const list = regionsList.map((r, i) => (i === idx ? applyRegionPatch(r, patch) : r));
+    return savePolicy({ ...policy, regions: { ...regionsObj, list } });
   };
 
   const commitRegionRule = async () => {
@@ -576,13 +584,13 @@ export function ScenesRegions({
     const nextFilter = regionRuleModal.filter.trim();
     const nextPrefer = regionRuleModal.prefer.trim();
     if (!nextFilter) return;
-    const targetIdx = policy.regions.list.findIndex((r) => r.name === regionRuleModal.name);
+    const targetIdx = regionsList.findIndex((r) => r.name === regionRuleModal.name);
     if (targetIdx < 0) {
       setRegionRuleModal(null);
       flash("warn", `地区组「${regionRuleModal.name}」已不存在或已更名`);
       return;
     }
-    const orig = policy.regions.list[targetIdx];
+    const orig = regionsList[targetIdx];
     if (orig.filter === nextFilter && (orig.prefer || "") === nextPrefer) {
       setRegionRuleModal(null);
       return;
@@ -604,8 +612,8 @@ export function ScenesRegions({
     ) {
       return;
     }
-    const list = [...policy.regions.list, buildRegionConfig(newRegion)];
-    const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    const list = [...regionsList, buildRegionConfig(newRegion)];
+    const ok = await savePolicy({ ...policy, regions: { ...regionsObj, list } });
     if (ok) {
       setShowAddRegion(false);
       setNewRegion({ name: "", filter: "", prefer: "" });
@@ -613,9 +621,9 @@ export function ScenesRegions({
   };
 
   const deleteRegion = async (idx: number) => {
-    const deletedName = policy.regions.list[idx]?.name;
-    const list = policy.regions.list.filter((_, i) => i !== idx);
-    const ok = await savePolicy({ ...policy, regions: { ...policy.regions, list } });
+    const deletedName = regionsList[idx]?.name;
+    const list = regionsList.filter((_, i) => i !== idx);
+    const ok = await savePolicy({ ...policy, regions: { ...regionsObj, list } });
     if (ok) {
       setPendingDelete(null);
       if (deletedName && openTrayKey === `region:${deletedName}`) {
@@ -672,7 +680,7 @@ export function ScenesRegions({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">场景组 (Scenes)</h2>
           <div className="flex items-center gap-2 flex-wrap">
-            {policy.scenes.length > 4 && (
+            {scenesList.length > 4 && (
               <div className="relative">
                 <Search
                   size={12}
@@ -706,13 +714,13 @@ export function ScenesRegions({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 gap-3.5 items-stretch">
-          {policy.scenes.map((scene, sIdx) => {
+          {scenesList.map((scene, sIdx) => {
             const sq = sceneQuery.trim().toLowerCase();
             if (
               sq &&
               !scene.name.toLowerCase().includes(sq) &&
               !(scene.note || "").toLowerCase().includes(sq) &&
-              !scene.options.some((o) => o.toLowerCase().includes(sq))
+              !(scene.options || []).some((o) => o.toLowerCase().includes(sq))
             ) {
               return null;
             }
@@ -1062,7 +1070,7 @@ export function ScenesRegions({
                                 <span>{scene.note ? "编辑场景说明" : "添加场景说明"}</span>
                               </button>
 
-                              {policy.scenes.length > 1 && (
+                              {scenesList.length > 1 && (
                                 <>
                                   <div className="my-1 h-px" style={{ background: "var(--border)" }} />
                                   <button
@@ -1246,7 +1254,7 @@ export function ScenesRegions({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold m-0">地区组 (Regions)</h2>
           <div className="flex flex-wrap items-center gap-2">
-            {policy.regions.list.length > 0 && (
+            {regionsList.length > 0 && (
               <div className="relative">
                 <Search
                   size={12}
@@ -1269,7 +1277,7 @@ export function ScenesRegions({
         </div>
 
         {(() => {
-          const autoType = normalizeAutoRegionType(policy.regions.auto_type);
+          const autoType = normalizeAutoRegionType(regionsObj.auto_type);
           return (
             <div
               className="rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
@@ -1329,7 +1337,7 @@ export function ScenesRegions({
         })()}
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5 gap-3.5 items-stretch">
-          {policy.regions.list.map((reg, idx) => {
+          {regionsList.map((reg, idx) => {
             const preview = previewMap.get(reg.name) || { matched_all: [], matched_surge: [] };
             const result = searchRegion(reg, preview.matched_all, regionQuery);
             if (!result) return null;
@@ -2140,16 +2148,16 @@ function SceneCandidatesModal({
   onSaveOptions: (nextOptions: string[]) => Promise<boolean>;
 }) {
   const [query, setQuery] = useState("");
-  const [currentOptions, setCurrentOptions] = useState<string[]>(() => [...scene.options]);
+  const [currentOptions, setCurrentOptions] = useState<string[]>(() => [...(scene.options || [])]);
   const draftScene = useMemo(() => ({ ...scene, options: currentOptions }), [scene, currentOptions]);
   const availableGroups = useMemo(
-    () => candidateGroups(policy.regions.list, policy.scenes, draftScene, query, manualNodes),
-    [policy.regions.list, policy.scenes, draftScene, query, manualNodes]
+    () => candidateGroups(policy.regions?.list || [], policy.scenes || [], draftScene, query, manualNodes),
+    [policy.regions?.list, policy.scenes, draftScene, query, manualNodes]
   );
 
   const hasChanges =
-    currentOptions.length !== scene.options.length ||
-    currentOptions.some((opt, idx) => opt !== scene.options[idx]);
+    currentOptions.length !== (scene.options || []).length ||
+    currentOptions.some((opt, idx) => opt !== (scene.options || [])[idx]);
 
   const removeCurrent = (opt: string) => {
     if (currentOptions.length <= 1) return;

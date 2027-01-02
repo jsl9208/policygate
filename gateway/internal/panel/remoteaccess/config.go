@@ -380,23 +380,25 @@ func (a *Service) validate(c, policy, overlay M) string {
 			return "RA_OVERLAY_CONFLICT"
 		}
 	}
-	for _, v := range arr(c["grants"]) {
-		g := obj(v)
-		allowed := map[string]bool{}
-		for id, x := range obj(policy["devices"]) {
-			if strings.EqualFold(id, str(g, "device_id")) {
-				for _, client := range api.Strings(obj(x)["clients"]) {
-					if strings.EqualFold(client, "surge") {
-						allowed["surge"] = true
-					} else {
-						allowed["clash"] = true
+	if c["enabled"] == true {
+		for _, v := range arr(c["grants"]) {
+			g := obj(v)
+			allowed := map[string]bool{}
+			for id, x := range obj(policy["devices"]) {
+				if strings.EqualFold(id, str(g, "device_id")) {
+					for _, client := range api.Strings(obj(x)["clients"]) {
+						if strings.EqualFold(client, "surge") {
+							allowed["surge"] = true
+						} else {
+							allowed["clash"] = true
+						}
 					}
 				}
 			}
-		}
-		for _, t := range api.Strings(g["targets"]) {
-			if !allowed[t] {
-				return "RA_VALIDATION_FAILED"
+			for _, t := range api.Strings(g["targets"]) {
+				if !allowed[t] {
+					return "RA_VALIDATION_FAILED"
+				}
 			}
 		}
 	}

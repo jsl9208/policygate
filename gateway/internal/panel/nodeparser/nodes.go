@@ -499,6 +499,7 @@ func Mask(o api.M, regions []string) api.M {
 		"fingerprint":                api.S(api.Obj(tls["utls"]), "fingerprint"),
 		"reality_enabled":            real,
 		"reality_public_key_preview": "",
+		"reality_short_id":           api.S(api.Obj(tls["reality"]), "short_id"),
 		"flow":                       api.S(o, "flow"),
 		"method":                     api.S(o, "method"),
 		"alter_id":                   api.Int(o["alter_id"]),

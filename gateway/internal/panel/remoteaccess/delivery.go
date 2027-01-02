@@ -94,6 +94,40 @@ func (a *Service) recordDelivery(fq, gen, leaf, mode string, ok bool) (M, error)
 		"delivery_next_retry_at": s["delivery_next_retry_at"]}, nil
 }
 
+func (a *Service) clearStalePendingDelivery(fq string) {
+	if fq == "" {
+		return
+	}
+	lock, s, err := a.lockState("production")
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	changed := false
+	if pm := obj(s["pending_delivery_by_fqdn"]); pm != nil && pm[fq] != nil {
+		delete(pm, fq)
+		changed = true
+	}
+	if s["pending_delivery_fqdn"] == fq && (str(s, "pending_delivery_generation") != "" || str(s, "pending_delivery_leaf_sha256") != "") {
+		s["pending_delivery_generation"] = ""
+		s["pending_delivery_fqdn"] = ""
+		s["pending_delivery_leaf_sha256"] = ""
+		s["delivery_consecutive_failures"] = 0
+		s["delivery_next_retry_at"] = nil
+		changed = true
+	}
+	if changed {
+		if s["status"] == "delivery_pending" && !issuanceBlocked(s) {
+			if a.current("acme/production", fq) != nil {
+				s["status"] = "valid"
+			} else {
+				s["status"] = "idle"
+			}
+		}
+		_ = a.saveState(s)
+	}
+}
+
 func (a *Service) deliver(ctx context.Context, meta M) M {
 	fq, leaf := str(meta, "fqdn"), str(meta, "leaf_sha256")
 	if meta["environment"] != "production" || leaf == "" {
@@ -105,7 +139,13 @@ func (a *Service) deliver(ctx context.Context, meta M) M {
 	defer a.publishing.Store(false)
 	act := a.load("active")
 	c := obj(act["config"])
-	if c["enabled"] != true || c["mode"] != "managed" || c["fqdn"] != fq || act["emergency_disabled"] == true || pending(a.load("intent")) {
+	if c["enabled"] != true || c["mode"] != "managed" || c["fqdn"] != fq {
+		if act["emergency_disabled"] != true && !pending(a.load("intent")) {
+			a.clearStalePendingDelivery(fq)
+		}
+		return nil
+	}
+	if act["emergency_disabled"] == true || pending(a.load("intent")) {
 		return nil
 	}
 	status := func() bool {

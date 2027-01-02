@@ -189,10 +189,14 @@ export function DnsManager({
   const [simError, setSimError] = useState("");
 
   const mountedRef = useRef(true);
+  const querylogSeqRef = useRef(0);
+  const simSeqRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      querylogSeqRef.current += 1;
+      simSeqRef.current += 1;
     };
   }, []);
 
@@ -214,6 +218,7 @@ export function DnsManager({
 
   const fetchQuerylog = useCallback(
     async (opts?: { search?: string; response_status?: string; client?: string; mode?: "fast" | "deep" }) => {
+      const seq = ++querylogSeqRef.current;
       setLoadingLogs(true);
       try {
         const res = await api.getDnsQuerylog({
@@ -223,16 +228,16 @@ export function DnsManager({
           mode: opts?.mode ?? queryMode,
           limit: 120,
         });
-        if (mountedRef.current) {
+        if (mountedRef.current && seq === querylogSeqRef.current) {
           setLogs(res.items || []);
           setScannedCount(res.scanned_count ?? (res.items || []).length);
         }
       } catch (ex) {
-        if (mountedRef.current) {
+        if (mountedRef.current && seq === querylogSeqRef.current) {
           flash("error", `查询日志加载失败：${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
-        if (mountedRef.current) setLoadingLogs(false);
+        if (mountedRef.current && seq === querylogSeqRef.current) setLoadingLogs(false);
       }
     },
     [searchInput, responseStatus, clientFilter, queryMode]
@@ -534,8 +539,14 @@ export function DnsManager({
     }
   };
 
+  const closeSimModal = useCallback(() => {
+    simSeqRef.current += 1;
+    setSimModalOpen(false);
+  }, []);
+
   const handleInspectDomain = async (domain: string) => {
     if (!domain) return;
+    const seq = ++simSeqRef.current;
     setSimDomain(domain);
     setSimResult(null);
     setSimError("");
@@ -543,11 +554,13 @@ export function DnsManager({
     setSimModalOpen(true);
     try {
       const res = await api.testDomain(domain);
-      if (mountedRef.current) setSimResult(res);
+      if (mountedRef.current && seq === simSeqRef.current) setSimResult(res);
     } catch (ex) {
-      if (mountedRef.current) setSimError(ex instanceof Error ? ex.message : String(ex));
+      if (mountedRef.current && seq === simSeqRef.current) {
+        setSimError(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      if (mountedRef.current) setSimLoading(false);
+      if (mountedRef.current && seq === simSeqRef.current) setSimLoading(false);
     }
   };
 
@@ -2093,7 +2106,7 @@ export function DnsManager({
       <Modal
         open={simModalOpen}
         title={`草稿静态模拟：${simDomain}`}
-        onClose={() => setSimModalOpen(false)}
+        onClose={closeSimModal}
         maxWidth="max-w-lg"
       >
         <div className="space-y-3 text-xs">
@@ -2251,14 +2264,14 @@ export function DnsManager({
                     className="flex justify-end gap-2 pt-2"
                     style={{ borderTop: "1px solid var(--grid)" }}
                   >
-                    <button type="button" className="pp-btn" onClick={() => setSimModalOpen(false)}>
+                    <button type="button" className="pp-btn" onClick={closeSimModal}>
                       关闭
                     </button>
                     <button
                       type="button"
                       className={meta.canAdjustPanel ? "pp-btn pp-btn-primary" : "pp-btn"}
                       onClick={() => {
-                        setSimModalOpen(false);
+                        closeSimModal();
                         onAddRule(simResult.domain);
                       }}
                     >

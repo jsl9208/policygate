@@ -294,6 +294,16 @@ func (a *Service) acmeStatus(fq string, gateway ...M) M {
 		m := a.current(root, fq)
 		acct := a.load(root + "/account")
 		x := api.Copy(s, "status", "gateway_installed_sha256", "gateway_installed_generation", "pending_delivery_generation", "delivery_next_retry_at", "next_allowed_at", "consecutive_failures", "circuit_open", "circuit_reason", "last_error_code", "last_attempt_at", "last_success_at")
+		installedFQ := api.Or(str(s, "gateway_installed_fqdn"), str(s, "fqdn"))
+		if fq != "" && installedFQ != fq {
+			x["gateway_installed_sha256"] = ""
+			x["gateway_installed_generation"] = ""
+		}
+		pendingFQ := str(s, "pending_delivery_fqdn")
+		if fq != "" && pendingFQ != fq {
+			x["pending_delivery_generation"] = ""
+			x["delivery_next_retry_at"] = nil
+		}
 		valid := date(m["not_after"]).After(time.Now()) && !date(m["not_before"]).After(time.Now()) && m["environment"] == env
 		maps.Copy(x, M{
 			"environment":           env,
@@ -318,6 +328,19 @@ func (a *Service) acmeStatus(fq string, gateway ...M) M {
 		}
 		out[env] = x
 		if env == "production" {
+			active := obj(a.load("active")["config"])
+			activeManagedSameFQ := fq != "" && active["enabled"] == true && active["mode"] == "managed" && active["fqdn"] == fq
+			if fq != "" && !activeManagedSameFQ {
+				x["pending_delivery_generation"] = ""
+				x["delivery_next_retry_at"] = nil
+				if x["status"] == "delivery_pending" {
+					if valid {
+						x["status"] = "valid"
+					} else {
+						x["status"] = "idle"
+					}
+				}
+			}
 			if fq != "" && a.CertAlert != nil && m != nil && due(m) {
 				if active, src := a.target(); src == "active" && active["fqdn"] == fq {
 					a.CertAlert(fq, false)
@@ -325,8 +348,7 @@ func (a *Service) acmeStatus(fq string, gateway ...M) M {
 			}
 			out["production_ready_for_fqdn"] = valid && a.production(str(m, "fqdn")) != nil
 			if len(gateway) > 0 && gateway[0]["ok"] == true && m != nil {
-				active := obj(a.load("active")["config"])
-				if active["enabled"] != true || active["mode"] != "managed" || active["fqdn"] != fq {
+				if !activeManagedSameFQ {
 					continue
 				}
 				gw := gateway[0]
@@ -664,15 +686,20 @@ func (a *Service) acme(ctx context.Context, b M, renew, auto bool) (result M, fa
 		s["fqdn"] = latest["fqdn"]
 	}
 	if env == "production" {
+		active := obj(a.load("active")["config"])
 		pm := obj(s["pending_delivery_by_fqdn"])
-		if pm == nil {
-			pm = M{}
-			s["pending_delivery_by_fqdn"] = pm
-		}
-		entry := api.Copy(meta, "generation", "leaf_sha256", "not_before", "not_after", "total_lifetime_days")
-		entry["marked_at"] = now()
-		if s["gateway_installed_generation"] != meta["generation"] {
-			pm[fq] = entry
+		if active["enabled"] == true && active["mode"] == "managed" && active["fqdn"] == fq {
+			if pm == nil {
+				pm = M{}
+				s["pending_delivery_by_fqdn"] = pm
+			}
+			entry := api.Copy(meta, "generation", "leaf_sha256", "not_before", "not_after", "total_lifetime_days")
+			entry["marked_at"] = now()
+			if s["gateway_installed_fqdn"] != fq || s["gateway_installed_generation"] != meta["generation"] {
+				pm[fq] = entry
+			}
+		} else if pm != nil {
+			delete(pm, fq)
 		}
 	}
 	if !save() {

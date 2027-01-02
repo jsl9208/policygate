@@ -78,6 +78,7 @@ import {
   evaluateDdnsFamilyStatus,
   evaluateDdnsTakeoverGuard,
   evaluateUnifiWanOption,
+  findOrphanedEndpointDevices,
   formatBlockingReasonGuide,
   formatConflictBanner,
   getDnsProviderLabel,
@@ -181,6 +182,11 @@ export function RemoteAccessCard({
   const [form, setForm] = useState<RemoteAccessFormDraft | null>(null);
   // Strictly bind optimistic concurrency headers (expected_revision / If-Match) to the loaded/saved form snapshot.
   const [formRevision, setFormRevision] = useState<number | null>(null);
+  const formRevisionRef = useRef<number | null>(null);
+  formRevisionRef.current = formRevision;
+  const loadSeqRef = useRef(0);
+  const isFormDirtyRef = useRef(false);
+  const hasMountedRef = useRef(false);
   const [formEtag, setFormEtag] = useState<string>("");
   const [savedFingerprint, setSavedFingerprint] = useState<string>("");
   const [remoteDraftRevision, setRemoteDraftRevision] = useState<number | null>(null);
@@ -325,6 +331,7 @@ export function RemoteAccessCard({
 
   const loadRemoteAccessState = useCallback(
     async (opts?: { preserveExpanded?: boolean }) => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setLoadError("");
       setFailClosedLock(null);
@@ -333,10 +340,12 @@ export function RemoteAccessCard({
           api.getRemoteAccess(true),
           api.getLegacyRemoteAccessImport().catch(() => null),
         ]);
+        if (seq !== loadSeqRef.current) return;
         const nextForm = stateToRemoteAccessDraft(raRes);
         const rev = raRes.draft.revision;
         setState(raRes);
         setForm(nextForm);
+        formRevisionRef.current = rev;
         setFormRevision(rev);
         setFormEtag(raRes.etag || `"${rev}"`);
         setRemoteDraftRevision(rev);
@@ -385,12 +394,14 @@ export function RemoteAccessCard({
         if (!policyDevicesProp) {
           try {
             const nodesRes = await api.listNodes();
+            if (seq !== loadSeqRef.current) return;
             setDevicesMap(nodesRes.devices || {});
           } catch {
             // non-fatal
           }
         }
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         const parsed = parseRemoteAccessError(err);
         if (parsed.isFailClosedLocked) {
           setFailClosedLock({
@@ -401,15 +412,13 @@ export function RemoteAccessCard({
           setLoadError(parsed.message);
         }
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [policyDevicesProp, syncRemoteDnsProviderState]
   );
-
-  useEffect(() => {
-    void loadRemoteAccessState({ preserveExpanded: refreshSignal > 0 });
-  }, [loadRemoteAccessState, refreshSignal]);
 
   const currentFingerprint = useMemo(
     () => computeRemoteAccessDraftFingerprint(form, formRevision),
@@ -417,6 +426,7 @@ export function RemoteAccessCard({
   );
 
   const isFormDirty = Boolean(form && savedFingerprint && currentFingerprint !== savedFingerprint);
+  isFormDirtyRef.current = isFormDirty;
 
   const hasRemoteDriftOrConflict = Boolean(
     conflictBanner ||
@@ -658,8 +668,10 @@ export function RemoteAccessCard({
       const updated = await api.updateRemoteAccess(built.payload, formEtag || formRevision);
       const nextForm = stateToRemoteAccessDraft(updated);
       const nextRev = updated.draft.revision;
+      loadSeqRef.current += 1;
       setState(updated);
       setForm(nextForm);
+      formRevisionRef.current = nextRev;
       setFormRevision(nextRev);
       setFormEtag(updated.etag || `"${nextRev}"`);
       setRemoteDraftRevision(nextRev);
@@ -797,13 +809,14 @@ export function RemoteAccessCard({
       }
       try {
         const refreshed = await api.getRemoteAccess(false);
+        const latestFormRev = formRevisionRef.current;
         const remoteRev = refreshed.draft.revision;
-        const drifted = formRevision !== null && remoteRev !== formRevision;
-        setState((prev) => mergeRemoteAccessSideRefresh(prev, refreshed, formRevision).nextState);
+        const drifted = latestFormRev !== null && remoteRev !== latestFormRev;
+        setState((prev) => mergeRemoteAccessSideRefresh(prev, refreshed, latestFormRev).nextState);
         setRemoteDraftRevision(remoteRev);
         syncRemoteDnsProviderState(refreshed.dns_credentials_summary);
         if (drifted) {
-          const notice = `检测到远端草稿已更新至 r${remoteRev}（当前编辑表单仍基于 r${formRevision}），为防静默覆盖请先点击「重新加载最新草稿」后再保存。`;
+          const notice = `检测到远端草稿已更新至 r${remoteRev}（当前编辑表单仍基于 r${latestFormRev}），为防静默覆盖请先点击「重新加载最新草稿」后再保存。`;
           setBoundCheck(null);
           setTakeoverConfirmByFamily(emptyDdnsTakeoverConfirmMap());
           setConflictBanner(notice);
@@ -812,8 +825,21 @@ export function RemoteAccessCard({
         // Keep any direct slice patch intact; non-fatal if secondary read-only sync fails.
       }
     },
-    [formRevision, syncRemoteDnsProviderState]
+    [syncRemoteDnsProviderState]
   );
+
+  useEffect(() => {
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      void loadRemoteAccessState({ preserveExpanded: refreshSignal > 0 });
+      return;
+    }
+    if (isFormDirtyRef.current) {
+      void refreshReadOnlySideSlices();
+      return;
+    }
+    void loadRemoteAccessState({ preserveExpanded: true });
+  }, [loadRemoteAccessState, refreshReadOnlySideSlices, refreshSignal]);
 
   // ---------------- Mode B Step 1: DNS Provider Credentials & Read-Only Verify ----------------
 
@@ -3731,45 +3757,84 @@ export function RemoteAccessCard({
                       </div>
 
                       {/* Authorized Devices Multi-Select */}
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-medium">授权设备（来自策略 devices 列表）</div>
-                        {deviceEntries.length === 0 ? (
-                          <div
-                            className="rounded-md px-2.5 py-2 text-[11px]"
-                            style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
-                          >
-                            当前策略尚未声明设备，请先在「路由规则工作台 → 设备」中定义个人设备后再勾选授权。
+                      {(() => {
+                        const orphanedDevices = findOrphanedEndpointDevices(ep.selected_devices, devicesMap);
+                        return (
+                          <div className="space-y-1.5">
+                            <div className="text-xs font-medium">授权设备（来自策略 devices 列表）</div>
+                            {orphanedDevices.length > 0 && (
+                              <div
+                                className="rounded-md px-2.5 py-2 space-y-1.5 text-[11px]"
+                                style={{
+                                  background: "var(--warning-soft)",
+                                  border: "1px solid var(--warning-border)",
+                                  color: "var(--warning-ink)",
+                                }}
+                                data-testid={`ra-ep-orphaned-devices-${idx}`}
+                              >
+                                <div className="font-medium">
+                                  检测到已从策略 devices 中删除的孤立授权设备（启用状态下保存前请先移除）：
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {orphanedDevices.map((orphanId) => (
+                                    <button
+                                      key={orphanId}
+                                      type="button"
+                                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer"
+                                      style={{
+                                        background: "var(--surface-1)",
+                                        border: "1px solid var(--warning-border)",
+                                        color: "var(--critical-ink)",
+                                      }}
+                                      onClick={() => handleToggleEndpointDevice(idx, orphanId)}
+                                      data-testid={`ra-ep-remove-orphan-${idx}-${orphanId}`}
+                                    >
+                                      <span className="mono">{orphanId}</span>
+                                      <span>· 移除</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            {deviceEntries.length === 0 ? (
+                              <div
+                                className="rounded-md px-2.5 py-2 text-[11px]"
+                                style={{ background: "var(--surface-2)", color: "var(--text-muted)" }}
+                              >
+                                当前策略尚未声明设备，请先在「路由规则工作台 → 设备」中定义个人设备后再勾选授权。
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap gap-2">
+                                {deviceEntries.map(([devId, devMeta]) => {
+                                  const checked = ep.selected_devices.includes(devId);
+                                  const targets = resolvePolicyDeviceTargets(devMeta);
+                                  return (
+                                    <label
+                                      key={devId}
+                                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition"
+                                      style={{
+                                        background: checked ? "var(--accent-soft)" : "var(--surface-2)",
+                                        border: `1px solid ${checked ? "var(--accent)" : "var(--border)"}`,
+                                        color: checked ? "var(--accent)" : "var(--text-primary)",
+                                      }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => handleToggleEndpointDevice(idx, devId)}
+                                      />
+                                      <span className="font-medium">{devMeta.name || devId}</span>
+                                      <span className="mono text-[10px] opacity-75">
+                                        {devId} · {targets.join("/")}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            {deviceEntries.map(([devId, devMeta]) => {
-                              const checked = ep.selected_devices.includes(devId);
-                              const targets = resolvePolicyDeviceTargets(devMeta);
-                              return (
-                                <label
-                                  key={devId}
-                                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition"
-                                  style={{
-                                    background: checked ? "var(--accent-soft)" : "var(--surface-2)",
-                                    border: `1px solid ${checked ? "var(--accent)" : "var(--border)"}`,
-                                    color: checked ? "var(--accent)" : "var(--text-primary)",
-                                  }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() => handleToggleEndpointDevice(idx, devId)}
-                                  />
-                                  <span className="font-medium">{devMeta.name || devId}</span>
-                                  <span className="mono text-[10px] opacity-75">
-                                    {devId} · {targets.join("/")}
-                                  </span>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                        );
+                      })()}
 
                       {/* Collapsible Advanced Options */}
                       <div className="pt-1" style={{ borderTop: "1px solid var(--grid)" }}>

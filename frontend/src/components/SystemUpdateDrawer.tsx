@@ -90,6 +90,7 @@ export function SystemUpdateDrawer({
   onUpdatedRef.current = onUpdated;
   const onKernelChangedRef = useRef(onKernelChanged);
   onKernelChangedRef.current = onKernelChanged;
+  const fetchSeqRef = useRef(0);
 
   const isRunning = data?.task?.state === "running";
   const taskIsKernel = isKernelTask(data?.task);
@@ -120,10 +121,11 @@ export function SystemUpdateDrawer({
     setNotesExpanded(false);
     setKernelNotesExpanded(false);
     let alive = true;
+    const seq = ++fetchSeqRef.current;
     void api
       .getSystemUpdate()
       .then((fresh) => {
-        if (alive) onUpdatedRef.current(fresh);
+        if (alive && seq === fetchSeqRef.current) onUpdatedRef.current(fresh);
       })
       .catch(() => {
         // 打开时的静默刷新失败不覆盖已有内容
@@ -158,18 +160,31 @@ export function SystemUpdateDrawer({
     return () => ro?.disconnect();
   }, [open, notesExpanded, releaseNotes?.tag, effectiveNotesBody]);
 
-  // 后台升级或回退进行中时持续静默轮询，兼容 panel 重启期间短暂断连并自动恢复
+  // 后台升级或回退进行中时持续串行静默轮询，兼容 panel 重启期间短暂断连并自动恢复
   useEffect(() => {
     if (!isRunning && !reconnecting) return;
     let alive = true;
-    const timer = window.setInterval(async () => {
+    let timer: number | null = null;
+
+    const scheduleNext = () => {
+      if (!alive) return;
+      timer = window.setTimeout(() => {
+        void pollOnce();
+      }, 2000);
+    };
+
+    const pollOnce = async () => {
+      if (!alive) return;
+      const seq = ++fetchSeqRef.current;
+      let shouldContinue = true;
       try {
         const latest = await api.getSystemUpdate();
-        if (!alive) return;
+        if (!alive || seq !== fetchSeqRef.current) return;
         setReconnecting(false);
         onUpdatedRef.current(latest);
         const st = latest.task;
         if (st && st.state !== "running") {
+          shouldContinue = false;
           const terminalKey = `${st.id}:${st.state}:${st.updated_at || ""}`;
           if (lastTerminalKeyRef.current !== terminalKey) {
             lastTerminalKeyRef.current = terminalKey;
@@ -203,20 +218,30 @@ export function SystemUpdateDrawer({
         }
       } catch {
         // systemd 重启 policygate-panel 的 1~3 秒内会短暂网络中断，静默等待恢复
-        if (alive) setReconnecting(true);
+        if (alive && seq === fetchSeqRef.current) setReconnecting(true);
+      } finally {
+        if (alive && shouldContinue && seq === fetchSeqRef.current) {
+          scheduleNext();
+        }
       }
-    }, 2000);
+    };
+
+    scheduleNext();
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
     };
   }, [isRunning, reconnecting, flash]);
 
   const handleCheck = useCallback(async () => {
     setChecking(true);
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.checkSystemUpdate();
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       if (res.has_update && res.latest_tag) {
         flash("ok", `发现新稳定版本 ${res.latest_tag}`);
       } else if (res.latest_tag) {
@@ -235,9 +260,10 @@ export function SystemUpdateDrawer({
     if (!data || isDocker || savingAuto) return;
     const next = !data.auto_update;
     setSavingAuto(true);
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.updateSystemUpdateSettings(next);
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       const hh = String(res.auto_update_hour ?? 4).padStart(2, "0");
       flash("ok", next ? `已开启每天 ${hh}:00 自动更新` : "已关闭自动更新");
     } catch (ex) {
@@ -250,9 +276,10 @@ export function SystemUpdateDrawer({
   const handleApplyUpgrade = async () => {
     if (!data || !data.latest_tag || submitting || isRunning) return;
     setSubmitting(true);
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.applySystemUpdate(data.latest_tag);
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       flash("ok", `已启动更新至 ${data.latest_tag}，将平滑重启面板与网关服务，期间网络可能短暂中断数秒`);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -264,10 +291,11 @@ export function SystemUpdateDrawer({
   const handleConfirmRollback = async () => {
     if (!data?.previous_backup || submitting || isRunning) return;
     setSubmitting(true);
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.rollbackSystemUpdate(data.previous_backup.id);
       setConfirmRollback(false);
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       flash(
         "ok",
         `已启动回退至 ${displayVer(data.previous_backup.version)}，将平滑重启面板与网关服务，期间网络可能短暂中断数秒`
@@ -292,9 +320,10 @@ export function SystemUpdateDrawer({
   const handleCheckKernel = useCallback(async () => {
     setCheckingKernel(true);
     setKernelActionError("");
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.checkKernelUpdate();
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       const k = res.kernel;
       if (k?.has_update && k.latest_tag) {
         flash("ok", `发现 sing-box 新稳定版 ${k.latest_tag}`);
@@ -316,10 +345,11 @@ export function SystemUpdateDrawer({
     if (!kernel?.latest_version || submittingKernel || isRunning) return;
     setSubmittingKernel(true);
     setKernelActionError("");
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.applyKernelUpdate(kernel.latest_version);
       setConfirmKernelUpgrade(false);
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       flash(
         "ok",
         formatKernelTaskStartToast(
@@ -341,10 +371,11 @@ export function SystemUpdateDrawer({
     if (!version || submittingKernel || isRunning) return;
     setSubmittingKernel(true);
     setKernelActionError("");
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await api.rollbackKernelUpdate(version);
       setConfirmKernelRollbackVer("");
-      onUpdatedRef.current(res);
+      if (seq === fetchSeqRef.current) onUpdatedRef.current(res);
       flash(
         "ok",
         formatKernelTaskStartToast(

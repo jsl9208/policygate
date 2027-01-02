@@ -25,13 +25,19 @@ import type {
   PolicyResponse,
   TrafficDeviceItem,
 } from "../types";
-import { DRAFT_STALE_BLOCK_MESSAGE, POLICY_BUSY_BLOCK_MESSAGE, type RunPolicyMutation } from "../utils/rulesetDownload";
+import { VISUAL_WRITE_DIRTY_YAML_MESSAGE } from "../utils/domainTest";
+import {
+  DRAFT_STALE_BLOCK_MESSAGE,
+  POLICY_BUSY_BLOCK_MESSAGE,
+  type RunPolicyMutation,
+} from "../utils/rulesetDownload";
 
 export interface ClientRoutesPanelProps {
   data: PolicyResponse;
   onUpdated: (next: PolicyResponse) => void;
   allTargets: string[];
   policyBusy?: boolean;
+  yamlDirty?: boolean;
   runPolicyMutation?: RunPolicyMutation;
 }
 
@@ -71,6 +77,7 @@ export function ClientRoutesPanel({
   onUpdated,
   allTargets,
   policyBusy = false,
+  yamlDirty = false,
   runPolicyMutation,
 }: ClientRoutesPanelProps) {
   const { flash } = useToast();
@@ -189,6 +196,10 @@ export function ClientRoutesPanel({
     nextList: ClientRouteRule[],
     successMsg: string
   ) => {
+    if (yamlDirty) {
+      flash("warn", VISUAL_WRITE_DIRTY_YAML_MESSAGE);
+      return false;
+    }
     if (saving) {
       flash("warn", POLICY_BUSY_BLOCK_MESSAGE);
       return false;

@@ -640,15 +640,18 @@ export const api = {
     }),
 
   // Traffic Analytics, Leaks Audit, Quota Forecast, Devices & Container Attribution
-  getTrafficSummary: (params: {
-    range: TrafficRange;
-    scope: TrafficScope;
-    tier?: string;
-    tag?: string;
-    outbound?: string;
-    client_key?: string;
-    scene?: string;
-  }) => {
+  getTrafficSummary: (
+    params: {
+      range: TrafficRange;
+      scope: TrafficScope;
+      tier?: string;
+      tag?: string;
+      outbound?: string;
+      client_key?: string;
+      scene?: string;
+    },
+    opts?: { signal?: AbortSignal }
+  ) => {
     const qs = new URLSearchParams();
     qs.set("range", params.range);
     qs.set("scope", params.scope);
@@ -657,12 +660,26 @@ export const api = {
     if (params.outbound) qs.set("outbound", params.outbound);
     if (params.client_key) qs.set("client_key", params.client_key);
     if (params.scene) qs.set("scene", params.scene);
-    return req<TrafficSummaryResponse>(`/api/traffic/summary?${qs.toString()}`);
+    return req<TrafficSummaryResponse>(
+      `/api/traffic/summary?${qs.toString()}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   },
-  getTrafficLeaks: (range: "24h" | "7d" = "24h") =>
-    req<TrafficLeaksResponse>(`/api/traffic/leaks?range=${encodeURIComponent(range)}`),
-  getQuotaForecast: () => req<QuotaForecastResponse>("/api/traffic/quota-forecast"),
-  listTrafficDevices: () => req<TrafficDevicesResponse>("/api/traffic/devices"),
+  getTrafficLeaks: (range: "24h" | "7d" = "24h", opts?: { signal?: AbortSignal }) =>
+    req<TrafficLeaksResponse>(
+      `/api/traffic/leaks?range=${encodeURIComponent(range)}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    ),
+  getQuotaForecast: (opts?: { signal?: AbortSignal }) =>
+    req<QuotaForecastResponse>(
+      "/api/traffic/quota-forecast",
+      opts?.signal ? { signal: opts.signal } : undefined
+    ),
+  listTrafficDevices: (opts?: { signal?: AbortSignal }) =>
+    req<TrafficDevicesResponse>(
+      "/api/traffic/devices",
+      opts?.signal ? { signal: opts.signal } : undefined
+    ),
   setDeviceAlias: (ip: string, alias: string, note = "") =>
     req<TrafficDevicesResponse>(`/api/traffic/devices/${encodeURIComponent(ip)}`, {
       method: "PUT",
@@ -716,7 +733,11 @@ export const api = {
     req<{ ok: boolean; deleted: boolean }>(`/api/devices/icons/custom/${encodeURIComponent(file)}`, {
       method: "DELETE",
     }),
-  getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
+  getConnAgents: (opts?: { signal?: AbortSignal }) =>
+    req<ConnAgentsResponse>(
+      "/api/traffic/agents",
+      opts?.signal ? { signal: opts.signal } : undefined
+    ),
   enrichConnections: (
     connections: {
       id: string;

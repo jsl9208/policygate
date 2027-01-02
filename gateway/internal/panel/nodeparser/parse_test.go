@@ -10,7 +10,7 @@ import (
 )
 
 func TestKeepSecrets(t *testing.T) {
-	old := Parse("vless://hidden-uuid@a.example:443?security=reality&pbk=hidden-public-key&sid=hidden-id#hk")
+	old := Parse("vless://hidden-uuid@a.example:443?security=reality&pbk=hidden-public-key&sid=a1b2c3d4#hk")
 	m := api.M{
 		"type":               "vless",
 		"tag":                "hk",
@@ -19,16 +19,29 @@ func TestKeepSecrets(t *testing.T) {
 		"reality_enabled":    true,
 		"uuid":               "",
 		"reality_public_key": "",
-		"reality_short_id":   "",
 	}
 	next := Build(m, old)
 	real := api.Obj(api.Obj(next["tls"])["reality"])
-	if next["uuid"] != "hidden-uuid" || real["public_key"] != "hidden-public-key" || real["short_id"] != "hidden-id" {
+	if next["uuid"] != "hidden-uuid" || real["public_key"] != "hidden-public-key" || real["short_id"] != "a1b2c3d4" {
 		t.Fatal("credentials lost")
 	}
-	b, _ := json.Marshal(Mask(next, nil))
+	masked := Mask(next, nil)
+	if masked["reality_short_id"] != "a1b2c3d4" {
+		t.Fatalf("expected reality_short_id to be returned by Mask, got %v", masked["reality_short_id"])
+	}
+	b, _ := json.Marshal(masked)
 	if strings.Contains(string(b), "hidden") {
 		t.Fatal("secret in masked view")
+	}
+	// Explicitly passing empty reality_short_id must clear it instead of falling back to old value.
+	m["reality_short_id"] = ""
+	cleared := Build(m, old)
+	clearedReal := api.Obj(api.Obj(cleared["tls"])["reality"])
+	if clearedReal["public_key"] != "hidden-public-key" {
+		t.Fatal("public_key should still be preserved when empty")
+	}
+	if _, exists := clearedReal["short_id"]; exists {
+		t.Fatalf("expected short_id to be cleared when explicitly empty, got %v", clearedReal["short_id"])
 	}
 }
 

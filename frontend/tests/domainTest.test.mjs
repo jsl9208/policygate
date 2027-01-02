@@ -612,6 +612,48 @@ test("evaluateOverrideDomainGuard blocks cross-domain edits and guarded target d
   assert.equal(sameMigrate.allowed, true);
   assert.equal(sameMigrate.allowMigrateRemoval, true);
 
+  // Narrowed subdomain under parent domain_suffix/domain_keyword in migrate_inline ->
+  // allowed as prepend override, MUST NOT delete the broader parent entry.
+  const narrowedSuffix = evaluateOverrideDomainGuard({
+    scope: "migrate_inline",
+    testedResult: {
+      ...panelResultA,
+      domain: "sub.example.com",
+    },
+    editedDomain: "sub.example.com",
+    matchType: "domain_suffix",
+    matchedEntry: { field: "domain_suffix", value: "example.com" },
+  });
+  assert.equal(narrowedSuffix.allowed, true);
+  assert.equal(narrowedSuffix.allowMigrateRemoval, false);
+  assert.equal(narrowedSuffix.reason, "ok");
+
+  const exactParentEntry = evaluateOverrideDomainGuard({
+    scope: "migrate_inline",
+    testedResult: {
+      ...panelResultA,
+      domain: "sub.example.com",
+    },
+    editedDomain: "example.com",
+    matchType: "domain_suffix",
+    matchedEntry: { field: "domain_suffix", value: "example.com" },
+  });
+  assert.equal(exactParentEntry.allowed, true);
+  assert.equal(exactParentEntry.allowMigrateRemoval, true);
+
+  const narrowedKeyword = evaluateOverrideDomainGuard({
+    scope: "migrate_inline",
+    testedResult: {
+      ...panelResultA,
+      domain: "api.sample-host.example.com",
+    },
+    editedDomain: "api.sample-host.example.com",
+    matchType: "domain_keyword",
+    matchedEntry: { field: "domain_keyword", value: "sample-host" },
+  });
+  assert.equal(narrowedKeyword.allowed, true);
+  assert.equal(narrowedKeyword.allowMigrateRemoval, false);
+
   // Changing A -> B in migrate_inline MUST block both write and removal of A (even if B is panel or native)
   for (const hint of [nativeResultB, overlayResultB, builtinResultB, uncertainResultB, null]) {
     const changedMigrate = evaluateOverrideDomainGuard({

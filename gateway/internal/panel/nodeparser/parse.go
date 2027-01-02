@@ -1003,7 +1003,7 @@ func Build(m, old api.M) api.M {
 			return nil
 		}
 	}
-	if t != "shadowsocks" && t != "snell" && ((m["tls_enabled"] != false && t != "http" && t != "socks") || m["tls_enabled"] == true || m["reality_enabled"] == true || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
+	if t != "shadowsocks" && t != "snell" && ((m["tls_enabled"] != false && t != "http" && t != "socks") || m["tls_enabled"] == true || (t == "vless" && m["reality_enabled"] == true) || slices.Contains([]string{"hysteria2", "tuic", "trojan", "anytls"}, t)) {
 		tls := api.M{"enabled": true}
 		put(tls, "server_name", api.S(m, "sni"))
 		for _, k := range []string{"insecure", "disable_sni"} {
@@ -1022,8 +1022,11 @@ func Build(m, old api.M) api.M {
 		if t == "vless" && m["reality_enabled"] == true {
 			prev := api.Obj(api.Obj(old["tls"])["reality"])
 			real := api.M{"enabled": true}
-			for _, k := range []string{"public_key", "short_id"} {
-				put(real, k, api.Or(api.S(m, "reality_"+k), api.S(prev, k)))
+			put(real, "public_key", api.Or(api.S(m, "reality_public_key"), api.S(prev, "public_key")))
+			if _, hasShortID := m["reality_short_id"]; hasShortID {
+				put(real, "short_id", strings.TrimSpace(api.S(m, "reality_short_id")))
+			} else {
+				put(real, "short_id", api.S(prev, "short_id"))
 			}
 			tls["reality"] = real
 			fp = api.Or(fp, "chrome")

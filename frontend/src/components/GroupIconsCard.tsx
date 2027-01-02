@@ -30,8 +30,8 @@ import { SmoothCollapse } from "./SmoothCollapse";
 
 function hasManualPresetIcon(policy: PolicyDocument, cfg: GroupIconsConfig): boolean {
   const values: (GroupIconValue | undefined)[] = [
-    ...policy.scenes.map((g) => g.icon),
-    ...policy.regions.list.map((g) => g.icon),
+    ...(policy.scenes || []).map((g) => g.icon),
+    ...(policy.regions?.list || []).map((g) => g.icon),
     ...Object.values(cfg.system_overrides || {}),
   ];
   return values.some((v) => {
@@ -46,8 +46,8 @@ function hasManualPresetIcon(policy: PolicyDocument, cfg: GroupIconsConfig): boo
 function IconSummary({ policy }: { policy: PolicyDocument }) {
   const cfg = policy.group_icons;
   const allManual = [
-    ...policy.scenes.map((g) => g.icon),
-    ...policy.regions.list.map((g) => g.icon),
+    ...(policy.scenes || []).map((g) => g.icon),
+    ...(policy.regions?.list || []).map((g) => g.icon),
     ...Object.values(cfg?.system_overrides || {}),
   ];
   const manual = allManual.filter((v) => {

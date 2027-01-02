@@ -386,52 +386,98 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [aliasHasManual, setAliasHasManual] = useState(false);
   const [savingAlias, setSavingAlias] = useState(false);
 
-  const fetchSummary = useCallback(async () => {
-    const s = await api.getTrafficSummary({
-      range,
-      scope,
-      tier: tier || undefined,
-      tag: tag || undefined,
-      outbound: outbound || undefined,
-      client_key: clientKey || undefined,
-      scene: scene || undefined,
-    });
-    setSummary(s);
-  }, [range, scope, tier, tag, outbound, clientKey, scene]);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const abortCtrlRef = useRef<AbortController | null>(null);
 
-  const fetchAux = useCallback(async () => {
-    const leakRange: "24h" | "7d" = range === "24h" ? "24h" : "7d";
-    const [lk, fc, ag, dev] = await Promise.all([
-      api.getTrafficLeaks(leakRange).catch(() => null),
-      api.getQuotaForecast().catch(() => null),
-      api.getConnAgents().catch(() => null),
-      api.listTrafficDevices().catch(() => null),
-    ]);
-    if (lk) setLeaks(lk);
-    if (fc) setForecast(fc.monitors || []);
-    if (ag) setAgents(ag.agents || []);
-    if (dev) setDevicesInfo(dev);
-  }, [range]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+      abortCtrlRef.current?.abort();
+      abortCtrlRef.current = null;
+    };
+  }, []);
+
+  const fetchSummary = useCallback(
+    async (signal?: AbortSignal, seq?: number) => {
+      const s = await api.getTrafficSummary(
+        {
+          range,
+          scope,
+          tier: tier || undefined,
+          tag: tag || undefined,
+          outbound: outbound || undefined,
+          client_key: clientKey || undefined,
+          scene: scene || undefined,
+        },
+        signal ? { signal } : undefined
+      );
+      if (!mountedRef.current || signal?.aborted) return;
+      if (seq !== undefined && seq !== reqSeqRef.current) return;
+      setSummary(s);
+    },
+    [range, scope, tier, tag, outbound, clientKey, scene]
+  );
+
+  const fetchAux = useCallback(
+    async (signal?: AbortSignal, seq?: number) => {
+      const leakRange: "24h" | "7d" = range === "24h" ? "24h" : "7d";
+      const reqOpts = signal ? { signal } : undefined;
+      const [lk, fc, ag, dev] = await Promise.all([
+        api.getTrafficLeaks(leakRange, reqOpts).catch(() => null),
+        api.getQuotaForecast(reqOpts).catch(() => null),
+        api.getConnAgents(reqOpts).catch(() => null),
+        api.listTrafficDevices(reqOpts).catch(() => null),
+      ]);
+      if (!mountedRef.current || signal?.aborted) return;
+      if (seq !== undefined && seq !== reqSeqRef.current) return;
+      if (lk) setLeaks(lk);
+      if (fc) setForecast(fc.monitors || []);
+      if (ag) setAgents(ag.agents || []);
+      if (dev) setDevicesInfo(dev);
+    },
+    [range]
+  );
 
   const refreshAll = useCallback(
     async (silent = false) => {
+      abortCtrlRef.current?.abort();
+      const controller = new AbortController();
+      abortCtrlRef.current = controller;
+      const seq = ++reqSeqRef.current;
+
       if (!silent) setRefreshing(true);
       try {
-        await Promise.all([fetchSummary(), fetchAux()]);
+        await Promise.all([
+          fetchSummary(controller.signal, seq),
+          fetchAux(controller.signal, seq),
+        ]);
       } catch (ex) {
+        if (!mountedRef.current || controller.signal.aborted || seq !== reqSeqRef.current) {
+          return;
+        }
         if (!silent) {
           flash("error", `加载流量统计失败：${ex instanceof Error ? ex.message : String(ex)}`);
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (mountedRef.current && seq === reqSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [fetchSummary, fetchAux]
+    [fetchSummary, fetchAux, flash]
   );
 
   useEffect(() => {
     void refreshAll(false);
+    return () => {
+      reqSeqRef.current += 1;
+      abortCtrlRef.current?.abort();
+      abortCtrlRef.current = null;
+    };
   }, [refreshAll]);
 
   // Light auto-refresh every 30s to align with SQLite flush cadence
@@ -461,7 +507,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       setDevicesInfo(nextDev);
       setAliasModalIp(null);
       flash("ok", `已保存 ${aliasModalIp} 的自定义设备名「${aliasValue.trim()}」`);
-      await fetchSummary();
+      await refreshAll(true);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -477,7 +523,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       setDevicesInfo(nextDev);
       setAliasModalIp(null);
       flash("ok", `已清除 ${aliasModalIp} 的手动别名`);
-      await fetchSummary();
+      await refreshAll(true);
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
