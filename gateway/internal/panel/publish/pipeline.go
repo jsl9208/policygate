@@ -31,6 +31,7 @@ type GatewayValidator = gwdriver.GatewayValidator
 type GatewayController interface {
 	Apply(context.Context, string, []byte) error
 }
+
 const commitTimeout = 90 * time.Second
 
 type RemoteAccessHook interface {
@@ -42,14 +43,14 @@ type RemoteAccessHook interface {
 }
 type Service struct {
 	*api.State
-	Kernel         *kernelcaps.Resolver
-	Validator      GatewayValidator
-	Controller     GatewayController
-	Remote         RemoteAccessHook
-	Drivers        *gwdriver.Manager
-	Features       func(context.Context) api.M
-	busy           *atomic.Bool
-	generation     uint64
+	Kernel             *kernelcaps.Resolver
+	Validator          GatewayValidator
+	Controller         GatewayController
+	Remote             RemoteAccessHook
+	Drivers            *gwdriver.Manager
+	Features           func(context.Context) api.M
+	busy               *atomic.Bool
+	generation         uint64
 	target, driver     string
 	keepalive          time.Duration
 	selectorRetryDelay time.Duration
@@ -206,7 +207,11 @@ func (s *Service) run(ctx context.Context, b api.M, apply, active bool, send emi
 // Rollback supplies the restored revision here so later draft edits cannot
 // change the policy being published after the draft lock is released.
 func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send emit, compile func() *batch) api.M {
-	if apply && s.busy != nil {
+	return s.runWithBusy(ctx, b, apply, active, false, send, compile)
+}
+
+func (s *Service) runWithBusy(ctx context.Context, b api.M, apply, active, busyHeld bool, send emit, compile func() *batch) api.M {
+	if apply && s.busy != nil && !busyHeld {
 		if !s.busy.CompareAndSwap(false, true) {
 			return api.M{"passed": false, "applied": false, "errors": []string{"发布进行中"}}
 		}
@@ -442,10 +447,24 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	res["applied"] = true
 	maps.Copy(res, api.Copy(m, "commit_sha", "short_sha", "published_at"))
 	if j.plan == nil && s.Controller != nil && api.Default(b["reload_gateway"], b["reload_momo"]) != false {
-		sync := s.reload(commitCtx, m, j.tailscale)
+		sync, applyFailed := s.reloadWithFailure(commitCtx, m, j.tailscale)
 		maps.Copy(res, sync)
 		res["momo_reloaded"] = sync["gateway_synced"]
 		res["gateway_reloaded"] = sync["gateway_synced"]
+		if applyFailed {
+			rolledBackLive := s.rollbackLive(m)
+			res["passed"] = false
+			res["applied"] = false
+			res["live_rolled_back"] = rolledBackLive
+			gwSync := api.Obj(sync["gateway_sync"])
+			if code := api.S(gwSync, "error_code"); code != "" {
+				res["error_code"] = code
+			}
+			if rb, ok := gwSync["rolled_back"].(bool); ok {
+				res["rolled_back"] = rb
+			}
+			return fail(5, "网关应用配置失败，已回滚线上配置目录")
+		}
 	}
 	if res["gateway_synced"] == true {
 		changes := detectChangedSelectorDefaults(prevLiveRules, j.result.Rules, j.rendered["singbox"])
@@ -458,6 +477,11 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 }
 
 func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale) api.M {
+	res, _ := s.reloadWithFailure(ctx, m, ts)
+	return res
+}
+
+func (s *Service) reloadWithFailure(ctx context.Context, m api.M, ts remoteaccess.Tailscale) (api.M, bool) {
 	sha := api.S(m, "commit_sha")
 	s.Live.RLock()
 	var data []byte
@@ -478,12 +502,25 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 	if err == nil && data != nil {
 		fbSpec = s.loadLiveFallbackSpec(data)
 	}
-	ok := err == nil && data != nil && s.Controller != nil && valid() && s.applyToGateway(ctx, sha, data, fbSpec) == nil
+	var applyErr error
+	ok := false
+	if err == nil && data != nil && s.Controller != nil && valid() {
+		applyErr = s.applyToGateway(ctx, sha, data, fbSpec)
+		ok = applyErr == nil
+	}
+	applyFailed := !ok
 	sync := api.M{"driver": api.Or(s.driver, s.Runtime().GatewayDriver), "endpoint": s.target, "sha": sha, "ok": ok, "applied_at": nil, "error": nil}
 	if ok {
 		sync["applied_at"] = api.Now()
 	} else {
 		sync["error"] = "网关同步失败"
+		var ae *gwdriver.ApplyError
+		if errors.As(applyErr, &ae) {
+			if ae.ErrorCode != "" {
+				sync["error_code"] = ae.ErrorCode
+			}
+			sync["rolled_back"] = ae.RolledBack
+		}
 	}
 
 	// Never attach a delayed controller response to a newer generation.
@@ -501,7 +538,7 @@ func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale
 	if !ok && sync["ok"] == true {
 		sync["ok"], sync["error"] = false, "线上版本已变更或同步状态写入失败"
 	}
-	return api.M{"gateway_sync": sync, "gateway_synced": ok, "gateway_out_of_sync": !ok}
+	return api.M{"gateway_sync": sync, "gateway_synced": ok, "gateway_out_of_sync": !ok}, applyFailed
 }
 
 // bound freezes one target for validation and activation. An overlapping write

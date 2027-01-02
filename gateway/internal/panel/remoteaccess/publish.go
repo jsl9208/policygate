@@ -586,7 +586,10 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	if !ok {
 		return fail()
 	}
-	ts, _ := LoadTailscale(a.SecretsDir)
+	ts, e := LoadTailscale(a.SecretsDir)
+	if e != nil {
+		return fail()
+	}
 	raw, e = GatewayConfig(raw, ts, obj(m["singbox_compat"]))
 	if e != nil || ctx.Err() != nil {
 		return fail()

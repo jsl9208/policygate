@@ -441,24 +441,43 @@ func loadManagedSSHKey(secretsDir string) (string, error) {
 	return raw, nil
 }
 
-func readAndValidateSSHKeyPath(p string) (string, ssh.Signer, string, error) {
-	if !validSSHKeyPath(p) {
-		return "", nil, "", errors.New("私钥文件路径必须为合法绝对路径")
+var errInvalidSSHKeyPath = errors.New("SSH 私钥路径无效、不在允许的密钥目录内或私钥格式不受支持")
+
+func readAndValidateSSHKeyPathIn(p, secretsDir string) (string, ssh.Signer, string, error) {
+	if !validSSHKeyPath(p) || strings.TrimSpace(secretsDir) == "" {
+		return "", nil, "", errInvalidSSHKeyPath
+	}
+	baseReal, err := filepath.EvalSymlinks(filepath.Clean(secretsDir))
+	if err != nil {
+		return "", nil, "", errInvalidSSHKeyPath
 	}
 	st, err := os.Lstat(p)
-	if err != nil {
-		return "", nil, "", errors.New("无法读取指定的 SSH 私钥文件")
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", nil, "", errInvalidSSHKeyPath
 	}
-	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-		return "", nil, "", errors.New("SSH 私钥路径必须指向普通文件，禁止符号链接")
-	}
-	raw, err := readStoreKeyLimited(filepath.Dir(p), filepath.Base(p))
+	realPath, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return "", nil, "", errors.New("无法读取指定的 SSH 私钥文件")
+		return "", nil, "", errInvalidSSHKeyPath
+	}
+	rel, err := filepath.Rel(baseReal, realPath)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", nil, "", errInvalidSSHKeyPath
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	switch parts[0] {
+	case "remote-access", "ssh", "subscriptions_cache", "tmp":
+		return "", nil, "", errInvalidSSHKeyPath
+	}
+	if len(parts) == 1 && (parts[0] == "openwrt_id" || parts[0] == "asus_id") {
+		return "", nil, "", errInvalidSSHKeyPath
+	}
+	raw, err := readStoreKeyLimited(baseReal, rel)
+	if err != nil {
+		return "", nil, "", errInvalidSSHKeyPath
 	}
 	signer, fp, err := ValidatePrivateKey(raw)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, "", errInvalidSSHKeyPath
 	}
 	return raw, signer, fp, nil
 }
@@ -539,7 +558,7 @@ func loadRouterSSHConfig(envPath, secretsDir string, spec sshTargetSpec) sshRout
 				cfg.privateKey = raw
 			}
 		case sshKeySourcePath:
-			if raw, _, _, err := readAndValidateSSHKeyPath(cfg.keyPath); err == nil {
+			if raw, _, _, err := readAndValidateSSHKeyPathIn(cfg.keyPath, keyDir); err == nil {
 				cfg.privateKey = raw
 			}
 		}
@@ -565,7 +584,7 @@ func routerSSHConfigured(cfg sshRouterConfig, spec sshTargetSpec) bool {
 			_, _, err := ValidatePrivateKey(cfg.privateKey)
 			return err == nil
 		}
-		_, _, _, err := readAndValidateSSHKeyPath(cfg.keyPath)
+		_, _, _, err := readAndValidateSSHKeyPathIn(cfg.keyPath, cfg.secretsDir)
 		return err == nil
 	}
 	if strings.TrimSpace(cfg.privateKey) == "" {
@@ -1093,7 +1112,7 @@ func buildSSHAuthMethods(cfg sshRouterConfig, spec sshTargetSpec) ([]ssh.AuthMet
 			}
 		case sshKeySourcePath:
 			var err error
-			rawKey, _, _, err = readAndValidateSSHKeyPath(cfg.keyPath)
+			rawKey, _, _, err = readAndValidateSSHKeyPathIn(cfg.keyPath, cfg.secretsDir)
 			if err != nil {
 				return nil, err
 			}

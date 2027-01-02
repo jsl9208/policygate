@@ -54,6 +54,55 @@ type InProcessDriver struct {
 var ErrUnavailable = errors.New("gateway unavailable")
 var ErrInvalid = errors.New("invalid gateway request")
 
+// ApplyError carries structured, redacted gateway /v1/apply outcome metadata
+// while unwrapping to ErrInvalid or ErrUnavailable for callers using errors.Is.
+type ApplyError struct {
+	Err        error
+	ErrorCode  string
+	RolledBack bool
+}
+
+func (e *ApplyError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.ErrorCode != "" {
+		return e.ErrorCode
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrUnavailable.Error()
+}
+
+func (e *ApplyError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	if e.Err != nil {
+		return e.Err
+	}
+	return ErrUnavailable
+}
+
+func applyOutcome(doc api.M) api.M {
+	if doc == nil {
+		return nil
+	}
+	out := api.M{"ok": false, "applied": false}
+	code := api.S(doc, "error_code")
+	if code != "" && len(code) <= 72 && strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == "" {
+		out["error_code"] = code
+	}
+	if rb, ok := doc["rolled_back"].(bool); ok {
+		out["rolled_back"] = rb
+	}
+	if len(out) == 2 {
+		return nil
+	}
+	return out
+}
+
 func (m *Manager) Current() GatewayController {
 	return m.ForCurrent(m.Runtime())
 }
@@ -291,8 +340,20 @@ func controlResult(path string, resp *http.Response, err error, secrets ...strin
 		}
 		return nil, ErrInvalid
 	}
+	if path == "/v1/apply" && err == nil && resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&out)
+		outcome := applyOutcome(out)
+		if resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422 {
+			return outcome, ErrInvalid
+		}
+		return outcome, ErrUnavailable
+	}
 	if err = readResponse(resp, err, &out, health); err != nil {
 		return nil, err
+	}
+	if path == "/v1/apply" && out != nil && (out["ok"] != true || out["applied"] == false) {
+		return applyOutcome(out), ErrUnavailable
 	}
 	if out == nil || !health && out["ok"] == false {
 		if remote {
@@ -329,7 +390,18 @@ func applyWithFallback(ctx context.Context, d GatewayController, sha string, raw
 	}
 	out, e := d.Call(ctx, "POST", "/v1/apply", body)
 	if e != nil || out["ok"] != true || out["applied"] == false {
-		return ErrUnavailable
+		baseErr := ErrUnavailable
+		if errors.Is(e, ErrInvalid) {
+			baseErr = ErrInvalid
+		}
+		if out != nil {
+			code := api.S(out, "error_code")
+			rb, hasRB := out["rolled_back"].(bool)
+			if code != "" || hasRB {
+				return &ApplyError{Err: baseErr, ErrorCode: code, RolledBack: rb}
+			}
+		}
+		return baseErr
 	}
 	return nil
 }

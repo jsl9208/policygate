@@ -1,7 +1,9 @@
 package config
 
 import (
+	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -32,7 +34,7 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			values = append(values, v)
 		}
 	}
-	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD"), env("IKUAI_API_TOKEN"), env("IKUAI_TOKEN"), env("OPENWRT_PASSWORD"), env("OPENWRT_PRIVATE_KEY"), env("ASUS_PASSWORD"), env("ASUS_PRIVATE_KEY")} {
+	for _, v := range []string{s.AdminToken, s.GatewayCtlToken, s.LegacySubPrefix, s.GatewayAPISecret, s.IPTVSourceURL, env("IPTV_SOURCE_URL"), env("GATEWAY_CTL_TOKEN_PREV"), env("AGH_PASSWORD"), env("UNIFI_API_KEY"), env("IKUAI_PASSWORD"), env("IKUAI_API_TOKEN"), env("IKUAI_TOKEN"), env("OPENWRT_PASSWORD"), env("OPENWRT_PRIVATE_KEY"), env("ASUS_PASSWORD"), env("ASUS_PRIVATE_KEY")} {
 		add(v)
 	}
 	for _, envKey := range []string{env("OPENWRT_PRIVATE_KEY"), env("ASUS_PRIVATE_KEY")} {
@@ -40,6 +42,27 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 			addPrivateKeyFragments(envKey, add)
 		}
 	}
+	collectKeyPath := func(kp string) {
+		kp = strings.TrimSpace(kp)
+		if kp == "" || !filepath.IsAbs(kp) || filepath.Clean(kp) != kp {
+			return
+		}
+		st, err := os.Lstat(kp)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return
+		}
+		f, err := store.OpenFile(filepath.Dir(kp), filepath.Base(kp))
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
+		if err == nil && len(raw) > 0 {
+			addPrivateKeyFragments(string(raw), add)
+		}
+	}
+	collectKeyPath(env("OPENWRT_KEY_PATH"))
+	collectKeyPath(env("ASUS_KEY_PATH"))
 	var visit func(string, any)
 	visit = func(key string, v any) {
 		switch x := v.(type) {
@@ -85,6 +108,8 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 		}
 	}
 	visit("sub_fetch_proxy", s.SubFetchProxy)
+	visit("iptv_source_url", s.IPTVSourceURL)
+	visit("iptv_source_url", env("IPTV_SOURCE_URL"))
 	add(env("CONN_AGENT_TOKEN"))
 	for _, agent := range s.ConnAgents {
 		for _, secret := range agent.Secrets() {
@@ -159,7 +184,12 @@ func (s Settings) CollectSecrets(extra ...any) func(string) string {
 		data, _ := store.ReadFile(filepath.Dir(path), filepath.Base(path))
 		for _, line := range strings.Split(string(data), "\n") {
 			k, v, _ := strings.Cut(line, "=")
-			visit(k, strings.Trim(strings.TrimSpace(v), "'\""))
+			key := strings.TrimSpace(k)
+			val := strings.Trim(strings.TrimSpace(v), "'\"")
+			visit(key, val)
+			if key == "OPENWRT_KEY_PATH" || key == "ASUS_KEY_PATH" {
+				collectKeyPath(val)
+			}
 		}
 	}
 	for _, path := range []string{s.GatewayCtlTokenFile, env("GATEWAY_CTL_TOKEN_PREV_FILE"), filepath.Join(s.SecretsDir, "gateway-ctl.token")} {

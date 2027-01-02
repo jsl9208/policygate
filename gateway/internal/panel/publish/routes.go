@@ -161,21 +161,58 @@ func (s *Service) history(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return api.M{"sha": sha, "policy_yaml": raw, "diff_vs_live": diff(s.State, raw, rules, s.Manifest(), nil, "", nil)}, nil
 	}
 	s = s.bound()
+	canonBytes, cerr := store.CanonicalYAML([]byte(raw))
+	if cerr != nil {
+		return api.Bad("策略无效")
+	}
+	canonRaw := string(canonBytes)
+	if b["auto_publish"] != true {
+		s.Draft.Lock()
+		err := s.WritePolicy(canonBytes)
+		s.Draft.Unlock()
+		if err != nil {
+			return api.Bad("草稿恢复失败")
+		}
+		return api.M{"ok": true, "published": false, "restored_sha": sha, "message": "已恢复至草稿区"}, nil
+	}
+	for _, k := range []string{"reload_gateway", "reload_momo"} {
+		if _, ok := b[k].(bool); !ok && b[k] != nil {
+			return api.Fail(422, "参数无效")
+		}
+	}
+	if s.busy != nil {
+		if !s.busy.CompareAndSwap(false, true) {
+			return api.Fail(409, "发布进行中")
+		}
+		defer s.busy.Store(false)
+	}
 	s.Draft.Lock()
-	err := s.WritePolicy([]byte(raw))
+	err := s.WritePolicy(canonBytes)
 	s.Draft.Unlock()
 	if err != nil {
 		return api.Bad("草稿恢复失败")
 	}
-	if b["auto_publish"] != true {
-		return api.M{"ok": true, "published": false, "restored_sha": sha, "message": "已恢复至草稿区"}, nil
-	}
 	b["check_remote"] = false
 	b["message"] = "回滚至 " + sha
-	b["reload_momo"] = b["reload_momo"] == true
-	res := s.runWith(r.Context(), b, true, true, discard, func() *batch { return s.compilePolicy(p, raw, nil) })
+	res := s.runWithBusy(r.Context(), b, true, true, true, discard, func() *batch { return s.compilePolicy(p, canonRaw, nil) })
+	if res["passed"] == true && res["no_changes"] == true {
+		live := s.Manifest()
+		return api.M{
+			"ok":             true,
+			"published":      false,
+			"no_changes":     true,
+			"restored_sha":   sha,
+			"new_commit_sha": live["commit_sha"],
+			"short_sha":      live["short_sha"],
+			"message":        "目标版本与当前线上一致，无需重新发布",
+		}, nil
+	}
 	if res["applied"] != true {
-		return api.Fail(422, api.M{"message": "回滚版本未通过校验，已恢复至草稿区但未发布", "errors": res["errors"]})
+		detail := api.M{"message": "回滚版本未通过校验或网关同步失败，已恢复至草稿区但未发布", "errors": res["errors"]}
+		if code := api.S(res, "error_code"); code != "" {
+			detail["error_code"] = code
+		}
+		return api.Fail(422, detail)
 	}
 	live := s.Manifest()
 	return api.M{"ok": true, "published": res["applied"], "restored_sha": sha, "new_commit_sha": live["commit_sha"], "short_sha": live["short_sha"]}, nil
@@ -208,7 +245,10 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		if err != nil || data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
-		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		ts, tsErr := remoteaccess.LoadTailscale(s.SecretsDir)
+		if tsErr != nil {
+			return api.Fail(409, "Tailscale 配置读取失败或校验未通过，已阻止下发")
+		}
 		if r.Context().Err() != nil {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}

@@ -65,7 +65,10 @@ func (s *Service) boostGateway() devices.Gateway {
 		if s.Drivers != nil && s.Settings.Generation() != s.generation {
 			return os.ErrInvalid
 		}
-		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		ts, err := remoteaccess.LoadTailscale(s.SecretsDir)
+		if err != nil {
+			return err
+		}
 		data, err = remoteaccess.GatewayConfig(data, ts, api.Obj(m["singbox_compat"]))
 		if err != nil {
 			return err

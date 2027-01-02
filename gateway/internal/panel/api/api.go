@@ -249,7 +249,8 @@ func Bind(m *http.ServeMux, pattern string, f Endpoint) {
 		v, e := f(r, b)
 		w.Header().Set("Cache-Control", "no-store")
 		if e != nil {
-			out := M{"detail": e.Detail}
+			redactor := redactorFromContext(r.Context())
+			out := M{"detail": RedactErrorDetail(e.Detail, redactor)}
 			if _, ok := e.Detail.(Validation); ok {
 				out["code"] = "REQUEST_VALIDATION_FAILED"
 			}

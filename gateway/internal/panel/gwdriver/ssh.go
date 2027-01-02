@@ -279,34 +279,100 @@ func (d *LegacySSHDriver) Validate(ctx context.Context, b []byte) error {
 	return e
 }
 
-func (d *LegacySSHDriver) Apply(ctx context.Context, sha string, b []byte) error {
-	cmd := d.Runtime.GatewayReloadCmd
-	if !ReloadCommand.MatchString(cmd) {
-		return ErrInvalid
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
 	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func healthMatchesLocalAPI(health, apiURL string) bool {
+	hu, err1 := url.Parse(health)
+	au, err2 := url.Parse(apiURL)
+	if err1 != nil || err2 != nil || hu.Scheme != au.Scheme || hu.Path != "/version" {
+		return false
+	}
+	host := strings.ToLower(hu.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return false
+	}
+	hp, ap := effectiveURLPort(hu), effectiveURLPort(au)
+	return hp != "" && hp == ap
+}
+
+func escapeCurlConfigString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+func buildApplyCommand(reloadCmd, healthURL, apiURL, apiSecret string) (string, []byte, error) {
+	if !ReloadCommand.MatchString(reloadCmd) {
+		return "", nil, ErrInvalid
+	}
+	if healthURL == "" {
+		return reloadCmd, nil, nil
+	}
+	if !ValidURL(healthURL) || strings.ContainsAny(apiSecret, "\r\n\x00") {
+		return "", nil, ErrInvalid
+	}
+	input := []byte(healthURL + "\n")
+	if healthMatchesLocalAPI(healthURL, apiURL) && apiSecret != "" {
+		// Use a 0600 temp curl config file (-K) rather than -H @- (unsupported on
+		// older/minimal curl builds) and never place bearer secrets in argv.
+		input = append(input, `header = "Authorization: Bearer `+escapeCurlConfigString(apiSecret)+`"`+"\n"...)
+		cmd := `umask 077
+IFS= read -r url || exit 1
+IFS= read -r hline || exit 1
+hdr=$(mktemp) || exit 1
+trap 'rm -f "$hdr"' EXIT
+printf '%s\n' "$hline" > "$hdr" || exit 1
+` + reloadCmd + ` >/dev/null 2>&1 || exit 1
+i=0
+while [ "$i" -lt 40 ]; do
+  code=$(NO_PROXY='*' no_proxy='*' curl -K "$hdr" -fsS -m2 -o /dev/null -w '%{http_code}' -- "$url") && case "$code" in 2??) exit 0;; esac
+  i=$((i + 1))
+  sleep 1
+done
+exit 1`
+		return cmd, input, nil
+	}
+	cmd := `IFS= read -r url || exit 1
+` + reloadCmd + ` >/dev/null 2>&1 || exit 1
+i=0
+while [ "$i" -lt 40 ]; do
+  if command -v curl >/dev/null 2>&1; then
+    code=$(NO_PROXY='*' no_proxy='*' curl -fsS -m2 -o /dev/null -w '%{http_code}' -- "$url") && case "$code" in 2??) exit 0;; esac
+  elif command -v uclient-fetch >/dev/null 2>&1; then
+    NO_PROXY='*' no_proxy='*' uclient-fetch -T 2 -q -O /dev/null -- "$url" >/dev/null 2>&1 && exit 0
+  elif command -v wget >/dev/null 2>&1; then
+    NO_PROXY='*' no_proxy='*' wget -T 2 -q -O /dev/null -- "$url" >/dev/null 2>&1 && exit 0
+  else
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+exit 1`
+	return cmd, input, nil
+}
+
+func (d *LegacySSHDriver) Apply(ctx context.Context, sha string, b []byte) error {
 	// The remote service pulls its published config on reload. Supply the
 	// health URL and any loopback credential over stdin, never in argv.
-	var input []byte
-	if health := d.Runtime.GatewayLocalCheckURL; health != "" {
-		if !ValidURL(health) || strings.ContainsAny(d.Runtime.GatewayAPISecret, "\r\n") {
-			return ErrInvalid
-		}
-		read := "IFS= read -r url || exit 1; "
-		curl := `curl --noproxy '*' -fsS`
-		input = []byte(health + "\n")
-		if base, err := url.Parse(d.Runtime.GatewayAPIURL); err == nil && base.Port() != "" && health == "http://127.0.0.1:"+base.Port()+"/version" && d.Runtime.GatewayAPISecret != "" {
-			read += "IFS= read -r header || exit 1; "
-			curl = `printf '%s\n' "$header" | ` + curl + " -H @-"
-			input = append(input, "Authorization: Bearer "+d.Runtime.GatewayAPISecret+"\n"...)
-		}
-		cmd = read + cmd + ` >/dev/null 2>&1 || exit 1
- i=0
- while [ "$i" -lt 40 ]; do
- code=$(` + curl + ` -m2 -o /dev/null -w '%{http_code}' -- "$url") && case "$code" in 2??) exit 0;; esac
- i=$((i + 1))
- sleep 1
- done
- exit 1`
+	cmd, input, err := buildApplyCommand(d.Runtime.GatewayReloadCmd, d.Runtime.GatewayLocalCheckURL, d.Runtime.GatewayAPIURL, d.Runtime.GatewayAPISecret)
+	if err != nil {
+		return err
 	}
 	_, _, e := d.runTimeout(ctx, cmd, input, false, 50*time.Second)
 	return e

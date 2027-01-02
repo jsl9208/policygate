@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -9,18 +10,27 @@ import (
 	"slices"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/settings"
 	"policygate/gateway/internal/panel/store"
 )
+
+// ErrDriverSwitchBlocked indicates that restoring the snapshot would switch to
+// a gateway driver or transport incompatible with active remote access.
+var ErrDriverSwitchBlocked = errors.New("RA_DRIVER_SWITCH_BLOCKED")
 
 type Service struct {
 	*api.State
 	Version string
+	Drivers *gwdriver.Manager
 	// Uses the same exclusion as publish, reapply and device overrides.
 	Begin               func() (release func(), ok bool)
 	PauseFuses          func() (release func(), ok bool)
 	ReloadNotifications func() error
 	Reconnect           func()
 	ClearDevices        func()
+	InvalidateKernel    func()
 	write               func(string, []byte, fs.FileMode) error
 }
 
@@ -34,6 +44,19 @@ type change struct {
 	secret   bool
 }
 
+func (s *Service) isUDSTransport(next config.Runtime) bool {
+	if s.Drivers != nil {
+		return s.Drivers.For(next).Metadata()["is_uds_transport"] == true
+	}
+	if next.GatewayDriver == "legacy_ssh" {
+		return false
+	}
+	if s.Config.Embedded && next.GatewayCtlURL == "" {
+		return true
+	}
+	return next.GatewayCtlSocket != ""
+}
+
 func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error) {
 	s.ConfigWrite.Lock()
 	defer s.ConfigWrite.Unlock()
@@ -43,8 +66,46 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	defer s.Nodes.Unlock()
 	s.Subs.Lock()
 	defer s.Subs.Unlock()
+	// Always acquire Live before Remote to match State's global lock order.
+	s.Live.RLock()
 	s.Remote.Lock()
+	privateIso := s.PrivateIsolation()
+	s.Live.RUnlock()
 	defer s.Remote.Unlock()
+
+	if withSecrets {
+		var existingDraft struct{ Enabled bool }
+		draftErr := store.ReadJSON(s.SecretsDir, "remote-access/draft.json", &existingDraft)
+		draftLocked := draftErr != nil && !errors.Is(draftErr, os.ErrNotExist) || existingDraft.Enabled
+		if rawDraft, ok := b.Files[draft]; ok {
+			var nextDraft struct{ Enabled bool }
+			if json.Unmarshal([]byte(rawDraft), &nextDraft) != nil {
+				return 0, invalid
+			}
+			draftLocked = nextDraft.Enabled
+		}
+		if privateIso || draftLocked {
+			var next config.Runtime
+			if rawRT, ok := b.Files[runtimeFile]; ok {
+				var m api.M
+				if json.Unmarshal([]byte(rawRT), &m) != nil {
+					return 0, invalid
+				}
+				var fail *api.Failure
+				next, fail = settings.ValidatePanelData(s.Config, s.Settings, m)
+				if fail != nil {
+					return 0, invalid
+				}
+			} else if s.Settings != nil {
+				next = s.Runtime()
+			} else {
+				next = s.Config.Runtime
+			}
+			if next.DeploymentMode == "client_only" || next.GatewayDriver != "native_agent" || !s.isUDSTransport(next) {
+				return 0, ErrDriverSwitchBlocked
+			}
+		}
+	}
 
 	// Freeze all destinations and original modes before the first rename.
 	var changes []change
@@ -134,6 +195,9 @@ func (s *Service) restore(b Bundle, withSecrets, preserveAuth bool) (int, error)
 	})
 	if err != nil {
 		return 0, err
+	}
+	if withSecrets && s.InvalidateKernel != nil {
+		s.InvalidateKernel()
 	}
 	if withSecrets && s.Reconnect != nil {
 		s.Reconnect()

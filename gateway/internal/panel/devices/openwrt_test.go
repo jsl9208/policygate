@@ -576,7 +576,7 @@ func TestOpenWrtSSHLoopbackAuthTOFUAndSamples(t *testing.T) {
 	if err := os.Symlink(keyPath, symPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := ReadAndValidateOpenWrtKeyPath(symPath); err == nil {
+	if _, _, _, err := ReadAndValidateOpenWrtKeyPath(symPath, secDir); err == nil {
 		t.Fatal("expected symlink key_path to be rejected")
 	}
 
@@ -787,9 +787,9 @@ func TestOpenWrtMultiSourcePriorityOverviewAndEnvIsolation(t *testing.T) {
 	}
 	if err := store.WriteJSON(filepath.Join(st.SecretsDir, "home-wg.json"), M{
 		"devices": M{
-			"wg-peer":   M{"ip": "192.0.2.70"},
-			"wg-arp":    M{"ip": "192.0.2.74"},
-			"wg-only":   M{"ip": "192.0.2.75"},
+			"wg-peer": M{"ip": "192.0.2.70"},
+			"wg-arp":  M{"ip": "192.0.2.74"},
+			"wg-only": M{"ip": "192.0.2.75"},
 		},
 	}); err != nil {
 		t.Fatal(err)

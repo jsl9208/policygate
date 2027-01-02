@@ -202,9 +202,9 @@ func LoadManagedOpenWrtKey(secretsDir string) (string, error) {
 	return loadManagedSSHKey(secretsDir)
 }
 
-// ReadAndValidateOpenWrtKeyPath 拒绝符号链接与非常规文件并读取校验指定路径私钥。
-func ReadAndValidateOpenWrtKeyPath(p string) (string, ssh.Signer, string, error) {
-	return readAndValidateSSHKeyPath(p)
+// ReadAndValidateOpenWrtKeyPath 仅允许读取 secretsDir 目录内的常规私钥文件，拒绝符号链接、越界路径与保留内部路径，并统一脱敏错误返回。
+func ReadAndValidateOpenWrtKeyPath(p, secretsDir string) (string, ssh.Signer, string, error) {
+	return readAndValidateSSHKeyPathIn(p, secretsDir)
 }
 
 // LoadOpenWrt 从 openwrt.env（或无文件时从 OPENWRT_* 环境变量回退）加载 OpenWrt 同步配置。

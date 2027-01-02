@@ -212,6 +212,56 @@ func (s *Service) SaveSync(m api.M) error {
 	return store.WriteJSON(filepath.Join(s.DataDir, "live/manifest.json"), m)
 }
 
+// rollbackLive restores the previous live directory when gateway apply fails so
+// live artifacts (including /sub) never diverge from the running gateway config.
+func (s *Service) rollbackLive(m api.M) bool {
+	sha := api.S(m, "commit_sha")
+	if sha == "" || s.DataDir == "" {
+		return false
+	}
+	s.Live.Lock()
+	defer s.Live.Unlock()
+	current := s.Manifest()
+	if current == nil || api.S(current, "commit_sha") != sha || s.PrivateIsolation() {
+		return false
+	}
+	root := s.DataDir
+	live := filepath.Join(root, "live")
+	backups := filepath.Join(root, "backups")
+	backupKey := api.S(m, "backup")
+	trash := filepath.Join(root, "live.failed-"+api.ID())
+	if backupKey != "" {
+		if !backupName.MatchString(backupKey) {
+			return false
+		}
+		backupDir := filepath.Join(backups, backupKey)
+		if st, err := os.Lstat(filepath.Join(backupDir, "manifest.json")); err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+		if err := switchLive(backupDir, live, trash); err != nil {
+			return false
+		}
+		_ = os.RemoveAll(trash)
+	} else {
+		emptyDir, err := os.MkdirTemp(root, "live.empty-")
+		if err != nil {
+			return false
+		}
+		if err := switchLive(emptyDir, live, trash); err != nil {
+			_ = os.RemoveAll(emptyDir)
+			return false
+		}
+		_ = os.RemoveAll(trash)
+	}
+	for _, dir := range []string{backups, root} {
+		if d, err := os.Open(dir); err == nil {
+			_ = d.Sync()
+			_ = d.Close()
+		}
+	}
+	return true
+}
+
 func (s *Service) loadLiveFallbackSpec(finalBytes []byte) *fallbackspec.Spec {
 	if s.DataDir == "" {
 		return nil

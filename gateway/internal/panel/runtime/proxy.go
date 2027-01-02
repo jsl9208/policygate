@@ -36,11 +36,15 @@ func (s *Service) Register(m *http.ServeMux) {
 }
 
 func sanitize(data []byte, secrets ...string) []byte {
+	return sanitizeWith(data, nil, secrets...)
+}
+
+func sanitizeWith(data []byte, redact func(string) string, secrets ...string) []byte {
 	var v any
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	if dec.Decode(&v) == nil && dec.Decode(new(any)) == io.EOF {
-		v, changed := api.RedactChanged(v, secrets...)
+		v, changed := api.RedactChangedWith(v, redact, secrets...)
 		if !changed {
 			return data
 		}
@@ -49,7 +53,8 @@ func sanitize(data []byte, secrets ...string) []byte {
 			return out
 		}
 	}
-	return []byte(api.Redact(string(data), secrets...).(string))
+	cleaned, _ := api.RedactChangedWith(string(data), redact, secrets...)
+	return []byte(cleaned.(string))
 }
 
 func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +125,7 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(status)
-	w.Write(sanitize(data, rt.GatewayAPISecret, s.Config.AdminToken))
+	w.Write(sanitizeWith(data, s.Config.CollectSecrets(), rt.GatewayAPISecret, rt.GatewayCtlToken, s.Config.AdminToken))
 }
 
 var streams = map[string]string{"/api/clash/traffic": "traffic", "/api/clash/memory": "memory", "/api/clash/connections": "connections", "/ws/connections": "connections", "/api/runtime/logs/ws": "logs", "/api/clash/logs": "logs"}
@@ -178,6 +183,7 @@ func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request, a *auth.Auth) 
 		return reject("Admin authentication required")
 	default:
 	}
+	redact := s.Config.CollectSecrets()
 	done := make(chan error, 2)
 	pipe := func(from, to *websocket.Conn) {
 		from.SetReadLimit(16 << 20)
@@ -188,7 +194,7 @@ func (s *Service) Upgrade(w http.ResponseWriter, r *http.Request, a *auth.Auth) 
 				return
 			}
 			if from == upstream && (kind == websocket.MessageText || json.Valid(b)) {
-				b = sanitize(b, rt.GatewayAPISecret, s.Config.AdminToken)
+				b = sanitizeWith(b, redact, rt.GatewayAPISecret, rt.GatewayCtlToken, s.Config.AdminToken)
 			}
 			if e = to.Write(ctx, kind, b); e != nil {
 				done <- e

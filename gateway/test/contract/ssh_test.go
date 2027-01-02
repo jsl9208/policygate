@@ -49,7 +49,7 @@ func TestLegacySSHDriver(t *testing.T) {
 			if !strings.Contains(cmd, "-lt 40") || strings.Contains(cmd, password) {
 				t.Error("invalid readiness loop or secret in command")
 			}
-			if (n == 2) != strings.Contains(cmd, "-H @-") || (n == 2) != strings.Contains(string(input), "Bearer "+password) {
+			if (n == 2) != strings.Contains(cmd, `curl -K "$hdr"`) || (n == 2) != strings.Contains(string(input), "Bearer "+password) {
 				t.Error("incorrect health credentials")
 			}
 			return ""

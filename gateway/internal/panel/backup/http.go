@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -101,6 +102,10 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	n, e := s.restore(req.Bundle, req.Secrets, req.Preserve)
 	if e != nil {
+		if errors.Is(e, ErrDriverSwitchBlocked) {
+			auth.WriteJSON(w, 409, api.M{"detail": api.M{"code": "RA_DRIVER_SWITCH_BLOCKED", "detail": "远程接入启用期间禁止恢复至不兼容驱动或部署模式"}})
+			return
+		}
 		fail(500, "恢复失败，请检查配置与目录权限")
 		return
 	}

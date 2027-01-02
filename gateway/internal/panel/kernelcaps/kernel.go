@@ -143,10 +143,12 @@ func (k *Resolver) ProbeEpoch() uint64 {
 	return k.probeEpoch
 }
 
-// InvalidateAndRefresh clears both in-memory and on-disk kernel probe caches,
-// advances the probe epoch to reject stale in-flight probes, and immediately
-// re-probes the live gateway and local sing-box binary.
-func (k *Resolver) InvalidateAndRefresh() api.M {
+// Invalidate clears both in-memory and on-disk kernel probe caches and advances
+// the probe epoch so stale in-flight probes cannot overwrite freshly resolved state.
+func (k *Resolver) Invalidate() {
+	if k == nil {
+		return
+	}
 	k.mu.Lock()
 	k.probeEpoch++
 	k.checked = false
@@ -156,6 +158,13 @@ func (k *Resolver) InvalidateAndRefresh() api.M {
 	k.networkUntil = time.Time{}
 	_ = os.Remove(filepath.Join(k.DataDir, file))
 	k.mu.Unlock()
+}
+
+// InvalidateAndRefresh clears both in-memory and on-disk kernel probe caches,
+// advances the probe epoch to reject stale in-flight probes, and immediately
+// re-probes the live gateway and local sing-box binary.
+func (k *Resolver) InvalidateAndRefresh() api.M {
+	k.Invalidate()
 	return k.Resolve(true, true)
 }
 

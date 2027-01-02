@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -25,7 +26,9 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/remoteaccess"
+	"policygate/gateway/internal/panel/settings"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -42,7 +45,7 @@ var paths = []string{
 	"secrets/client-overlay.json", "secrets/singbox-overlay.json", "secrets/singbox-momo-overlay.json",
 	draft, "secrets/remote-access/dns_credentials.json", "secrets/remote-access/tailscale.json",
 	"secrets/unifi.env", "secrets/ikuai.env", "secrets/openwrt.env", "secrets/openwrt_id",
-	"secrets/asus.env", "secrets/asus_id",
+	"secrets/asus.env", "secrets/asus_id", "secrets/agh.env",
 }
 
 var routerEnvAllowlist = map[string]map[string]bool{
@@ -64,6 +67,9 @@ var routerEnvAllowlist = map[string]map[string]bool{
 		"ASUS_USERNAME": true, "ASUS_PASSWORD": true,
 		"ASUS_KEY_SOURCE": true, "ASUS_KEY_PATH": true,
 		"ASUS_VERIFY_SSL": true,
+	},
+	"secrets/agh.env": {
+		"AGH_URL": true, "AGH_USERNAME": true, "AGH_PASSWORD": true, "AGH_TIMEOUT_SECONDS": true,
 	},
 }
 
@@ -92,6 +98,29 @@ func validateRouterEnv(name string, raw []byte) error {
 		}
 		if strings.IndexFunc(v, unicode.IsControl) >= 0 {
 			return invalid
+		}
+		switch k {
+		case "OPENWRT_KEY_PATH", "ASUS_KEY_PATH":
+			if v != "" && (!filepath.IsAbs(v) || filepath.Clean(v) != v) {
+				return invalid
+			}
+		case "AGH_URL":
+			if v != "" {
+				u := strings.TrimRight(v, "/")
+				if !strings.Contains(u, "://") {
+					u = "http://" + u
+				}
+				if !gwdriver.ValidURL(u) {
+					return invalid
+				}
+			}
+		case "AGH_TIMEOUT_SECONDS":
+			if v != "" {
+				n, err := strconv.ParseFloat(v, 64)
+				if err != nil || !(n > 0 && n <= 60) {
+					return invalid
+				}
+			}
 		}
 	}
 	return nil
@@ -166,6 +195,7 @@ func validateOpenWrtPrivateKey(raw []byte) error {
 	}
 	return nil
 }
+
 var ref = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 var invalid = errors.New("invalid snapshot")
 
@@ -213,6 +243,24 @@ func credentials(files map[string]string) ([]string, error) {
 }
 
 func (s *Service) location(name string) (string, string) {
+	if s.State != nil {
+		var custom string
+		switch name {
+		case "secrets/unifi.env":
+			custom = s.Config.UnifiEnvPath
+		case "secrets/ikuai.env":
+			custom = s.Config.IkuaiEnvPath
+		case "secrets/openwrt.env":
+			custom = s.Config.OpenWrtEnvPath
+		case "secrets/asus.env":
+			custom = s.Config.ASUSEnvPath
+		case "secrets/agh.env":
+			custom = s.Config.AGHEnvPath
+		}
+		if custom = strings.TrimSpace(custom); custom != "" {
+			return filepath.Dir(custom), filepath.Base(custom)
+		}
+	}
 	_, rel, _ := strings.Cut(name, "/")
 	if secret(name) {
 		return s.SecretsDir, rel
@@ -410,7 +458,7 @@ func (s *Service) validate(b Bundle) (api.M, error) {
 				}
 				switch name {
 				case runtimeFile:
-					if _, e := s.Settings.Preview(m); e != nil || config.Unsafe(m) {
+					if _, fail := settings.ValidatePanelData(s.Config, s.Settings, m); fail != nil || config.Unsafe(m) {
 						return nil, invalid
 					}
 				case "secrets/remote-access/tailscale.json":

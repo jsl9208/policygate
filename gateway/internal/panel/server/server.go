@@ -174,10 +174,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	snapshots := &backup.Service{
 		State:               state,
 		Version:             gateway.Version,
+		Drivers:             drivers,
 		Begin:               pub.BeginRestore,
 		PauseFuses:          monitors.PauseFuses,
 		ReloadNotifications: alerts.Reload,
 		Reconnect:           collector.Reconnect,
+		InvalidateKernel:    kernel.Invalidate,
 		ClearDevices: func() {
 			registry.Clear()
 			registry.ClearIkuai()
@@ -214,7 +216,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		alerts.Emit(fq, notify.Event{Event: "cert_expiring", Severity: "warning", Title: "远程接入证书提醒", Message: message}, false)
 	}
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
-	handler := a.Middleware(cors(m))
+	handler := a.Middleware(cors(api.WithRedactor(func() func(string) string { return state.Config.CollectSecrets() }, m)))
 	p := &Panel{cancel: cancel, collector: collector, dashboard: dash, catalog: registry.IconCatalog()}
 	p.launch(func() {
 		select {

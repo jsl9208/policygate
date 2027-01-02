@@ -128,6 +128,9 @@ func (s *Service) test(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 		if b["gateway_ctl_socket"] != nil {
 			v.GatewayCtlSocket = api.S(b, "gateway_ctl_socket")
+			if v.GatewayCtlSocket != "" && b["gateway_ctl_url"] == nil {
+				v.GatewayCtlURL = ""
+			}
 		}
 		if !validSocket(v.GatewayCtlSocket) || v.GatewayCtlURL != "" && !gwdriver.ValidURL(v.GatewayCtlURL) || v.GatewayCtlSocket == "" && v.GatewayCtlURL == "" && s.Local == nil {
 			return api.Bad("跨机 HTTP 模式需要控制口地址")
@@ -841,7 +844,7 @@ func (s *Service) openwrt(r *http.Request, b api.M) (api.M, *api.Failure) {
 			if devices.IsReservedOpenWrtKeyPath(keyPath, keyDir) {
 				return api.Bad("该路径为系统托管粘贴密钥路径，请直接使用「粘贴私钥」模式，或选择其他独立私钥文件路径")
 			}
-			k, _, _, err := devices.ReadAndValidateOpenWrtKeyPath(keyPath)
+			k, _, _, err := devices.ReadAndValidateOpenWrtKeyPath(keyPath, keyDir)
 			if err != nil {
 				return api.Bad(err.Error())
 			}
@@ -1318,7 +1321,7 @@ func (s *Service) asus(r *http.Request, b api.M) (api.M, *api.Failure) {
 			if devices.IsReservedASUSKeyPath(keyPath, keyDir) {
 				return api.Bad("该路径为系统托管粘贴密钥路径，请直接使用「粘贴私钥」模式，或选择其他独立私钥文件路径")
 			}
-			k, _, _, err := devices.ReadAndValidateASUSKeyPath(keyPath)
+			k, _, _, err := devices.ReadAndValidateASUSKeyPath(keyPath, keyDir)
 			if err != nil {
 				return api.Bad(err.Error())
 			}

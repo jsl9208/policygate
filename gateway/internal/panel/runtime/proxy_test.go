@@ -55,6 +55,23 @@ func TestFrameRedaction(t *testing.T) {
 	if bytes.Contains(sanitize([]byte(`{"payload":"invalid pw"}`), "pw"), []byte("pw")) {
 		t.Fatal("short credential disclosed")
 	}
+
+	// sanitizeWith preserves clean frames byte-identically while redacting
+	// collected secrets (e.g., IPTVSourceURL) and gateway_ctl_token.
+	cfg := config.Settings{
+		SecretsDir:    t.TempDir(),
+		IPTVSourceURL: "https://iptvuser:iptvpass77@tv.example.test/list.m3u",
+		Runtime:       config.Runtime{GatewayCtlToken: "unit-ctl-token-4455"},
+	}
+	redact := cfg.CollectSecrets()
+	if !bytes.Equal(clean, sanitizeWith(clean, redact, "unit-api-secret", "unit-ctl-token-4455")) {
+		t.Fatal("sanitizeWith altered a clean JSON frame")
+	}
+	leaked := []byte(`{"error":"upstream failed with unit-ctl-token-4455 and https://iptvuser:iptvpass77@tv.example.test/list.m3u"}`)
+	sanitized := sanitizeWith(leaked, redact, "unit-api-secret", "unit-ctl-token-4455")
+	if bytes.Contains(sanitized, []byte("unit-ctl-token-4455")) || bytes.Contains(sanitized, []byte("iptvpass77")) {
+		t.Fatalf("sanitizeWith leaked secrets: %s", string(sanitized))
+	}
 }
 
 func TestTopologyPolicyTypes(t *testing.T) {
@@ -145,9 +162,9 @@ func TestSmartGroupOverviewMetadataAndSampleable(t *testing.T) {
 	}
 
 	proxies := api.M{
-		"香港":     api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
+		"香港":      api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
 		"♻️ 自动选择": api.M{"type": "URLTest", "now": "hk-1", "all": []any{"hk-1"}},
-		"hk-1":   api.M{"type": "AnyTLS"},
+		"hk-1":    api.M{"type": "AnyTLS"},
 	}
 	policy := api.M{
 		"regions": api.M{

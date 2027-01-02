@@ -220,6 +220,183 @@ func (s *Service) runtime(r *http.Request, b api.M) (api.M, *api.Failure) {
 	return s.view(), nil
 }
 
+// ValidatePanelData validates a full runtime_settings.json payload (e.g. from
+// backup preview/restore) using the exact field validators of PUT /api/settings.
+func ValidatePanelData(base config.Settings, st *config.RuntimeSettingsStore, raw api.M) (config.Runtime, *api.Failure) {
+	invalid := &api.Failure{Status: 422, Detail: "参数无效"}
+	bad := &api.Failure{Status: 400, Detail: "设置无效"}
+	if raw == nil || config.Unsafe(raw) {
+		return config.Runtime{}, bad
+	}
+	clean := api.M{}
+	for k, v := range raw {
+		if v == nil {
+			if k == "diag_pbr_probe_enabled" {
+				continue
+			}
+			return config.Runtime{}, invalid
+		}
+		str, isString := v.(string)
+		x := strings.TrimSpace(str)
+		if options, ok := choices[k]; ok {
+			if !isString || !slices.Contains(options, str) {
+				return config.Runtime{}, invalid
+			}
+			clean[k] = str
+			continue
+		}
+		switch k {
+		case "setup_completed", "diag_pbr_probe_enabled":
+			if _, ok := v.(bool); !ok {
+				return config.Runtime{}, invalid
+			}
+			clean[k] = v
+		case "conn_agents":
+			if api.Arr(v) == nil {
+				return config.Runtime{}, invalid
+			}
+			agents := []api.M{}
+			for _, item := range api.Arr(v) {
+				a := api.Obj(item)
+				if a == nil || config.Unsafe(a) {
+					return config.Runtime{}, bad
+				}
+				name := strings.TrimSpace(api.Or(api.S(a, "name"), api.S(a, "ip")))
+				u := strings.TrimRight(api.S(a, "url"), "/")
+				if name == "" || !gwdriver.ValidURL(u) {
+					return config.Runtime{}, bad
+				}
+				row := api.M{"name": name, "url": u}
+				if tokVal, present := a["token"]; present {
+					tok, ok := tokVal.(string)
+					if !ok {
+						return config.Runtime{}, invalid
+					}
+					if tok != "" {
+						row["token"] = tok
+					}
+				}
+				agents = append(agents, row)
+			}
+			clean[k] = agents
+		case "kernel_feature_toggles":
+			if api.Obj(v) == nil {
+				return config.Runtime{}, invalid
+			}
+			toggles := map[string]bool{"dns_optimistic": false, "ruleset_initial_path": true}
+			for key, val := range api.Obj(v) {
+				flag, ok := val.(bool)
+				if !ok {
+					return config.Runtime{}, invalid
+				}
+				if _, known := toggles[key]; !known {
+					return config.Runtime{}, bad
+				}
+				toggles[key] = flag
+			}
+			clean[k] = toggles
+		case "gateway_ctl_socket":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if !validSocket(x) {
+				return config.Runtime{}, bad
+			}
+			clean[k] = x
+		case "gateway_ctl_url", "gateway_api_url", "sub_base_url", "gateway_local_check_url":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if x != "" && !gwdriver.ValidURL(x) || x == "" && k == "gateway_local_check_url" {
+				return config.Runtime{}, bad
+			}
+			if k != "gateway_local_check_url" {
+				x = strings.TrimRight(x, "/")
+			}
+			clean[k] = x
+		case "router_ssh":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if _, addr := gwdriver.Target(x); x != "" && addr == "" {
+				return config.Runtime{}, bad
+			}
+			clean[k] = x
+		case "gateway_reload_cmd":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			x = strings.Join(strings.Fields(x), " ")
+			if x != "" && !gwdriver.ReloadCommand.MatchString(x) {
+				return config.Runtime{}, bad
+			}
+			clean[k] = x
+		case "direct_delay_test_url":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if str != "" && !config.ValidDirectDelayURL(str) {
+				return config.Runtime{}, invalid
+			}
+			clean[k] = str
+		case "delay_test_url":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if str != "" && !config.ValidDelayURL(str) {
+				return config.Runtime{}, invalid
+			}
+			clean[k] = str
+		case "sub_fetch_proxy":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if x != "" {
+				u, e := url.Parse(x)
+				if e != nil || u.Hostname() == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+					return config.Runtime{}, bad
+				}
+			}
+			clean[k] = x
+		case "diag_domestic_domain", "diag_overseas_domain":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			x = strings.TrimSuffix(x, ".")
+			if x != "" && !domain.MatchString(x) {
+				return config.Runtime{}, bad
+			}
+			clean[k] = x
+		case "diag_dns_server":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			if !validDNS(x) {
+				return config.Runtime{}, bad
+			}
+			clean[k] = x
+		case "gateway_ctl_token", "gateway_api_secret":
+			if !isString {
+				return config.Runtime{}, invalid
+			}
+			clean[k] = str
+		default:
+			return config.Runtime{}, bad
+		}
+	}
+	if api.S(clean, "gateway_ctl_socket") != "" && api.S(clean, "gateway_ctl_url") != "" {
+		return config.Runtime{}, bad
+	}
+	if st == nil {
+		return base.Runtime, nil
+	}
+	next, err := st.Preview(clean)
+	if err != nil {
+		return config.Runtime{}, bad
+	}
+	return next, nil
+}
+
 func (s *Service) update(b api.M) *api.Failure {
 	s.ConfigWrite.Lock()
 	defer s.ConfigWrite.Unlock()
@@ -399,6 +576,18 @@ func (s *Service) update(b api.M) *api.Failure {
 		}
 		p[k] = x
 	}
+	urlSet := b["gateway_ctl_url"] != nil
+	sockSet := b["gateway_ctl_socket"] != nil
+	nextURL := api.S(p, "gateway_ctl_url")
+	nextSock := api.S(p, "gateway_ctl_socket")
+	if urlSet && nextURL != "" && sockSet && nextSock != "" {
+		return bad
+	}
+	if urlSet && nextURL != "" {
+		p["gateway_ctl_socket"] = ""
+	} else if sockSet && nextSock != "" {
+		p["gateway_ctl_url"] = ""
+	}
 	next, e := s.Settings.Preview(p)
 	if e != nil {
 		return bad
@@ -415,7 +604,7 @@ func (s *Service) update(b api.M) *api.Failure {
 			return &api.Failure{Status: 409, Detail: api.M{"code": "RA_DRIVER_SWITCH_BLOCKED", "detail": "远程接入启用期间禁止切换至不兼容驱动或部署模式"}}
 		}
 	}
-	changed := api.Or(next.GatewayCtlSocket, next.GatewayCtlURL) != api.Or(prior.GatewayCtlSocket, prior.GatewayCtlURL)
+	changed := next.GatewayCtlSocket != prior.GatewayCtlSocket || next.GatewayCtlURL != prior.GatewayCtlURL
 	for k, reset := range map[string]bool{"gateway_ctl_token": changed, "gateway_api_secret": next.GatewayAPIURL != prior.GatewayAPIURL} {
 		if reset || b["clear_"+k] == true {
 			p[k] = ""
