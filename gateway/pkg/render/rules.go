@@ -118,7 +118,18 @@ func (j job) source(r obj) (obj, []string) {
 	return nil, []string{"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/" + branch + "/" + path + "/" + category + ext}
 }
 
-func (j job) ruleSet(r obj) obj {
+func (j job) effectiveDownloadDetour(valid set) string {
+	detour := j.downloadDetour()
+	if detour == direct {
+		return direct
+	}
+	if detour == "" || detour == "REJECT" || detour == "REJECT-DROP" || detour == "PASS" || (valid != nil && !valid[detour]) {
+		return direct
+	}
+	return detour
+}
+
+func (j job) ruleSet(r obj, detour string) obj {
 	tag := ruleTag(r)
 	inline, urls := j.source(r)
 	if inline != nil {
@@ -133,7 +144,9 @@ func (j job) ruleSet(r obj) obj {
 	if len(urls) == 0 {
 		fail("rule_set 缺少有效定义")
 	}
-	detour := j.downloadDetour()
+	if detour == "" {
+		detour = j.downloadDetour()
+	}
 	return newObj("tag", tag, "type", "remote", "format", "binary", "url", j.github(urls[0], detour), "download_detour", detour)
 }
 

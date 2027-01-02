@@ -70,6 +70,9 @@ func ExitOutbounds(config map[string]any, proxies []map[string]any, target, vers
 	}
 	used := names(tags(chain)...)
 	used.add("direct", "block", "dns-out")
+	for k := range reservedSystemTags() {
+		used.add(k)
+	}
 	var expanded []obj
 	for _, node := range chain {
 		if node.low("type") == "shadowsocks" && IsShadowTLSPlugin(node.s("plugin")) {

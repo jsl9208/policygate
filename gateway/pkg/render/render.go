@@ -48,6 +48,7 @@ func optionalCompat(v []any) compat {
 func ResolveDownloadTargets(config map[string]any, proxies []map[string]any, targetCompat ...any) DownloadOptions {
 	j := snapshotJob(config, proxies)
 	j.resolveSingbox(optionalCompat(targetCompat))
+	j.isolateNodeTags()
 	regions, groups, _ := j.groups()
 	return j.downloadOptions(regions, groups)
 }

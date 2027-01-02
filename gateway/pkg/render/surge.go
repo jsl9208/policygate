@@ -160,6 +160,7 @@ func appendSurgeExtraSection(lines []string, header string, extra obj, key strin
 
 func (j job) surge() string {
 	j.resolve()
+	j.isolateNodeTags()
 	extra := j.overlay.sub("surge")
 	lines := []string{"[General]"}
 	section := func(o obj) {
@@ -273,7 +274,7 @@ func cleanSurge(lines []string) {
 			section = s[1 : len(s)-1]
 			continue
 		}
-		if s != "" && !strings.HasPrefix(s, "#") && !strings.HasPrefix(s, ";") {
+		if s != "" && !strings.HasPrefix(s, "#") && !strings.HasPrefix(s, ";") && !strings.HasPrefix(s, "//") {
 			sections[i] = section
 		}
 	}
@@ -336,20 +337,117 @@ func cleanSurge(lines []string) {
 			if sections[i] != "Rule" {
 				continue
 			}
-			parts := strings.Split(line, ",")
-			idx := 2
-			if parts[0] == "AND" || parts[0] == "OR" {
-				idx = len(parts) - 1
-			} else if parts[0] == "FINAL" {
-				idx = 1
-			}
-			if len(parts) > idx {
-				policy := strings.TrimSpace(parts[idx])
-				if policy != "" && !known[policy] {
-					lines[i] = "# [skipped: policy '" + policy + "' not available in Surge] " + line
-				}
+			if policy, ok := extractSurgeRulePolicy(line, known); ok && !known[policy] {
+				lines[i] = "# [skipped: policy '" + policy + "' not available in Surge] " + line
 			}
 		}
 		return
 	}
+}
+
+// stripSurgeSlashComment removes an inline "// ..." comment outside double
+// quotes without breaking URL schemes such as "http://" or "https://".
+func stripSurgeSlashComment(line string) string {
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote {
+			if c == '\\' && i+1 < len(line) {
+				i++
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return strings.TrimRight(line[:i], " \t")
+			}
+		}
+	}
+	return line
+}
+
+// splitSurgeTopLevel splits a Surge rule line on commas at parenthesis depth 0
+// while respecting quoted strings and nested compound rules like AND/OR/NOT.
+func splitSurgeTopLevel(line string) ([]string, bool) {
+	var parts []string
+	start := 0
+	depth := 0
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote {
+			if c == '\\' && i+1 < len(line) {
+				i++
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, line[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 || inQuote {
+		return nil, false
+	}
+	parts = append(parts, line[start:])
+	return parts, true
+}
+
+func stripSurgeTrailingComment(token string) string {
+	for i := 0; i < len(token); i++ {
+		if (token[i] == '#' || token[i] == ';') && (i == 0 || token[i-1] == ' ' || token[i-1] == '\t') {
+			return strings.TrimSpace(token[:i])
+		}
+	}
+	return strings.TrimSpace(token)
+}
+
+func extractSurgeRulePolicy(line string, known set) (string, bool) {
+	cleaned := strings.TrimSpace(stripSurgeSlashComment(line))
+	if cleaned == "" {
+		return "", false
+	}
+	parts, ok := splitSurgeTopLevel(cleaned)
+	if !ok || len(parts) < 2 {
+		return "", false
+	}
+	ruleType := strings.ToUpper(strings.TrimSpace(parts[0]))
+	idx := 2
+	if ruleType == "FINAL" {
+		idx = 1
+	}
+	if len(parts) <= idx {
+		return "", false
+	}
+	policy := strings.TrimSpace(parts[idx])
+	if policy == "" {
+		return "", false
+	}
+	if known[policy] {
+		return policy, true
+	}
+	policy = stripSurgeTrailingComment(policy)
+	if policy == "" {
+		return "", false
+	}
+	return policy, true
 }

@@ -103,7 +103,7 @@ func validSnellDNSIPPref(pref string) bool {
 
 func snellNoControlChars(values ...string) bool {
 	for _, s := range values {
-		if strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		if hasControlChar(s) {
 			return false
 		}
 	}
@@ -178,10 +178,10 @@ func SurgeSnellCompatible(s SnellSpec) bool {
 	if s.UDPPort < 0 || s.UDPPort > 65535 {
 		return false
 	}
-	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+	if !SurgeCleanTag(s.Tag) {
 		return false
 	}
-	if !surgeCleanField(s.Tag, s.Server, s.PSK, s.Obfs, s.ObfsHost, s.ObfsURI, s.Mode, s.DNSIPPreference) {
+	if !surgeCleanField(s.Server, s.Obfs, s.ObfsHost, s.Mode, s.DNSIPPreference) || !SurgeCleanValue(s.PSK, s.ObfsURI) {
 		return false
 	}
 	ob := strings.ToLower(strings.TrimSpace(s.Obfs))
@@ -436,6 +436,9 @@ func ClashSOCKS5Compatible(s SOCKS5Spec) bool {
 	if s.InvalidType || strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 {
 		return false
 	}
+	if hasControlChar(s.Tag) || hasControlChar(s.Server) || hasControlChar(s.Username) || hasControlChar(s.Password) || hasControlChar(s.SNI) {
+		return false
+	}
 	if !validSOCKS5Version(s.Version) || !validSOCKS5Network(s.Network) || s.UOT || s.Reality || strings.TrimSpace(s.TLSPin) != "" {
 		return false
 	}
@@ -447,10 +450,10 @@ func SurgeSOCKS5Compatible(s SOCKS5Spec) bool {
 	if !ClashSOCKS5Compatible(s) {
 		return false
 	}
-	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+	if !SurgeCleanTag(s.Tag) {
 		return false
 	}
-	if !surgeCleanField(s.Tag, s.Server, s.Username, s.Password) {
+	if !surgeCleanField(s.Server, s.Username) || !SurgeCleanValue(s.Password) {
 		return false
 	}
 	if s.TLS && !surgeCleanField(s.SNI) {
@@ -515,6 +518,9 @@ func socks5SpecFromObj(n obj) SOCKS5Spec {
 }
 
 func clashCompatible(n obj) bool {
+	if hasAnyControlChar(n) {
+		return false
+	}
 	t := strings.ToLower(n.s("type"))
 	if t == "socks" {
 		return ClashSOCKS5Compatible(socks5SpecFromObj(n))
@@ -522,10 +528,20 @@ func clashCompatible(n obj) bool {
 	if t == "snell" {
 		return ClashSnellCompatible(snellSpecFromObj(n))
 	}
-	if t == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
-		return n.truth("server") && portNumber(n.get("server_port")) > 0 && ClashShadowTLSCompatible(ParseShadowTLSPluginOpts(n.s("plugin_opts")))
+	if !clashTypes[t] || n.trim("server") == "" || portNumber(n.get("server_port")) == 0 {
+		return false
 	}
-	return clashTypes[t] && n.truth("server") && n.truth("server_port")
+	if t == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
+		return ClashShadowTLSCompatible(ParseShadowTLSPluginOpts(n.s("plugin_opts")))
+	}
+	if tr := n.sub("transport"); tr != nil && tr.low("type") == "ws" {
+		if h := tr.sub("headers"); h != nil {
+			if _, ok := sanitizeOrderedHeaders(h); !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func clashProxy(n obj) obj {
@@ -640,7 +656,11 @@ func clashProxy(n obj) obj {
 		case "ws":
 			p.set("network", "ws")
 			opts.optional("path", tr, "path")
-			opts.optional("headers", tr, "headers")
+			if h := tr.sub("headers"); h != nil {
+				if clean, ok := sanitizeOrderedHeaders(h); ok && len(clean.keys) > 0 {
+					opts.set("headers", clean)
+				}
+			}
 		case "grpc":
 			p.set("network", "grpc")
 			opts.optional("grpc-service-name", tr, "service_name")
@@ -712,9 +732,44 @@ type SurgeVLESSSpec struct {
 
 func surgeCleanField(values ...string) bool {
 	for _, s := range values {
-		if strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 || r == ',' }) >= 0 {
+		if strings.IndexFunc(s, func(r rune) bool {
+			return r < 32 || r == 127 || r == ',' || r == '=' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+		}) >= 0 {
 			return false
 		}
+	}
+	return true
+}
+
+// SurgeCleanValue validates a keyed Surge parameter value (such as Base64
+// passwords/PSKs or ws-path query strings like "/?ed=2048") where ',' is the
+// parameter delimiter and control characters would break line framing.
+func SurgeCleanValue(values ...string) bool {
+	for _, s := range values {
+		if strings.IndexFunc(s, func(r rune) bool {
+			return r < 32 || r == 127 || r == ',' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+		}) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// SurgeCleanField validates that every string is safe to embed in a Surge
+// proxy line (no control characters, commas, equals signs, or line breaks).
+func SurgeCleanField(values ...string) bool {
+	return surgeCleanField(values...)
+}
+
+// SurgeCleanTag validates a Surge proxy name (rejecting control characters,
+// commas, equals signs, and leading comment/section prefixes).
+func SurgeCleanTag(tag string) bool {
+	if !surgeCleanField(tag) {
+		return false
+	}
+	trimmed := strings.TrimSpace(tag)
+	if trimmed != "" && (strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") || strings.HasPrefix(trimmed, "[")) {
+		return false
 	}
 	return true
 }
@@ -724,10 +779,10 @@ func SurgeVLESSCompatible(s SurgeVLESSSpec) bool {
 	if strings.TrimSpace(s.Server) == "" || portNumber(s.Port) == 0 {
 		return false
 	}
-	if tag := strings.TrimSpace(s.Tag); tag != "" && (strings.HasPrefix(tag, "#") || strings.HasPrefix(tag, ";") || strings.Contains(tag, "=")) {
+	if !SurgeCleanTag(s.Tag) {
 		return false
 	}
-	if !surgeCleanField(s.Tag, s.Server, s.UUID) {
+	if !surgeCleanField(s.Server, s.UUID) {
 		return false
 	}
 	if s.Reality && (!s.TLS || strings.TrimSpace(s.RealityKey) == "" || !surgeCleanField(s.RealityKey, s.RealityShortID)) {
@@ -749,7 +804,7 @@ func SurgeVLESSCompatible(s SurgeVLESSSpec) bool {
 	case "":
 		return true
 	case "ws":
-		return !s.Reality && surgeCleanField(s.WSPath, s.WSHost) && !strings.Contains(s.WSHost, "|")
+		return !s.Reality && SurgeCleanValue(s.WSPath) && surgeCleanField(s.WSHost) && !strings.Contains(s.WSHost, "|")
 	case "grpc":
 		return s.TLS && surgeCleanField(s.GRPCServiceName)
 	default:
@@ -761,12 +816,44 @@ func surgeCompatible(n obj) bool {
 	if n.trim("server") == "" || portNumber(n.get("server_port")) == 0 {
 		return false
 	}
+	if !SurgeCleanTag(n.s("tag")) || !surgeCleanField(n.s("server"), n.trim("detour")) {
+		return false
+	}
+	tls, tr := n.sub("tls"), n.sub("transport")
+	sni := strings.TrimSpace(tls.s("server_name"))
 	switch n.low("type") {
-	case "trojan", "vmess":
-		t := n.sub("transport").low("type")
-		return t == "" || t == "ws"
+	case "trojan":
+		if n.truth("_tls_pin_sha256") || !SurgeCleanValue(n.s("password")) || !surgeCleanField(sni) {
+			return false
+		}
+		switch tr.low("type") {
+		case "":
+			return true
+		case "ws":
+			h := tr.sub("headers")
+			host := strings.TrimSpace(h.or("Host", h.s("host")))
+			return SurgeCleanValue(strings.TrimSpace(tr.s("path"))) && surgeCleanField(host) && !strings.Contains(host, "|")
+		default:
+			return false
+		}
+	case "vmess":
+		if n.truth("_tls_pin_sha256") || !surgeCleanField(n.s("uuid")) {
+			return false
+		}
+		if tls.truth("enabled") && !surgeCleanField(sni) {
+			return false
+		}
+		switch tr.low("type") {
+		case "":
+			return true
+		case "ws":
+			h := tr.sub("headers")
+			host := strings.TrimSpace(h.or("Host", h.s("host")))
+			return SurgeCleanValue(strings.TrimSpace(tr.s("path"))) && surgeCleanField(host) && !strings.Contains(host, "|")
+		default:
+			return false
+		}
 	case "vless":
-		tls, tr := n.sub("tls"), n.sub("transport")
 		real, h := tls.sub("reality"), tr.sub("headers")
 		return !n.truth("_tls_pin_sha256") && SurgeVLESSCompatible(SurgeVLESSSpec{
 			Tag:             n.s("tag"),
@@ -785,8 +872,11 @@ func surgeCompatible(n obj) bool {
 			GRPCServiceName: tr.s("service_name"),
 		})
 	case "shadowsocks":
+		if n.truth("_tls_pin_sha256") || hasControlChar(n.s("plugin_opts")) {
+			return false
+		}
 		if IsShadowTLSPlugin(n.s("plugin")) {
-			return !n.truth("_tls_pin_sha256") && SurgeShadowTLSCompatible(
+			return SurgeShadowTLSCompatible(
 				ParseShadowTLSPluginOpts(n.s("plugin_opts")),
 				n.s("tag"),
 				n.s("server"),
@@ -799,14 +889,22 @@ func surgeCompatible(n obj) bool {
 		if strings.HasPrefix(m, "2022-") && m != "2022-blake3-aes-128-gcm" && m != "2022-blake3-aes-256-gcm" {
 			return false
 		}
+		if !surgeCleanField(n.or("method", "aes-256-gcm")) || !SurgeCleanValue(n.s("password")) {
+			return false
+		}
 		switch n.low("plugin") {
 		case "", "obfs", "obfs-local", "simple-obfs":
+			if name, o := plugin(n); name == "obfs" {
+				if !surgeCleanField(o.s("mode"), o.s("host")) {
+					return false
+				}
+			}
 			return true
 		}
 	case "hysteria2":
-		return !n.truth("_tls_pin_sha256") && n.sub("obfs").trim("type") == ""
+		return !n.truth("_tls_pin_sha256") && n.sub("obfs").trim("type") == "" && SurgeCleanValue(n.s("password")) && surgeCleanField(sni)
 	case "anytls":
-		return true
+		return !n.truth("_tls_pin_sha256") && SurgeCleanValue(n.s("password")) && surgeCleanField(sni)
 	case "socks":
 		return SurgeSOCKS5Compatible(socks5SpecFromObj(n))
 	case "snell":

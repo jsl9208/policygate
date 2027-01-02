@@ -79,11 +79,18 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 			format = "singbox_json"
 			outbounds := api.Arr(doc["outbounds"])
 			shadowtlsByTag := map[string]api.M{}
+			invalidShadowTLS := map[string]bool{}
 			for _, x := range outbounds {
 				o := api.Obj(x)
 				if strings.EqualFold(api.S(o, "type"), "shadowtls") {
-					if tag := api.S(o, "tag"); tag != "" {
-						shadowtlsByTag[tag] = o
+					tag := api.S(o, "tag")
+					if clean, ok := nodeparser.SanitizeSingboxOutbound(o); ok && tag != "" && api.S(clean, "server") != "" && api.Int(clean["server_port"]) > 0 {
+						shadowtlsByTag[tag] = clean
+					} else {
+						if tag != "" {
+							invalidShadowTLS[tag] = true
+						}
+						skipped++
 					}
 				}
 			}
@@ -101,9 +108,13 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 				stlsTag := ""
 				if strings.EqualFold(api.S(o, "type"), "shadowsocks") && api.S(o, "plugin") == "" {
 					if via := api.S(o, "detour"); via != "" {
+						if invalidShadowTLS[via] {
+							skipped++
+							continue
+						}
 						if st := shadowtlsByTag[via]; st != nil {
 							stVia := api.S(st, "detour")
-							if stVia != "" && shadowtlsByTag[stVia] != nil {
+							if stVia != "" && (shadowtlsByTag[stVia] != nil || invalidShadowTLS[stVia]) {
 								// Nested shadowtls carriers cannot be represented by a single plugin node.
 								skipped++
 								continue
@@ -131,9 +142,9 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 						}
 					}
 				}
-				if nodeparser.Compat(candidate)["singbox"] == true && api.S(candidate, "server") != "" && api.Int(candidate["server_port"]) > 0 {
-					nodeparser.NormalizeSubscriptionDetour(candidate)
-					a = append(a, candidate)
+				if clean, ok := nodeparser.SanitizeSingboxOutbound(candidate); ok && nodeparser.Compat(clean)["singbox"] == true && api.S(clean, "server") != "" && api.Int(clean["server_port"]) > 0 {
+					nodeparser.NormalizeSubscriptionDetour(clean)
+					a = append(a, clean)
 					if stlsTag != "" {
 						consumedShadowTLS[stlsTag] = true
 					}

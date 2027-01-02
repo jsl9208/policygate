@@ -859,13 +859,31 @@ func Clash(p api.M) api.M {
 	o["detour"] = api.Default(p["dialer-proxy"], p["dialer_proxy"])
 	NormalizeSubscriptionDetour(o)
 	if tr := api.Obj(o["transport"]); tr["type"] == "ws" {
-		if h := api.Obj(ws["headers"]); len(h) > 0 {
-			tr["headers"] = h
+		if rawHeaders, exists := ws["headers"]; exists && rawHeaders != nil {
+			hObj := api.Obj(rawHeaders)
+			if hObj == nil {
+				return nil
+			}
+			h, ok := sanitizeHTTPHeaders(hObj)
+			if !ok {
+				return nil
+			}
+			if len(h) > 0 {
+				tr["headers"] = h
+			}
 		}
 		if n := api.Int(ws["max-early-data"]); n > 0 {
 			tr["max_early_data"] = n
 		}
-		put(tr, "early_data_header_name", api.S(ws, "early-data-header-name"))
+		if edh := api.S(ws, "early-data-header-name"); edh != "" {
+			if hasControlChar(edh) {
+				return nil
+			}
+			put(tr, "early_data_header_name", edh)
+		}
+	}
+	if hasAnyControlChar(o) {
+		return nil
 	}
 	return o
 }
@@ -909,10 +927,19 @@ func ports(v any) []string {
 }
 
 func Build(m, old api.M) api.M {
+	for k, v := range m {
+		switch k {
+		case "note", "id", "tier", "tags", "enabled":
+			continue
+		}
+		if hasControlChar(k) || hasAnyControlChar(v) {
+			return nil
+		}
+	}
 	t := proto(api.S(m, "type"))
 	port := api.Int(m["server_port"])
 	tag, host := api.S(m, "tag"), api.S(m, "server")
-	if tag == "" || host == "" || port < 1 || port > 65535 || strings.ContainsAny(tag+host, "\r\n\x00") {
+	if tag == "" || host == "" || port < 1 || port > 65535 || hasControlChar(tag) || hasControlChar(host) {
 		return nil
 	}
 	via, issue := nodeDetour(m, old)
@@ -1071,6 +1098,9 @@ func Build(m, old api.M) api.M {
 		}
 	}
 	put(o, "detour", via)
+	if hasAnyControlChar(o) {
+		return nil
+	}
 	return o
 }
 
