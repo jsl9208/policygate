@@ -17,7 +17,7 @@ import (
 
 const testAdmin = "admin-fixture-123"
 const clashSecret = "clash-fixture-123"
-const encodedGroup = "%F0%9F%9A%80%20%E6%B5%8B%E8%AF%95-team"
+const encodedGroup = "%F0%9F%9A%80%20%E6%B5%8B%E8%AF%95%2Fteam"
 
 var streams = []string{"/api/clash/traffic", "/api/clash/memory", "/api/clash/connections", "/ws/connections", "/api/runtime/logs/ws", "/api/clash/logs"}
 

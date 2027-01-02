@@ -516,6 +516,15 @@ func providerUsesVEID(provider string) bool {
 	return provider == "kiwivm" || provider == nezhaProvider || provider == dstatusProvider
 }
 
+var cdtOnlyFields = []string{
+	"cdt_scope",
+	"quota_gb",
+	"fuse_enabled",
+	"fuse_region",
+	"fuse_instance_id",
+	"fuse_threshold_pct",
+}
+
 func scrubProviderCredentials(m M) {
 	p := api.S(m, "provider")
 	if !providerUsesAPIKey(p) {
@@ -529,6 +538,11 @@ func scrubProviderCredentials(m M) {
 	}
 	if !providerUsesVEID(p) {
 		m["veid"] = ""
+	}
+	if p != cdtProvider {
+		for _, k := range cdtOnlyFields {
+			delete(m, k)
+		}
 	}
 }
 
@@ -599,10 +613,10 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	changed := old != nil && (oldProvider != newProvider ||
 		(newProvider == "solusvm" || newProvider == nezhaProvider || newProvider == dstatusProvider) && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
 	if old != nil && oldProvider != newProvider {
-		if !providerUsesHost(newProvider) {
+		if !providerUsesHost(newProvider) || api.S(b, "api_host") == "" {
 			m["api_host"] = ""
 		}
-		if !providerUsesVEID(newProvider) {
+		if !providerUsesVEID(newProvider) || api.S(b, "veid") == "" {
 			m["veid"] = ""
 		}
 	}
@@ -624,7 +638,7 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	}
 	scrubProviderCredentials(m)
 	if newProvider == cdtProvider {
-		for _, k := range []string{"cdt_scope", "quota_gb", "fuse_enabled", "fuse_region", "fuse_instance_id", "fuse_threshold_pct"} {
+		for _, k := range cdtOnlyFields {
 			if b[k] != nil {
 				m[k] = b[k]
 			}
@@ -662,6 +676,7 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	if create {
 		rows = append(rows, m)
 	} else {
+		clear(old)
 		maps.Copy(old, m)
 	}
 	if save() != nil {

@@ -678,6 +678,46 @@ func TestAuthFailureRateLimit(t *testing.T) {
 		t.Fatalf("expected 429 + Retry-After for header brute force, got %d retry=%q", hdrBlocked.Code, hdrBlocked.Header().Get("Retry-After"))
 	}
 
+	// /api/auth/status with explicit invalid Authorization/X-Admin-Token headers shares the same per-peer-IP limiter,
+	// while ordinary cookie-only or headerless /api/auth/status checks remain unaffected.
+	for i := range authFailLimit {
+		hdrName, hdrVal := "Authorization", "Bearer wrong-status-token"
+		if i%2 == 1 {
+			hdrName, hdrVal = "X-Admin-Token", "wrong-status-token"
+		}
+		w := sendFrom(fmt.Sprintf("198.51.100.30:%d", 51000+i), "GET", "/api/auth/status", "", "", hdrName, hdrVal, "X-Forwarded-For", fmt.Sprintf("203.0.113.%d", 10+i))
+		var statusBody map[string]bool
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &statusBody) != nil || !statusBody["auth_required"] || statusBody["authenticated"] {
+			t.Fatalf("status header attempt %d got %d %s, want 200 authenticated=false", i+1, w.Code, w.Body.String())
+		}
+	}
+	statusBlocked := sendFrom("198.51.100.30:51099", "GET", "/api/auth/status", "", "", "Authorization", "Bearer unit-admin", "X-Forwarded-For", "203.0.113.201")
+	if statusBlocked.Code != http.StatusTooManyRequests || statusBlocked.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After on /api/auth/status after %d bad header tokens, got %d retry=%q", authFailLimit, statusBlocked.Code, statusBlocked.Header().Get("Retry-After"))
+	}
+	// Same peer IP is also blocked on /api/auth/login because the limiter is shared.
+	sharedBlocked := sendFrom("198.51.100.30:51100", "POST", loginPath, loginBody, "")
+	if sharedBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected /api/auth/login to share rate limit with /api/auth/status, got %d", sharedBlocked.Code)
+	}
+	// Ordinary anonymous or cookie-only /api/auth/status on the same peer IP stays unaffected.
+	anonStatus := sendFrom("198.51.100.30:51101", "GET", "/api/auth/status", "", "")
+	var anonBody map[string]bool
+	if anonStatus.Code != http.StatusOK || json.Unmarshal(anonStatus.Body.Bytes(), &anonBody) != nil || anonBody["authenticated"] {
+		t.Fatalf("anonymous /api/auth/status must remain unaffected, got %d %s", anonStatus.Code, anonStatus.Body.String())
+	}
+	cookieStatus := sendFrom("198.51.100.30:51102", "GET", "/api/auth/status", "", validCookie)
+	var cookieBody map[string]bool
+	if cookieStatus.Code != http.StatusOK || json.Unmarshal(cookieStatus.Body.Bytes(), &cookieBody) != nil || !cookieBody["authenticated"] {
+		t.Fatalf("cookie-only /api/auth/status must remain unaffected, got %d %s", cookieStatus.Code, cookieStatus.Body.String())
+	}
+	// Unaffected peer IP with valid header token succeeds on /api/auth/status.
+	validHdrStatus := sendFrom("198.51.100.31:51103", "GET", "/api/auth/status", "", "", "X-Admin-Token", "unit-admin")
+	var validHdrBody map[string]bool
+	if validHdrStatus.Code != http.StatusOK || json.Unmarshal(validHdrStatus.Body.Bytes(), &validHdrBody) != nil || !validHdrBody["authenticated"] {
+		t.Fatalf("valid header /api/auth/status on clean IP got %d %s", validHdrStatus.Code, validHdrStatus.Body.String())
+	}
+
 	// Bounded memory eviction: limiter never exceeds configured capacity.
 	l := authLimiter{
 		now:    func() time.Time { return now },

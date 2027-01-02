@@ -62,6 +62,15 @@ func validateClashProxyPath(rawPath string) ([]string, bool) {
 		return nil, false
 	}
 	rawSegments := strings.Split(rawPath, "/")
+	allowEncodedSlash := func(idx int) bool {
+		if idx != 1 {
+			return false
+		}
+		if len(rawSegments) == 2 && rawSegments[0] == "proxies" {
+			return true
+		}
+		return len(rawSegments) == 3 && (rawSegments[0] == "proxies" || rawSegments[0] == "group") && rawSegments[2] == "delay"
+	}
 	decodedSegments := make([]string, len(rawSegments))
 	for i, seg := range rawSegments {
 		if seg == "" {
@@ -71,12 +80,22 @@ func validateClashProxyPath(rawPath string) ([]string, bool) {
 		if err != nil || decoded == "" || decoded == "." || decoded == ".." {
 			return nil, false
 		}
-		if strings.ContainsAny(decoded, "/\\\x00") {
+		if strings.ContainsAny(decoded, "\\\x00") {
 			return nil, false
 		}
 		for _, c := range decoded {
 			if unicode.IsControl(c) {
 				return nil, false
+			}
+		}
+		if strings.Contains(decoded, "/") {
+			if !allowEncodedSlash(i) {
+				return nil, false
+			}
+			for _, part := range strings.Split(decoded, "/") {
+				if part == "" || part == "." || part == ".." {
+					return nil, false
+				}
 			}
 		}
 		decodedSegments[i] = decoded

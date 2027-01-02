@@ -352,7 +352,18 @@ func (a *Auth) WriteAPIError(w http.ResponseWriter, status int, code string, det
 func (a *Auth) Register(m *http.ServeMux) {
 	m.HandleFunc("GET /api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": a.authenticated(w, r)})
+		hdr := header(r)
+		if a.Config.AdminToken != "" && hdr != "" {
+			if blocked, retryAfter := a.limiter.check(peerIP(r)); blocked {
+				tooManyRequests(w, retryAfter)
+				return
+			}
+		}
+		authed := a.authenticated(w, r)
+		if a.Config.AdminToken != "" && hdr != "" && !authed {
+			a.limiter.recordFailure(peerIP(r))
+		}
+		WriteJSON(w, 200, map[string]bool{"auth_required": a.Config.AdminToken != "", "authenticated": authed})
 	})
 	m.HandleFunc("POST /api/auth/login", a.login)
 	m.HandleFunc("POST /api/auth/logout", a.logout)

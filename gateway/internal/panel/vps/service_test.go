@@ -126,6 +126,21 @@ func TestProviderSwitchScrubsStaleCredentials(t *testing.T) {
 			"warn_threshold_pct": 80.0,
 			"enabled":            true,
 		},
+		{
+			"id":                 "cdt-1",
+			"name":               "CDT Box",
+			"provider":           "aliyun_cdt",
+			"api_key":            "cdt-ak-id",
+			"api_hash":           "cdt-ak-secret",
+			"cdt_scope":          "overseas",
+			"quota_gb":           200.0,
+			"fuse_enabled":       true,
+			"fuse_region":        "cn-hongkong",
+			"fuse_instance_id":   "i-demo12345678",
+			"fuse_threshold_pct": 95.0,
+			"warn_threshold_pct": 80.0,
+			"enabled":            true,
+		},
 	}
 	if err := store.WriteJSON(filepath.Join(st.SecretsDir, monitorsFile), M{"monitors": initial}); err != nil {
 		t.Fatal(err)
@@ -250,5 +265,89 @@ func TestProviderSwitchScrubsStaleCredentials(t *testing.T) {
 	}
 	if api.S(updatedKiwi, "api_key") != "kiwi-secret-key" || api.S(updatedKiwi, "api_hash") != "" {
 		t.Fatalf("updated kiwivm retained orphan api_hash or lost key: %+v", updatedKiwi)
+	}
+
+	// 7. Switching from aliyun_cdt to another provider strips all CDT-only fields in memory and on disk.
+	switchedCDT, failure := svc.edit(context.Background(), "cdt-1", M{
+		"provider": "kiwivm",
+		"veid":     "888999",
+		"api_key":  "new-kiwi-from-cdt",
+	}, false, false, false)
+	if failure != nil {
+		t.Fatalf("switch aliyun_cdt->kiwivm failed: %+v", failure)
+	}
+	persistedRows, _, err := svc.load()
+	if err != nil {
+		t.Fatalf("reload monitors after cdt switch: %v", err)
+	}
+	persistedCDT := find(persistedRows, "cdt-1")
+	if persistedCDT == nil {
+		t.Fatal("cdt-1 missing after switch")
+	}
+	for _, field := range cdtOnlyFields {
+		if _, exists := switchedCDT[field]; exists {
+			t.Errorf("returned monitor retained CDT-only field %q: %+v", field, switchedCDT)
+		}
+		if _, exists := persistedCDT[field]; exists {
+			t.Errorf("persisted monitor retained CDT-only field %q on disk: %+v", field, persistedCDT)
+		}
+	}
+
+	// 8. Testing a cross-host provider switch without supplying a new api_host or veid
+	// clears the stale host/veid instead of probing the old provider's host.
+	probedHost := ""
+	providerClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		probedHost = r.URL.Host
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(nezhaRows))}, nil
+	})
+	if err := store.WriteJSON(filepath.Join(st.SecretsDir, monitorsFile), M{"monitors": []M{
+		{
+			"id":                 "solus-2",
+			"name":               "Solus Box 2",
+			"provider":           "solusvm",
+			"api_host":           "solus.example.test",
+			"api_key":            "solus-key-2",
+			"api_hash":           "solus-hash-2",
+			"warn_threshold_pct": 80.0,
+			"enabled":            true,
+		},
+		{
+			"id":                 "kiwi-2",
+			"name":               "Kiwi Box 2",
+			"provider":           "kiwivm",
+			"veid":               "654321",
+			"api_key":            "kiwi-key-2",
+			"warn_threshold_pct": 80.0,
+			"enabled":            true,
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	recNoHost, failure := svc.edit(context.Background(), "solus-2", M{
+		"provider": "nezha",
+		"veid":     "44",
+	}, false, true, false)
+	if failure != nil {
+		t.Fatalf("test switch solusvm->nezha without api_host returned unexpected edit failure: %+v", failure)
+	}
+	if api.S(recNoHost, "api_host") != "" {
+		t.Fatalf("stale solusvm api_host leaked into nezha test: %q", api.S(recNoHost, "api_host"))
+	}
+	if _, err := fetch(context.Background(), recNoHost); err == nil {
+		t.Fatal("expected nezha fetch without api_host to fail")
+	}
+	if probedHost != "" {
+		t.Fatalf("fetch must not probe stale solusvm host, probed %q", probedHost)
+	}
+
+	recNoVEID, failure := svc.edit(context.Background(), "kiwi-2", M{
+		"provider": "nezha",
+		"api_host": "nz.example.test",
+	}, false, true, false)
+	if failure != nil {
+		t.Fatalf("test switch kiwivm->nezha without veid returned unexpected edit failure: %+v", failure)
+	}
+	if api.S(recNoVEID, "veid") != "" {
+		t.Fatalf("stale kiwivm veid leaked into nezha test: %q", api.S(recNoVEID, "veid"))
 	}
 }
