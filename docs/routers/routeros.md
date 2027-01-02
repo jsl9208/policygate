@@ -82,7 +82,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    /routing table add name=to-policygate fib
    /ip route add dst-address=0.0.0.0/0 gateway=10.0.0.2 check-gateway=ping routing-table=to-policygate comment="PolicyGate PBR"
    ```
-   > **Fail-Open 推荐说明与边界**：在 `to-policygate` 默认路由启用 `check-gateway=ping`（或 `arp`）且**不要添加 `blackhole` 路由**。在路由失效、默认 mangle 查找顺序且 `main` 表可用的条件下，RouterOS v7 会自动回退至 `main` 表直连出网。注意：`check-gateway=ping` **只探测中转 IP（`10.0.0.2`）的可达性**，无法感知中转口仍通但仅代理进程失败的情况（此时需手动禁用 mangle 规则），上线前请在单台测试终端实测断路验收；DNS 层仅在内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 以实际 VIP 归属验收），只要终端唯一 DNS 不可用，仍需将主路由或终端 DNS 改回自动/`192.168.1.1` 并重连 Wi-Fi/续租。
+   > **Fail-Open 设置参考**：在 `to-policygate` 默认路由启用 `check-gateway=ping`（或 `arp`）且不要添加 `blackhole` 路由，路由失效且 `main` 表可用时会自动回退直连。不过 `check-gateway=ping` 只探测中转 IP（`10.0.0.2`）可达性，中转口仍通但代理进程异常时无法自动切换，需手动停用 mangle 规则（上线前建议先在单台测试终端实测）。注意：Fail-Open 只管 IP 转发；如果网关彻底停机且终端只配了这一个 DNS，仍需把主路由或终端 DNS 改回自动或 `192.168.1.1` 并重连 Wi-Fi。
 3. **建立豁免地址表（私网 + 可选国内直连网段）**（UI：`IP → Firewall → Address Lists`）：
    ```rsc
    /ip firewall address-list add list=pg-bypass address=192.168.1.0/24 comment="LAN"

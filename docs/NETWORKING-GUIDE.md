@@ -56,19 +56,19 @@
 
 > **上线黄金法则（切忌一步全屋切流）**：无论采用哪种路由器，首次接管请务必先**备份路由器配置** → 仅对 **1 台测试终端**（如 `192.168.1.100`）配置旁路由或 PBR 与 DNS 灰度（暂不动全屋 DHCP Option 6） → 完成国内直连、海外出站与 DNS 三项验收 → 再放量至全屋。
 
-### 2.1 主路由 Fail-Open（失败回退直连）推荐配置指引
+### 2.1 主路由 Fail-Open 设置参考（异常回退直连）
 
-采用多线策略路由（`pbr_return`）时，需先区分三类故障：**① 策略接口或路由失效、② 对端中转主机不通、③ 中转口仍通但仅代理进程失败**。不同主路由平台对第 ②、③ 类故障的探测能力差异很大，下表总结各平台推荐配置与边界，上线前请在单台测试终端（如 `192.168.1.100`）实测断路回退效果，并始终保留**人工停用主路由 PBR 规则**作为最终退路：
+采用多线策略路由（`pbr_return`）时，不同路由器能自动检测的故障范围并不一致——有的只在接口断开时回退，有的能探测中转 IP 是否通 ping，但几乎都无法感知“中转口还通、只是代理进程挂了”的情况。建议上线前先在单台测试终端（如 `192.168.1.100`）停掉网关实测回退效果，并始终保留在主路由手动停用策略路由的退路：
 
-| 路由器平台 | Fail-Open 推荐配置要点与边界 |
+| 路由器平台 | Fail-Open 设置要点 |
 | :--- | :--- |
-| **UniFi** | 按当前 UniFi Network 版本在 `Policy-Based Routes` 条目中关闭断网阻断（Kill Switch）并保持启用 Fallback：当所选出接口处于 `down` 时会回退默认或下一优先级 WAN；但普通 VLAN 上仅下一跳主机不通未必会触发接口 `down`，请用单台测试终端实测判定逻辑，无法自动切回时在后台手动禁用该 PBR 条目。 |
-| **OPNsense / pfSense** | 为 `PolicyGate_GW` 设置 `Monitor IP` 指向 PolicyGate 中转口（或中转口浮动 VIP），保持网关监控生效且不勾选 `Disable Gateway Action`；新建网关组（如 `PolicyGate_FailOpen`：Tier 1 `PolicyGate_GW` / Tier 2 `WAN`）并让 **LAN 策略路由规则直接选择该网关组**（同时保留原有 `PG_HOST` 与 `!LOCAL_NETS` 豁免；`Allow default gateway switching` 仅影响系统默认网关，不能替代规则显式选组）。仅代理进程失败但中转口仍回 ping 时仍需手动停规则。 |
-| **MikroTik RouterOS v7** | 在 `to-policygate` 路由表的默认路由上添加 `check-gateway=ping`（或 `arp`）且不添加 `blackhole` 路由：在路由失效、默认 mangle 查找顺序且 `main` 表可用条件下会自动回退 `main` 表直连。注意 `ping` 只探测中转 IP（如 `10.0.0.2`）可达性，中转口仍通但代理进程失败时需手动停用 mangle 规则。 |
-| **爱快 iKuai** | 区分「外网线路分流」与「静态下一跳分流」：外网线路模式下避免勾选「线路绑定」（防止锁定故障线路）；静态下一跳模式因固件版本差异未必提供线路健康探测或自动切换，请按实际固件版本在单台测试终端断路实测，不支持自动探测时以在「流控分流 → 分流设置」手动停用规则为退路。 |
-| **OpenWrt** | `pbr` 插件的 `strict_enforcement` **默认值为 `1`**，务必核实并显式设为 `0`（仅处理策略目标接口 `down` 时的回退，无法保证中转接口仍 UP 但下一跳不通时自动发现故障）；若使用手写 `table 90` 静态默认路由，仅对端不通不会自行撤销路由，需配合健康探测脚本联动撤路由或手动停用 `ip rule` / `pbr`。 |
+| **UniFi** | 在 `Policy-Based Routes` 条目中关闭 Kill Switch 并保持开启 Fallback，出接口断开时会自动回退到默认或下一优先级 WAN。不过普通 VLAN 仅下一跳主机不通未必会触发接口断开，建议先在单台测试终端实测，无法自动切回时直接在后台禁用该 PBR 条目。 |
+| **OPNsense / pfSense** | 给 `PolicyGate_GW` 设置 `Monitor IP` 指向 PolicyGate 中转口（双机高可用填中转口浮动 VIP）且不勾选 `Disable Gateway Action`；新建网关组 `PolicyGate_FailOpen`（Tier 1 选 `PolicyGate_GW`，Tier 2 选 `WAN`），再让 **LAN 策略路由规则直接选择该网关组**（保留原有的 `PG_HOST` 与 `!LOCAL_NETS` 豁免；仅开启 `Allow default gateway switching` 不能替代规则显式选组）。中转口仍通 ping 但代理进程失败时仍需手动停用规则。 |
+| **MikroTik RouterOS v7** | 在 `to-policygate` 默认路由上添加 `check-gateway=ping`（或 `arp`）且不加 `blackhole`，路由失效且 `main` 表可用时会自动回退直连。注意 `ping` 只检查中转 IP（如 `10.0.0.2`）可达性，中转口仍通但代理进程异常时仍需手动停用 mangle 规则。 |
+| **爱快 iKuai** | 外网线路分流请不要勾选「线路绑定」，避免异常时被锁定在故障线路；静态下一跳分流因固件版本不同，未必提供线路探测或自动切换，建议先在单台测试终端断路实测，无法自动回退时到「流控分流 → 分流设置」手动停用规则即可。 |
+| **OpenWrt** | `pbr` 插件的 `strict_enforcement` 默认值为 `1`，记得核实并显式设为 `0`，这样策略接口断开时才会回退直连（但接口仍 UP、仅下一跳不通时未必触发）。如果使用手写的 `table 90` 静态默认路由，对端不通不会自动撤回，需配合探测脚本或手动停用 `ip rule` / `pbr`。 |
 
-> **诚实边界声明（IP 层 vs DNS 层）**：主路由 Fail-Open 仅作用于 **IP 转发层**，且受制于上表各平台对接口 `down` / 对端主机不通的实际检测能力；**DNS 层**仅在 PolicyGate 内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 接管受备机健康、主路由仲裁及超时配置影响，应以实际 VIP 归属验收）。只要终端唯一的 DNS 不可用（例如容器停止、内置 DNS 未启用、监听失败或降级上游不可达），仍需手动将主路由或终端 DNS 改回自动/主路由地址并重连 Wi-Fi 或续租。
+> **说明（IP 转发与 DNS 的区别）**：主路由 Fail-Open 只管 **IP 转发**，而且取决于各路由器自身的探测能力。网关内置 `:53` 正常监听且直通上游可达时，逃生舱会继续为国内域名兜底解析（双机高可用场景下由备机按实际健康与仲裁状态接管 VIP）。如果网关彻底停机、未开启内置 DNS 或直通上游不可达，且终端只配了这一个 DNS，仍需把主路由或终端 DNS 改回自动并重连 Wi-Fi。
 
 ---
 
@@ -178,14 +178,12 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build -
 
 ### 4.1 断网 30 秒急救卡（先恢复上网，再慢慢排查）
 
-- **第 1 步 · 先在主路由恢复直连与可用 DNS**：用手机连上 Wi-Fi，打开主路由管理页（`http://192.168.1.1`）→ 先关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由 `192.168.1.1`）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或刷新 DHCP 租约，确认能正常打开网站。
-- **第 2 步 · 按需在宿主机一行回滚上一版本**：SSH 登录宿主机，按部署方式执行对应回滚命令：
-  - **Docker 部署（支持 `stack` / `aio` / `gateway`）**：`./scripts/upgrade-gateway.sh --rollback`
-    > 前提与提醒：须在原部署目录、以创建快照的同一用户执行（默认读取 `.gateway-upgrade.prev`，自定义指针须带原 `--state-file`）；会恢复旧镜像、Compose 与环境文件，可能覆盖快照后的改动或恢复旧凭据，执行前注意备份；手动 `--rollback` 不执行自动 HA 移交，双机 HA 活动节点回滚前请先手动切走 VIP。
-  - **Linux 原生 systemd 部署**：`sudo policygate-manage rollback`
-    > 前提与提醒：须存在匹配当前部署模式的既有备份（默认回退最近一次备份）；独立管理的 `sing-box` 内核目录会被保留，如需回退内核另用 `sudo policygate-manage kernel-rollback`。
+- **第 1 步 · 先在主路由恢复直连与 DNS**：手机连 Wi-Fi 打开主路由管理页（`http://192.168.1.1`），先关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回 `192.168.1.1`）。如果终端 DNS 不可用，把 DNS 改回自动或主路由地址，重连 Wi-Fi 即可恢复上网。
+- **第 2 步 · 按需在宿主机回滚上一版本**：SSH 登录宿主机，按部署方式执行对应命令：
+  - **Docker（`stack` / `aio` / `gateway`）**：在原部署目录以创建快照的同一用户运行 `./scripts/upgrade-gateway.sh --rollback`（自定义快照路径时附带 `--state-file`，默认读取 `.gateway-upgrade.prev`）。回滚会还原旧镜像、Compose 与环境文件，注意先留存近期改动；手动 `--rollback` 不会自动移交高可用 VIP，双机高可用主节点回滚前请先在面板切走 VIP。
+  - **Linux 原生 systemd**：运行 `sudo policygate-manage rollback`，回退到最近一次同模式备份。独立管理的 `sing-box` 内核会保持不变，如需单独回退内核可运行 `sudo policygate-manage kernel-rollback`。
 
-> 仅当网关内置 `:53` 正常监听且降级上游可达时，逃生舱才提供国内降级解析；若网关容器停止、内置 DNS 未启用、监听失败或降级上游不可达，仍需按第 1 步恢复可用 DNS 并续租。
+> 提示：如果容器已停止、未开启内置 `:53` DNS 或直通上游不可达，逃生舱无法兜底解析，仍需按第 1 步恢复主路由 DNS。
 
 ### 4.2 断网 3 分钟离线自救清单
 
@@ -193,7 +191,7 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build -
 
 | 现象 | 宿主机 / 终端检查命令 | 常见根因 | 快速修复 / 完整回滚 |
 | :--- | :--- | :--- | :--- |
-| **全屋断网，国内外皆不通** | `docker ps -a --filter name=policygate` <br> `ping -c 2 192.168.1.1` <br> `dig +short +time=2 @127.0.0.1 www.baidu.com` | 1. `gateway` 容器退出、宿主机未开启 `ip_forward=1`，或旁路由 DHCP 导致宿主机网关自指 <br> 2. PBR 模式下主路由把流量转给已停机网关，且 DHCP Option 6 唯一指向该已停机网关 | **先止血（包含 DNS 恢复）**：<br> • **PBR 模式**：① 在主路由禁掉 PolicyGate PBR 规则（若网关 DNS 仍在线或未改全屋 DHCP DNS，即刻秒级直连）；② 若全屋 DHCP Option 6 唯一指向已停机的 `192.168.1.2`，同步将主路由 DHCP DNS 改回 `192.168.1.1`/自动并让终端重连/续租；③ 在终端执行 `dig +short www.baidu.com` 或 `nslookup www.baidu.com` 确认域名解析恢复。<br> • **旁路由模式**：终端或主路由将 DHCP 网关与 DNS 同步改回 `192.168.1.1` 并续租。<br> 随后执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack logs --tail=80 gateway` 查明原因。 |
+| **全屋断网，国内外皆不通** | `docker ps -a --filter name=policygate` <br> `ping -c 2 192.168.1.1` <br> `dig +short +time=2 @127.0.0.1 www.baidu.com` | 1. `gateway` 容器退出、宿主机未开启 `ip_forward=1`，或旁路由 DHCP 导致宿主机网关自指 <br> 2. PBR 模式下主路由把流量转给已停机网关，且 DHCP Option 6 唯一指向该已停机网关 | **先恢复上网（含 DNS）**：<br> • **PBR 模式**：先在主路由停用 PolicyGate PBR 规则；如果全屋 DHCP DNS 只指向了已停机的 `192.168.1.2`，一并改回 `192.168.1.1` 或自动并让终端重连 Wi-Fi，再用 `dig +short www.baidu.com` 确认恢复。<br> • **旁路由模式**：把主路由或终端的 DHCP 网关和 DNS 一起改回 `192.168.1.1` 并重连。<br> 恢复上网后，运行 `docker compose -f docker-compose.stack.yml --env-file .env.stack logs --tail=80 gateway` 查看日志定位原因。 |
 | **国内站点正常，海外站点超时** | `curl -I --max-time 5 -x http://127.0.0.1:7890 https://www.google.com` <br> `docker logs --tail=60 policygate-gateway` | 1. 订阅源失效、代理节点离线或选中了超时节点 <br> 2. 首次启动仍停留在仅含 `direct` 出站的引导配置，尚未发布 | 打开面板「实时总览」测试延迟并切换可用节点；若尚未发布，在「节点与订阅」更新节点后于「预演与发布」完成首次发布。 |
 | **ping 公网 IP 通，但域名无法解析** | `ss -lunpt \| grep ':53 '` <br> `dig +time=2 @127.0.0.1 www.baidu.com` <br> `dig +time=2 -p 1053 @127.0.0.1 www.baidu.com` | 1. 宿主机 `systemd-resolved`、同机 `dnsmasq`（未设 `port=0`）或外接 AdGuard Home 与内置 DNS 争抢 `:53` <br> 2. 存量 3+1 用户升级新版 `docker-compose.stack.yml` 后未加 `--profile agh` 且未开启 `GATEWAY_BUILTIN_DNS_ENABLED=1` | 确认宿主机仅有一个进程监听 `:53`；存量外接 AGH 用户按第 3.3 节加 `--profile agh` 或切换内置 DNS；在「DNS 管理」配置国内备用上游（如 `223.5.5.5`、`119.29.29.29`），筛选「失败 / 备用上游」日志定位原因。 |
 | **全屋上网正常，但 Web 面板 `:8080` 打不开** | `docker logs --tail=50 policygate-panel` <br> `curl -fsS http://127.0.0.1:8080/health` <br> `grep -E 'PANEL_BIND_IP\|POLICYGATE_PORT' .env.stack` | 1. `PANEL_BIND_IP=127.0.0.1` 仅限本机回环访问 <br> 2. `panel` 容器异常退出或重建时漏带 `--env-file .env.stack`（数据面不受影响） | 若为回环绑定，本机执行 `ssh -L 8080:127.0.0.1:8080 user@192.168.1.2` 访问；分离部署可带 `--env-file .env.stack` 执行 `docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --no-deps --force-recreate panel` 零断流恢复。 |

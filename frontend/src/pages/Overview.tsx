@@ -1638,7 +1638,7 @@ export function Overview({
           {safetyBanner.mode === "escape_hatch" ? (
             <div className="space-y-1.5" data-testid="overview-safety-banner" data-safety-mode="escape_hatch">
               <div>
-                代理转发暂不可用；内置 <code className="mono">:53</code> 监听正常且降级上游可达时，国内域名解析会直通降级上游。
+                代理转发暂不可用，内置 <code className="mono">:53</code> 已切到直通上游，尽量保持国内域名解析不断线。
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]">
                 <span>
@@ -1675,13 +1675,7 @@ export function Overview({
           ) : (
             <div className="space-y-1.5" data-testid="overview-safety-banner" data-safety-mode="lkg_env_fallback">
               <div>
-                本次启动缺少必要环境变量，已临时沿用上次正常快照继续转发。请先补齐原部署环境文件（Docker 如{" "}
-                <code className="mono">.env.stack</code> / <code className="mono">.env.aio</code> /{" "}
-                <code className="mono">.env.gateway</code>，systemd 为{" "}
-                <code className="mono">/etc/policygate/policygate.env</code>）：Docker 带{" "}
-                <code className="mono">--compose-file</code>、<code className="mono">--env-file</code>{" "}
-                及 <code className="mono">--target-tag</code> / <code className="mono">--image</code>{" "}
-                执行升级脚本重建；systemd 补齐后重启服务。
+                本次启动缺少部分环境变量，已临时沿用上次正常配置继续转发。请补齐部署环境文件后通过升级脚本重建网关（systemd 直接重启服务），避免下次重启失效。
               </div>
               {safetyBanner.missingFields.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">

@@ -271,7 +271,7 @@ GATEWAY_DNS_BYPASS_IPS=192.168.1.3
 
 ### 轮换与撤销控制令牌
 
-> **计划维护窗口说明**：本节轮换控制令牌属于专项计划维护操作（通过 `stack()` 显式携带 `--env-file .env.stack` 重建 `gateway`，不会走第 4 节的升级脚本护栏与自动回滚）。单机请安排短暂维护窗口；双机 HA 活动节点执行下方 `gateway` 重建前，务必先手动切走 VIP（`POST /api/ha/drain`）并确认对端接管，令牌轮换验收后再 `POST /api/ha/resume` 恢复待命。日常版本/内核升级与常规重建仍须使用第 4 节的 `./scripts/upgrade-gateway.sh`。
+> **维护窗口提示**：控制令牌轮换通过下方的 `stack()` 带 `--env-file .env.stack` 直接重建 `gateway`，不走升级脚本的自动回滚流程。单机操作请选低峰期；双机高可用主节点重建前，请先手动切走 VIP（`POST /api/ha/drain`）并确认备机已接管，验收后再 `POST /api/ha/resume` 恢复待命。日常版本升级或常规重建仍请使用第 4 节的 `./scripts/upgrade-gateway.sh`。
 
 面板镜像不含 curl。以下命令在运行 Docker Engine 的 Linux 宿主机上使用本机 curl，需有读取共享卷和访问套接字的权限。网关只在启动时读取令牌。重建网关会短暂中断转发。以下示例在项目根目录执行，使用默认文件和同机 UDS。先确认面板没有单独保存的令牌覆盖文件设置，清空内联变量 `GATEWAY_CTL_TOKEN` 和 `GATEWAY_CTL_TOKEN_PREV`。若使用内联值，它们分别优先于对应文件。标准栈的 `GATEWAY_CTL_TOKEN_PREV_FILE` 填宿主文件路径，Compose 将其只读映射到网关容器内的 `/run/secrets/gateway-ctl/previous`。单独运行程序时该变量指向进程可读的路径。
 
@@ -312,8 +312,8 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 | 端点 | 方法 | 作用 |
 | :--- | :--- | :--- |
-| `/v1/healthz` | `GET` | 进程存活与状态快照探针。正常及 LKG 环境兜底态返回 `200`；进入逃生舱 DNS 时返回 `503`（`status: "escape_hatch"`、`dns_running: true`），面板可读取完整告警详情 |
-| `/v1/readyz` | `GET` | 容器和升级脚本的就绪探针。检查进程稳定时间、已配置的 Clash API、所需策略路由、内置 `:53` 运行态及非逃生舱状态。未就绪或逃生舱态返回 `503`（在升级脚本默认 30 秒就绪窗口内触发自动回滚，普通启动不自动换镜像）；`none` 模式跳过数据面 |
+| `/v1/healthz` | `GET` | 进程存活与状态快照探针。正常或沿用上次环境配置时返回 `200`；进入逃生舱 DNS 时返回 `503`（`status: "escape_hatch"`、`dns_running: true`），面板可读取告警详情 |
+| `/v1/readyz` | `GET` | 容器和升级脚本的就绪探针。检查进程稳定性、Clash API、策略路由、内置 `:53` 运行态以及是否处于逃生舱；未就绪或进入逃生舱时返回 `503`（升级脚本默认 30 秒内未就绪会自动回滚，普通启动不会自动换镜像），`none` 模式跳过数据面检查 |
 | `/v1/info` | `GET` | `sing-box` 版本、编译标签（`with_quic`/`with_utls` 等）、能力矩阵与当前端口/缓存路径（替代 SSH 探测） |
 | `/v1/validate` | `POST` | 在 `0700` 临时目录执行目标容器真实 `sing-box check`（不触碰线上进程） |
 | `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`）；支持可选 `fallback_spec` 同步下发并随 LKG 备份和恢复，按配置摘要校验 |
@@ -327,17 +327,17 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 ## 4. 自主升级 `sing-box` 内核、安全防呆与一键回滚
 
-> **生产升级铁律**：日常镜像/内核升级与常规重建时，**严禁**对运行中的生产网关（`stack` 的 `gateway`、`aio` 的 `policygate` 或独立备机）裸敲 `docker compose up -d --force-recreate`！Docker 网关升级请通过 `./scripts/upgrade-gateway.sh` 执行（Linux 原生 systemd 通过 `sudo policygate-manage upgrade --full` / `rollback`）。控制面零断流升级仅限对 `panel` 执行携带 `--env-file .env.stack` 的 `--no-deps --force-recreate panel`；第 3 节令牌轮换为专项计划维护场景，操作前须安排维护窗口并在双机 HA 下先手动切走 VIP。
+> **升级提示**：日常升级镜像、内核或常规重建生产网关（`stack` 的 `gateway`、`aio` 的 `policygate` 或独立备机）时，不要直接运行 `docker compose up -d --force-recreate`。Docker 统一走 `./scripts/upgrade-gateway.sh`，Linux 原生 systemd 走 `sudo policygate-manage upgrade --full` 或 `rollback`。只有单独升级控制面 `panel` 时，才使用带 `--env-file .env.stack` 的 `--no-deps --force-recreate panel`；第 3 节的令牌轮换属于专项维护，双机高可用下请先手动切走 VIP。
 
 `policygate-gateway` 与 `policygate-panel` 镜像完全解耦，面板和网关可分别更新：
 
 1. **构建期强制官方 SHA256 校验与双轨兼容**：原生栈默认构建 `sing-box 1.14.9`（根 `Dockerfile`、`docker-compose.stack.yml`、`.env.stack.example` 默认值均为 `1.14.9`），同时在 `gateway/singbox-checksums.txt` 完整保留 `1.12.25` 与 `1.14.9` 官方 SHA256 校验和，支持按 `SINGBOX_VERSION=1.12.25` 构建或双轨回滚。未收录版本需传入 `--build-arg SINGBOX_SHA256=<hex>`（1.14 起使用对应架构的 `-musl.tar.gz` 摘要，不能覆盖仓库固定值），从官方 `SagerNet/sing-box` Release 下载后强制校验，不匹配立即终止构建。
 2. **目标内核优先校验 + 能力协商**：`panel` 在预演与发布时优先以目标 `gateway` 的 `/v1/validate` 为权威结果，并根据 `/v1/info` 上报的 `capabilities` 与编译标签给出版本差异或缺失标签告警。
-3. **三层防呆保底边界（Compose 模式校验 + LKG 环境兜底 + 逃生舱 DNS）**：
-   - **Compose 插值期模式校验**：`docker-compose.{stack,aio,gateway}.yml` 均在插值阶段校验 `GATEWAY_NETWORK_MODE`——**插值后该变量缺失或为空即报错拦截**，仍须始终携带原部署 `--env-file`，避免外部仅设默认模式时丢失其余网络参数；
-   - **LKG 最小环境兜底（`lkg-env.json`）**：活跃数据面健康启动后向持久卷原子写入 8 项零密钥拓扑快照；仅在存在有效快照、模式允许且命中指定必填缺项（模式缺失、`pbr_return` 缺 `GATEWAY_PBR_GW`/`GATEWAY_TRANSIT_IFACE`、`side_router` 缺原已配置的 `GATEWAY_LAN_IFACE`）时介入补齐并在面板标黄显示「环境兜底运行」，**任何显式传入的非空值始终优先**（显式 `none` 不会强行恢复转发）；
-   - **内置 `:53` 逃生舱 DNS**：开启内置 DNS 且 `:53` 正常监听时，若数据面或代理内核启动失败或运行期连续崩溃 3 次，进程常驻不崩溃循环，清理半残规则并让 `:53` 直通降级上游（优先用户配置的降级上游，未配置时回退 `223.5.5.5:53`、`119.29.29.29:53`），在降级上游可达时提供国内降级解析并保持控制面可达；同时 `/v1/readyz` 返回 `503`（在升级脚本默认 30 秒就绪窗口内触发自动回滚，普通启动不自动换镜像；双机 HA 上报 `local_healthy: false`，备机接管受健康、仲裁与超时配置影响，以实际 VIP 归属验收），修复配置或 15 秒后台自愈通过后自动切回 `:1053`。
-4. **统一升级护栏与默认 30 秒就绪自动回滚**：`scripts/upgrade-gateway.sh` 统一支持 `stack`、`aio` 与 `gateway` 三套 Compose 入口，自动推导服务名、默认 `--env-file`、镜像变量与健康检查命令；升级前以 `--network none` + 只读挂载执行新版本 `sing-box check` 预检。**升级模式**在当前节点持有 VIP 且满足宿主机 `jq`/`curl`/面板凭据条件（独立 `gateway` 需另传 `--panel-url` 与 `--panel-token-file`）且对端健康时，自动调用 `POST /api/ha/drain`（对端不健康或面板不可达时拒绝强切）+ 完成后 `POST /api/ha/resume`；切换镜像后若镜像 ID 不符、检测到崩溃循环，或默认 **30 秒就绪窗口**内未通过 Docker 健康检查与即时就绪检查（含非逃生舱），立即自动回滚至旧镜像并再次验收（回滚本身失败时返回 2）。**手动 `--rollback` 模式**直接按快照恢复并退出，不执行自动 HA `drain`/`resume`（双机 HA 活动节点手动回滚前请先手动切走 VIP）。
+3. **三层启动防呆（Compose 校验 + 上次环境快照 + 逃生舱 DNS）**：
+   - **Compose 模式校验**：`docker-compose.{stack,aio,gateway}.yml` 会检查 `GATEWAY_NETWORK_MODE`，变量缺失或为空时直接拒绝启动。平时仍要始终带上原部署的 `--env-file`，避免漏掉其他网络参数。
+   - **上次正常环境快照（`lkg-env.json`）**：数据面健康启动后，会向持久卷写入 8 项不含密钥的拓扑参数。如果下次启动漏传了关键项（模式缺失、`pbr_return` 缺 `GATEWAY_PBR_GW` 或 `GATEWAY_TRANSIT_IFACE`、`side_router` 缺原已配置的 `GATEWAY_LAN_IFACE`），网关会自动补齐并在面板标黄提示「环境兜底运行」。显式传入的非空值始终优先，例如显式设 `none` 不会强行恢复转发。
+   - **内置 `:53` 逃生舱 DNS**：开启内置 DNS 且 `:53` 监听正常时，如果转发规则或代理内核启动失败，或运行中连续崩溃 3 次，进程会保活不反复重启，清理残留规则并把 `:53` 切到直通上游（优先用户配置，未配置时用 `223.5.5.5:53` 和 `119.29.29.29:53`），尽量保持国内域名解析不断线并保留控制面访问。同时 `/v1/readyz` 返回 `503`，升级脚本在默认 30 秒就绪窗口内会自动回滚（普通启动不会自动换镜像），双机高可用节点会上报 `local_healthy: false` 交由健康备机接管。配置修好或后台每 15 秒自愈通过后，自动切回 `:1053`。
+4. **安全升级脚本与 30 秒自动回滚**：`scripts/upgrade-gateway.sh` 同时支持 `stack`、`aio` 和 `gateway`，会自动识别服务名、默认 `--env-file`、镜像变量与健康检查，升级前用 `--network none` 只读执行新镜像的 `sing-box check`。如果当前节点持有双机高可用 VIP，且宿主机装有 `jq`、`curl`、面板凭据可达（独立 `gateway` 需加 `--panel-url` 和 `--panel-token-file`）且备机健康，脚本会先调用 `POST /api/ha/drain` 切走 VIP（备机不健康或面板不通则中止，不会强切），升级通过后再调用 `POST /api/ha/resume`。切换后若镜像 ID 不符、发生崩溃循环，或在默认 30 秒内未通过健康与就绪检查，脚本会自动回滚旧镜像并复检（回滚本身失败返回退出码 2）。注意：手动执行 `--rollback` 只会按快照恢复并退出，不会自动移交 VIP，双机高可用主节点手动回滚前请先在面板切走 VIP。
 
 请沿用部署时的全部 `-f` 文件和顺序。脚本把运行中容器的完整镜像引用、ID、服务名、项目名、环境文件和有序 Compose 文件备份到 `${XDG_STATE_HOME:-$HOME/.local/state}/policygate` 下的私有目录，`.gateway-upgrade.prev` 指向最近一次快照。手动 `--rollback` 须在原部署目录、以创建快照的同一用户执行（自定义指针须带原 `--state-file`）。保留本地 `policygate-rollback` 标签和快照以备恢复。手动回滚会覆盖这些文件后续的修改，也可能恢复旧凭据设置，执行前请检查并另存改动。不要提交或分享快照。
 
@@ -353,15 +353,15 @@ GHCR 用 PolicyGate 发布标签（示例 `2.7.0`，升级时换成目标版本�
   --target-tag 2.7.0 \
   --dry-run
 
-# 2. 执行网关内核安全升级（支持 stack / aio / gateway，默认 30 秒就绪窗口与自动 HA drain/resume；
-#    独立 gateway 备机若启用 HA 另加 --panel-url 与 --panel-token-file）
+# 2. 执行网关安全升级（支持 stack / aio / gateway，默认 30 秒就绪超时与自动 HA 切流；
+#    独立 gateway 备机启用 HA 时追加 --panel-url 与 --panel-token-file）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
   --target-tag 2.7.0
 
-# 3. 手动回滚（须在原部署目录、以创建快照的同一用户执行；自定义指针带 --state-file；
-#    不自动 HA drain，活动节点请先手动切走 VIP）
+# 3. 手动回滚（在原部署目录以同一用户执行，自定义路径加 --state-file；
+#    双机高可用主节点回滚前请先在面板切走 VIP）
 ./scripts/upgrade-gateway.sh --rollback
 ```
 

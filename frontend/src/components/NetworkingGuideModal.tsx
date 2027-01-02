@@ -926,7 +926,7 @@ export function NetworkingGuideModal({
                   >
                     <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--good-ink)" }}>
                       <CheckCircle2 size={13} className="shrink-0" />
-                      <span>主路由 Fail-Open 推荐（单机实测验收 · 保留手动停规则退路）</span>
+                      <span>主路由 Fail-Open 设置参考（异常回退直连）</span>
                     </div>
                     <p className="text-[11.5px] leading-relaxed m-0" style={{ color: "var(--text-primary)" }}>
                       {renderGuideTemplate(failOpen.summary, net)}

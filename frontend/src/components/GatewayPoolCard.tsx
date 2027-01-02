@@ -878,7 +878,7 @@ export function GatewayPoolCard({
                         {!gw.status.reachable
                           ? "控制口未连"
                           : safetyBadge?.mode === "escape_hatch"
-                          ? "逃生舱 DNS 保底中"
+                          ? "逃生舱 DNS 降级中"
                           : gw.status.singbox_running
                           ? safetyBadge?.mode === "lkg_env_fallback"
                             ? "内核运行 · 环境兜底"

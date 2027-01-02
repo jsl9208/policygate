@@ -499,66 +499,66 @@ export interface RouterFailOpenGuideSpec {
 
 export const RESCUE_30S_CARD: Rescue30sCardSpec = {
   title: "断网 30 秒急救卡",
-  badge: "先止血再排查",
-  subtitle: "先让局域网恢复正常上网，再从容查看日志和修配置。",
-  step1Title: "第 1 步 · 先在主路由恢复直连与可用 DNS",
+  badge: "先恢复上网",
+  subtitle: "先让局域网恢复正常上网，再从容看日志和修配置。",
+  step1Title: "第 1 步 · 先在主路由恢复直连与 DNS",
   step1Detail:
-    "手机连上 Wi-Fi 打开主路由管理页（http://{{LAN_GW}}）→ 先关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由 {{LAN_GW}}）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或续租，确认能正常打开网站。",
-  step2Title: "第 2 步 · 按需在宿主机一行回滚上一版本",
+    "手机连 Wi-Fi 打开主路由管理页（http://{{LAN_GW}}），先关闭 PolicyGate 策略路由（旁路由把 DHCP 网关改回 {{LAN_GW}}）。如果终端 DNS 不可用，把 DNS 改回自动或主路由地址，重连 Wi-Fi 即可恢复上网。",
+  step2Title: "第 2 步 · 按需在宿主机回滚上一版本",
   step2Detail:
-    "SSH 登录宿主机，按部署方式粘贴对应命令（Docker 需在原部署目录、以创建快照的同一用户执行，自定义指针需带原 --state-file，会恢复旧镜像/Compose/环境文件并可能覆盖后续改动；systemd 需存在匹配部署模式的备份，且保留独立内核；双机 HA 活动节点手动回滚前请先手动切走 VIP）：",
+    "SSH 登录宿主机，在原部署目录粘贴对应命令即可回滚上一版本（双机高可用主节点回滚前，请先在面板切走 VIP；Docker 回滚会还原旧环境文件，注意留存近期改动）：",
   commands: [
     {
       id: "docker",
-      label: "Docker 一键回滚（原部署目录 · 同快照用户）",
+      label: "Docker 回滚（在原部署目录执行）",
       code: "./scripts/upgrade-gateway.sh --rollback",
     },
     {
       id: "systemd",
-      label: "Linux systemd 一键回滚（保留独立内核）",
+      label: "Linux systemd 回滚",
       code: "sudo policygate-manage rollback",
     },
   ],
   escapeHatchTip:
-    "边界说明：仅当内置 :53 正常监听且降级上游可达时，逃生舱才提供国内降级解析；若容器已停、内置 DNS 未启用或上游不可达，仍需按第 1 步恢复可用 DNS 并续租。",
+    "提示：如果容器已停止、未开启内置 DNS 或直通上游不可达，逃生舱无法兜底解析，仍需按第 1 步恢复主路由 DNS。",
 };
 
 export const ROUTER_FAIL_OPEN_GUIDE: RouterFailOpenGuideSpec = {
-  title: "主路由 Fail-Open 推荐设置（按故障类型区分回退能力）",
+  title: "主路由 Fail-Open 设置参考（异常回退直连）",
   summary:
-    "应区分三类故障：① 策略接口/路由失效、② 对端中转主机不通、③ 中转口仍通但仅代理进程失败。请在单台测试终端（{{CANARY_IP}}）实测断路验收，并始终保留主路由手动停用规则作最终退路。",
+    "建议上线前在单台测试终端（{{CANARY_IP}}）停掉网关实测回退效果；不同路由器的探测能力有差异，手动停用策略路由始终是最稳的退路。",
   boundary:
-    "边界说明：主路由 Fail-Open 仅作用于 IP 转发层且取决于路由器的健康判定能力；DNS 层仅在内置 :53 正常监听且降级上游可达时提供降级解析（双机 HA 接管受备机健康、主路由仲裁与超时配置影响，以实际 VIP 归属验收）。只要终端唯一 DNS 不可用，仍需将主路由或终端 DNS 改回自动并重连 Wi-Fi/续租。",
+    "注意：主路由 Fail-Open 只管 IP 转发；如果网关彻底停机且终端只配了这一个 DNS，仍需把主路由或终端 DNS 改回自动并重连 Wi-Fi。",
   platforms: [
     {
       id: "unifi",
       name: "UniFi",
       summary:
-        "在 Policy-Based Routes 条目按当前版本关闭 Kill Switch 并保持开启 Fallback：所选出接口 down 时会回退默认或下一优先级 WAN；但普通 VLAN 上仅下一跳主机不通未必触发接口 down，请用单台测试终端实测断路判定，无法自动切回时在后台手动禁用该 PBR 条目。",
+        "在 Policy-Based Routes 条目中关闭 Kill Switch 并保持开启 Fallback，出接口断开时会自动回退到默认或下一优先级 WAN。不过普通 VLAN 仅下一跳主机不通未必会触发接口断开，建议先用单台测试终端实测，无法自动切回时直接在后台禁用该 PBR 条目。",
     },
     {
       id: "opnsense",
       name: "OPNsense / pfSense",
       summary:
-        "为 PolicyGate_GW 设 Monitor IP={{TRANSIT_PG}}（双机 HA 填中转口浮动 VIP），不勾选 Disable Gateway Action，建网关组 PolicyGate_FailOpen（Tier 1 PolicyGate_GW / Tier 2 WAN）并让 LAN 策略规则的 Gateway 直接选该网关组（仅开 Allow default gateway switching 不能替代规则显式选组）；仅代理进程异常但中转口仍回 ping 时需手动停规则。",
+        "给 PolicyGate_GW 设置 Monitor IP={{TRANSIT_PG}}（双机高可用填中转口浮动 VIP）且不勾选 Disable Gateway Action；新建网关组 PolicyGate_FailOpen（Tier 1 选 PolicyGate_GW，Tier 2 选 WAN），再把 LAN 策略规则的 Gateway 直接指向这个网关组（仅开默认网关切换无法替代规则选组）。如果中转口还能通 ping 但代理进程已挂，仍需手动停用规则。",
     },
     {
       id: "routeros",
       name: "MikroTik RouterOS v7",
       summary:
-        "在 to-policygate 默认路由加 check-gateway=ping（或 arp）且不加 blackhole；路由失效且 main 可用时按默认 mangle 顺序自动回退 main 直连。注意 ping 只测中转 IP（{{TRANSIT_PG}}）可达性，无法感知中转口仍通但代理进程失败的情况，此时需手动停用 mangle 规则。",
+        "在 to-policygate 默认路由上加 check-gateway=ping（或 arp）且不加 blackhole，路由失效且 main 表可用时会自动回退直连。不过 ping 只检查中转 IP（{{TRANSIT_PG}}）是否可达，中转口仍通但代理进程异常时无法自动切换，需手动停用 mangle 规则。",
     },
     {
       id: "ikuai",
       name: "爱快 iKuai",
       summary:
-        "区分外网线路分流与静态下一跳分流：外网线路模式下避免勾选「线路绑定」（防锁定故障线路）；静态下一跳模式因固件版本差异未必提供线路探测或自动切换，请按当前固件在单机断路实测，无法自动回退时在「流控分流 -> 分流设置」手动停用规则。",
+        "外网线路分流不要勾选「线路绑定」，避免异常时被锁定在故障线路。静态下一跳分流因固件版本不同，未必带探测或自动切换，建议先在单台测试终端实测；无法自动回退时，在「流控分流 -> 分流设置」手动停用规则即可。",
     },
     {
       id: "openwrt",
       name: "OpenWrt",
       summary:
-        "pbr 插件的 strict_enforcement 默认值为 1，务必核实并显式设为 0（处理策略接口 down 回退，但无法保证中转接口仍 UP 时自动发现下一跳不通）；若使用手写 table 90 静态默认路由，仅对端不通不会自行撤销，需配合探测脚本撤路由或手动停用 ip rule / pbr。",
+        "pbr 插件的 strict_enforcement 默认值为 1，记得显式改为 0，这样策略接口断开时才会回退直连（但接口仍 UP、仅下一跳不通时未必触发）。如果用手写的 table 90 静态默认路由，对端不通不会自动撤回，需配合探测脚本或手动停用 ip rule / pbr。",
     },
   ],
 };
@@ -1075,7 +1075,7 @@ export const OFFLINE_TRIAGE_CARDS: TriageCardSpec[] = [
       "PBR 模式下主路由把流量转给已停机的 {{TRANSIT_PG}}，或 DHCP Option 6 唯一指向已停机的 {{GW_IP}}",
     ],
     recovery:
-      "先止血再查因：PBR 模式先在主路由禁用 PolicyGate PBR 规则；若全屋 DHCP DNS 唯一指向已停机的 {{GW_IP}}，同步把主路由 DHCP DNS 改回 {{LAN_GW}}/自动 并让终端续租，执行 dig +short www.baidu.com 确认恢复（旁路由模式同步改回默认网关 {{LAN_GW}}）。随后在宿主机执行 docker compose -f docker-compose.stack.yml --env-file .env.stack logs --tail=80 gateway 定位根因。",
+      "先恢复上网：PBR 模式先在主路由禁用 PolicyGate PBR 规则；如果全屋 DHCP DNS 只指向了已停机的 {{GW_IP}}，把主路由 DHCP DNS 改回 {{LAN_GW}} 或自动并重连 Wi-Fi，用 dig +short www.baidu.com 确认恢复（旁路由模式一并改回默认网关 {{LAN_GW}}）。恢复上网后，在宿主机执行 docker compose -f docker-compose.stack.yml --env-file .env.stack logs --tail=80 gateway 查看日志定位原因。",
   },
   {
     id: "cn-ok-overseas-fail",

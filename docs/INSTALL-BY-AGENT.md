@@ -41,9 +41,12 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 3. **绝不修改受 Git 追踪的 Compose 文件**：**禁止**修改 `docker-compose.yml`、`docker-compose.aio.yml`、`docker-compose.stack.yml` 或 `docker-compose.gateway.yml`。如需自定义端口映射、额外网络或挂载卷，**必须**通过未追踪的 `.env` / `.env.aio` / `.env.stack` / `.env.gateway` 或 `docker-compose.override.yml` 实现，保持仓库工作区干净。
 4. **网络/路由变更前必须先展示方案并获确认**：在对宿主机 `sysctl`、路由器 PBR/Exclude NAT、`extras/pbr-return` 或任何防火墙规则执行写入前，**必须**先展示完整配置内容以及**精确回滚命令**，取得用户明确同意后方可执行。
 5. **绝不猜测网络参数与凭据**：**禁止**凭空猜测局域网 IP、端口、VLAN 接口名（如 `eth0.90` / `br0-lan.90`）、SSH 用户名或服务重启命令——必须先通过 Phase 0 询问用户，或通过 Phase 1 只读探测核实。
-6. **严禁对生产网关裸敲 `docker compose up -d --force-recreate`**：**禁止**绕过预检、快照、升级脚本默认 30 秒就绪检查与自动回滚，直接对运行中的生产网关（`stack` 的 `gateway`、`aio` 的 `policygate` 或独立备机）执行裸重建；Docker 网关升级或重建请按原部署环境与覆盖文件走 `./scripts/upgrade-gateway.sh`（支持 `stack` / `aio` / `gateway`，升级模式支持默认 30 秒就绪探活、崩溃快退自动回滚，并在满足 `jq`/`curl`/面板凭据条件时自动执行 HA `drain`/`resume`，独立 `gateway` 需另传 `--panel-url` 与 `--panel-token-file`；手动 `--rollback` 需在原部署目录、以创建快照的同一用户执行，且不自动执行 HA `drain`），Linux 原生 systemd 一律走 `sudo policygate-manage upgrade --full` / `rollback`。仅控制面零断流升级允许对 `panel` 执行带 `--env-file .env.stack` 的 `--no-deps --force-recreate panel`。
+6. **严禁对生产网关裸敲 `docker compose up -d --force-recreate`**：不要绕过预检、快照和自动回滚直接重建运行中的生产网关（`stack` 的 `gateway`、`aio` 的 `policygate` 或独立备机）。
+   - Docker 网关升级统一走 `./scripts/upgrade-gateway.sh`（支持 `stack` / `aio` / `gateway`，带上原部署的 `--compose-file`、`--env-file` 及覆盖文件），内置默认 30 秒就绪探活与失败自动回滚；宿主机具备 `jq`、`curl` 且面板凭据可达时会自动执行 HA `drain`/`resume`（独立 `gateway` 需追加 `--panel-url` 和 `--panel-token-file`）。手动 `--rollback` 须在原部署目录以同一用户执行，不会自动移交 VIP。
+   - Linux 原生 systemd 统一走 `sudo policygate-manage upgrade --full` 或 `rollback`。
+   - 只有单独升级控制面 `panel` 时，才允许执行带 `--env-file .env.stack` 的 `--no-deps --force-recreate panel`。
 
-> **内置防呆与保底机制边界（Compose 模式校验 + LKG 环境兜底 + 逃生舱 DNS）**：三套网关 Compose（`stack`/`aio`/`gateway`）均在插值阶段校验 `GATEWAY_NETWORK_MODE`——**插值后该变量缺失或为空即报错拦截**，仍须始终携带原部署 `--env-file` 以免仅设外部模式时丢失其他拓扑参数；`lkg-env.json`（零密钥 8 项拓扑快照）仅在存在有效快照、模式允许且命中指定必填缺项（模式缺失、`pbr_return` 缺 `GATEWAY_PBR_GW`/`GATEWAY_TRANSIT_IFACE`、`side_router` 缺原已配置的 `GATEWAY_LAN_IFACE`）时补齐缺项并在面板标黄提示「环境兜底运行」，**任何显式传入的非空值始终优先**（显式 `none` 不会强行恢复转发）；若数据面路由或代理内核启动失败或连续崩溃 3 次，且内置 `:53` 正常监听、降级上游可达时，逃生舱可提供国内降级解析并保持控制面可达，同时 `/v1/readyz` 返回 `503`（升级脚本默认 30 秒就绪窗口内检测到 `503` 会自动回滚旧镜像，普通启动进入逃生舱不会自动更换镜像；双机 HA 接管取决于备机健康、主路由仲裁与超时配置，以实际 VIP 归属验收）。
+> **内置启动防呆说明**：三套网关 Compose（`stack` / `aio` / `gateway`）都会校验 `GATEWAY_NETWORK_MODE`，缺失或为空时直接拒绝启动，平时仍须带上原 `--env-file` 以免漏掉其他网络参数。网关健康启动后会将 8 项不含密钥的拓扑参数写入 `lkg-env.json`；下次启动若漏传必填项（模式缺失、`pbr_return` 缺 `GATEWAY_PBR_GW` 或 `GATEWAY_TRANSIT_IFACE`、`side_router` 缺原已配置的 `GATEWAY_LAN_IFACE`），会自动沿用上次配置并在面板标黄提示，显式传入的非空值始终优先（如显式 `none` 不会强行恢复转发）。当转发规则或代理内核启动失败或连续崩溃 3 次时，若内置 `:53` 监听正常且直通上游可达，逃生舱会维持国内域名直通解析与控制面访问，同时 `/v1/readyz` 返回 `503`（升级脚本默认 30 秒内检测到会自动回滚，普通启动不会自动换镜像；双机高可用由备机按健康与仲裁状态接管 VIP）。
 
 ---
 
@@ -346,11 +349,11 @@ Agent 输出简洁验收报告：
 3. **5 项全链路体检明细表**：逐项列出 `status`、`latency_ms` 与 `summary`；
 4. **遗留 `warn`/`error` 与建议动作**（若有）；
 5. **应急回滚速查**：
-   - 策略版本回滚：Web 控制台 **「预演与发布 → 历史版本」** 一键回滚（原生网关运行期故障自动回退 LKG）；
-   - Docker 网关一键回滚（支持 `stack` / `aio` / `gateway`）：在原部署目录、以创建快照的同一用户执行 `./scripts/upgrade-gateway.sh --rollback`（自定义指针须带原 `--state-file`；会恢复旧镜像、Compose 与环境文件并可能覆盖后续改动，执行前注意备份；手动 `--rollback` 不自动执行 HA `drain`，双机 HA 活动节点请先手动切走 VIP）；
-   - Linux 原生 systemd 一键回滚：`sudo policygate-manage rollback`（需存在匹配部署模式的既有备份，独立管理的 `sing-box` 内核会被保留）；
+   - 策略版本回滚：在 Web 控制台 **「预演与发布 → 历史版本」** 一键回滚（原生网关运行期启动失败会自动回退 LKG）；
+   - Docker 网关回滚（`stack` / `aio` / `gateway`）：在原部署目录以同一用户执行 `./scripts/upgrade-gateway.sh --rollback`（自定义快照路径时加 `--state-file`）。回滚会还原旧镜像、Compose 与环境文件，注意先留存近期改动；手动回滚不会自动切走 VIP，双机高可用主节点请先在面板切走 VIP；
+   - Linux 原生 systemd 回滚：执行 `sudo policygate-manage rollback`（回退最近一次同模式备份，独立管理的 `sing-box` 内核保持不变）；
    - OpenWrt 回程停用（兼容模式）：`/etc/init.d/pbr-return stop`；
-   - 断网 30 秒急救与恢复直连：先在主路由关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或续租，确认能正常打开网站后再在宿主机排查或执行上述回滚命令。
+   - 断网 30 秒急救：先在主路由关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由）；如果终端 DNS 不可用，把 DNS 改回自动或主路由地址并重连 Wi-Fi，恢复上网后再登录宿主机排查或回滚。
 
 ---
 

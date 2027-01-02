@@ -295,8 +295,8 @@ export function formatTopbarSafetyIndicator(
       compactLabel: "逃生舱",
       tone: "critical",
       title: reason
-        ? `已进入逃生舱模式（${upstreams} 直通保底）：${reason}。点击直接打开 30 秒急救卡`
-        : `已进入逃生舱模式（${upstreams} 直通保底），点击直接打开 30 秒急救卡`,
+        ? `已进入逃生舱（${upstreams} 直通上游）：${reason}。点击查看 30 秒急救卡`
+        : `已进入逃生舱（${upstreams} 直通上游），点击查看 30 秒急救卡`,
     };
   }
 
@@ -309,8 +309,8 @@ export function formatTopbarSafetyIndicator(
     tone: "warning",
     title:
       missing.length > 0
-        ? `启动缺少 ${missing.join("、")}，正以历史环境快照兜底运行。点击直接打开 30 秒急救卡`
-        : "网关正以历史环境快照兜底运行，点击直接打开 30 秒急救卡",
+        ? `启动缺少 ${missing.join("、")}，正沿用上次环境配置运行。点击查看 30 秒急救卡`
+        : "网关正沿用上次环境配置运行，点击查看 30 秒急救卡",
   };
 }
 
@@ -419,9 +419,9 @@ export function buildOverviewSafetyBanner(
     return {
       mode: "escape_hatch",
       tone: "critical",
-      title: "已进入逃生舱模式：内置 DNS 正在降级直通",
+      title: "已进入逃生舱：内置 DNS 降级直通中",
       kindLabel: formatEscapeHatchKindLabel(normalized.escape_hatch_kind),
-      reason: normalized.escape_hatch_reason || "网关数据面或代理内核未能正常启动",
+      reason: normalized.escape_hatch_reason || "代理内核或转发规则启动失败",
       upstreams,
       upstreamsText: formatEscapeHatchUpstreams(upstreams),
       since: normalized.escape_hatch_since,
@@ -434,7 +434,7 @@ export function buildOverviewSafetyBanner(
   return {
     mode: "lkg_env_fallback",
     tone: "warning",
-    title: "网关正以历史环境快照兜底运行",
+    title: "网关正沿用上次环境配置运行",
     upstreams: [],
     upstreamsText: "",
     missingFields,
@@ -458,9 +458,9 @@ export function resolveNativeCardSafety(opts: {
     return {
       mode: "escape_hatch",
       badgeLabel: "逃生舱 DNS",
-      headline: `原生网关已进入逃生舱模式${versionSuffix}`,
+      headline: `原生网关已进入逃生舱${versionSuffix}`,
       kindLabel: formatEscapeHatchKindLabel(normalized.escape_hatch_kind),
-      reason: normalized.escape_hatch_reason || "数据面或代理内核异常，内置 :53 DNS 正在直通保底",
+      reason: normalized.escape_hatch_reason || "代理内核或转发规则启动失败，内置 :53 正在降级直通",
       upstreams: listEscapeHatchUpstreams(normalized.escape_hatch_upstreams),
       missingFields: formatMissingEnvFields(normalized.lkg_env_missing_fields),
       savedAt: normalized.lkg_env_saved_at,
@@ -472,7 +472,9 @@ export function resolveNativeCardSafety(opts: {
     return {
       mode: "lkg_env_fallback",
       badgeLabel: "环境兜底",
-      headline: `内置原生 sing-box 网关兜底运行中${versionSuffix}`,
+      headline: opts.singboxVersion
+        ? `原生 sing-box ${opts.singboxVersion} 网关运行中（沿用上次环境配置）`
+        : "原生 sing-box 网关运行中（沿用上次环境配置）",
       upstreams: [],
       missingFields: formatMissingEnvFields(normalized.lkg_env_missing_fields),
       savedAt: normalized.lkg_env_saved_at,
@@ -505,8 +507,8 @@ export function formatPoolEntrySafetyBadge(
       bg: "var(--critical-soft)",
       fg: "var(--critical-ink)",
       title: normalized.escape_hatch_reason
-        ? `逃生舱保底中：${normalized.escape_hatch_reason}`
-        : "数据面或内核异常，内置 :53 DNS 正在直通保底",
+        ? `逃生舱 DNS 降级中：${normalized.escape_hatch_reason}`
+        : "代理内核或转发规则异常，内置 :53 正在降级直通",
     };
   }
 
@@ -518,8 +520,8 @@ export function formatPoolEntrySafetyBadge(
     fg: "var(--warning-ink)",
     title:
       missing.length > 0
-        ? `缺少环境变量：${missing.join("、")}，已临时沿用历史快照`
-        : "已临时沿用历史环境快照运行",
+        ? `缺少环境变量：${missing.join("、")}，正沿用上次环境配置`
+        : "正沿用上次环境配置运行",
   };
 }
 
@@ -566,9 +568,9 @@ export function evaluateGatewayTestFeedback(res: GatewayTestResponse): GatewayTe
   const latencyText = `${res.latency_ms} ms`;
 
   if (safetyMode === "escape_hatch") {
-    const reason = safety?.escape_hatch_reason || "数据面或代理内核未就绪";
-    const clashPart = clashOk === false ? " · Clash API 不可达" : "";
-    const msg = `控制口可达，但处于逃生舱 DNS 模式（数据面不可用${clashPart}）· ${reason}`;
+    const reason = safety?.escape_hatch_reason || "代理内核或转发规则未就绪";
+    const clashPart = clashOk === false ? "，Clash API 不可达" : "";
+    const msg = `控制口可达，但网关处于逃生舱模式（代理转发暂不可用${clashPart}）· ${reason}`;
     return {
       tone: "critical",
       controlOk: true,
@@ -584,8 +586,8 @@ export function evaluateGatewayTestFeedback(res: GatewayTestResponse): GatewayTe
   if (clashOk === false) {
     const msg =
       safetyMode === "lkg_env_fallback"
-        ? `控制口可达（环境兜底运行），但 Clash API 暂不可达（请核对监控地址或密钥）`
-        : "控制口可达，但 Clash API 暂不可达（请核对监控地址或密钥）";
+        ? "控制口可达（沿用上次环境配置），但 Clash API 暂不可达，请核对监控地址或密钥"
+        : "控制口可达，但 Clash API 暂不可达，请核对监控地址或密钥";
     return {
       tone: "critical",
       controlOk: true,
@@ -618,7 +620,7 @@ export function evaluateGatewayTestFeedback(res: GatewayTestResponse): GatewayTe
   if (safetyMode === "lkg_env_fallback") {
     const missingText = missing.length > 0 ? ` · 缺少 ${missing.join("、")}` : "";
     const prefix = clashOk === true ? "控制口与监控通道正常" : "控制口可达";
-    const msg = `${prefix}（环境兜底运行${missingText}）· 往返延迟 ${latencyText}`;
+    const msg = `${prefix}（沿用上次环境配置${missingText}）· 往返延迟 ${latencyText}`;
     return {
       tone: "warning",
       controlOk: true,
@@ -675,7 +677,7 @@ export function formatNativeProbeFlash(opts: {
   if (mode === "escape_hatch") {
     return {
       kind: "warn",
-      message: "控制口可达，但网关处于逃生舱 DNS 模式（数据面暂不可用），请查看下方状态详情",
+      message: "控制口可达，但网关处于逃生舱模式（代理转发暂不可用），请查看下方状态详情",
     };
   }
   if (opts.health?.ok === false) {
@@ -687,13 +689,13 @@ export function formatNativeProbeFlash(opts: {
   if (opts.clashApiOk === false) {
     return {
       kind: "warn",
-      message: "控制口可达，但 Clash API 暂不可达（请核对监控地址或密钥）",
+      message: "控制口可达，但 Clash API 暂不可达，请核对监控地址或密钥",
     };
   }
   if (mode === "lkg_env_fallback") {
     return {
       kind: "warn",
-      message: "控制口可达，当前正以历史环境快照兜底运行，建议补齐原部署环境文件",
+      message: "控制口可达，当前沿用上次环境配置运行，建议补齐部署环境文件",
     };
   }
   return {

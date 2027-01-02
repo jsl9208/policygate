@@ -80,7 +80,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    - **Interface**：`TRANSIT_PG`；
    - **IP address**：`10.0.0.2`；
    - **Name**：`PolicyGate_GW`；
-   - **网关监控与 Fail-Open 网关组设置**：OPNsense 默认使用 `dpinger` 对网关发起 ICMP 监控。推荐将 `Monitor IP` 设为 `10.0.0.2`（直接探测 PolicyGate 中转口 ICMP，双机 HA 填中转口浮动 VIP `10.0.0.250`），**不要**把监控 IP 设为公网 DNS（否则探针会被静态路由固定到中转口并在代理节点抖动时误判整条网关宕机）。启用 Fail-Open 时：**保持开启网关监控且不勾选 `Disable Gateway Action`**，随后进入 `System → Gateways → Group`（pfSense：`System → Routing → Gateway Groups`）新建网关组 **`PolicyGate_FailOpen`**（`Tier 1 = PolicyGate_GW`、`Tier 2 = WAN`、`Trigger Level = Member Down`），并在下方第 4 步让 LAN 策略路由规则的 `Gateway` **直接选择该网关组**（`Allow default gateway switching` 仅影响系统默认网关，不能替代策略规则显式选组）。仅在明确希望人工干预切换时才勾选 `Disable Gateway Action`。注意：`dpinger` 探测中转口 ICMP，若中转口仍通但仅代理进程失败仍需手动停规则；DNS 层仅在内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 以实际 VIP 归属验收），终端唯一 DNS 不可用时仍需恢复默认 DNS 并续租；上线前请在单台测试终端实测断路回退。
+   - **网关监控与 Fail-Open 网关组**：OPNsense 默认用 `dpinger` 对网关做 ICMP 监控。建议将 `Monitor IP` 设为 `10.0.0.2`（双机高可用填中转口浮动 VIP `10.0.0.250`），不要填公网 DNS，以免代理抖动时误判整条网关宕机。如需异常自动回退直连，保持开启网关监控且不勾选 `Disable Gateway Action`，再到 `System → Gateways → Group`（pfSense：`System → Routing → Gateway Groups`）新建网关组 **`PolicyGate_FailOpen`**（`Tier 1 = PolicyGate_GW`、`Tier 2 = WAN`、`Trigger Level = Member Down`），并在下方第 4 步让 LAN 策略规则的 `Gateway` 直接选用该网关组（仅开 `Allow default gateway switching` 不能替代规则显式选组）。仅希望人工切换时再勾选 `Disable Gateway Action`。上线前建议用单台测试终端断路实测；如果中转口仍能通 ping 但代理进程已挂，仍需手动停用规则。注意：Fail-Open 只管 IP 转发，网关彻底停机且终端只配了这一个 DNS 时，仍需恢复默认 DNS 并重连 Wi-Fi。
 3. **配置地址别名（避免破坏内网隔离并排除 PolicyGate 自身）**：
    - 路径：`Firewall → Aliases → Add`；
    - 新建 **`LOCAL_NETS`**（类型 `Network(s)`）：填入 `192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`（及你自定义的本地网段）；

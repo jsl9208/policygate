@@ -41,7 +41,7 @@ function formatHealthStatus(status?: string | null): string {
     case "healthy":
       return "运行就绪";
     case "escape_hatch":
-      return "逃生舱 DNS 保底";
+      return "逃生舱 DNS 降级中";
     case "degraded":
       return "降级运行";
     case "starting":
@@ -156,7 +156,7 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
         >
           <div className="font-medium" style={{ color: "var(--critical-ink)" }}>
             故障环节：{safety.kindLabel}
-            {safety.dnsRunning === true ? " · 内置 :53 正在直通保底" : ""}
+            {safety.dnsRunning === true ? " · 内置 :53 降级直通中" : ""}
           </div>
           {safety.reason && <div className="mono break-words text-[11px]">{safety.reason}</div>}
           <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -180,7 +180,7 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
           }}
         >
           <div className="font-medium" style={{ color: "var(--warning-ink)" }}>
-            启动时缺少环境变量，已临时沿用上次正常记录
+            启动时缺少部分环境变量，已临时沿用上次正常配置
           </div>
           {safety.missingFields.length > 0 && (
             <div className="flex flex-wrap items-center gap-1 text-[11px]">
@@ -197,12 +197,10 @@ export function NativeGatewayStatusCard({ snapshot }: { snapshot: NativeProbeSna
             </div>
           )}
           <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            请先补齐原环境文件（Docker 如 <code className="mono">.env.stack</code> /{" "}
+            请补齐部署环境文件（Docker 如 <code className="mono">.env.stack</code> /{" "}
             <code className="mono">.env.aio</code> / <code className="mono">.env.gateway</code>
             ，systemd 为 <code className="mono">/etc/policygate/policygate.env</code>
-            ）：Docker 带 <code className="mono">--compose-file</code>、<code className="mono">--env-file</code>{" "}
-            及 <code className="mono">--target-tag</code> / <code className="mono">--image</code>{" "}
-            运行升级脚本重建；systemd 补齐后重启服务。
+            ）后重建网关或重启服务。
           </div>
         </div>
       )}

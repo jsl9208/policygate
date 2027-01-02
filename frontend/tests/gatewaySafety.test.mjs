@@ -91,7 +91,7 @@ test("escape_hatch strictly takes priority over lkg_env_fallback across topbar, 
   assert.equal(pill.label, "逃生舱 DNS");
   assert.equal(pill.compactLabel, "逃生舱");
   assert.ok(pill.title.includes("223.5.5.5:53 · 119.29.29.29:53"));
-  assert.ok(pill.title.includes("直接打开 30 秒急救卡"));
+  assert.ok(pill.title.includes("查看 30 秒急救卡"));
 
   const banner = buildOverviewSafetyBanner(combined);
   assert.ok(banner);
@@ -495,7 +495,8 @@ test("evaluateGatewayTestFeedback and formatNativeProbeFlash distinguish control
   assert.equal(escapeTest.monitorOk, false);
   assert.equal(escapeTest.monitorFailed, true);
   assert.equal(escapeTest.flashKind, "warn");
-  assert.ok(escapeTest.summary.includes("逃生舱 DNS"));
+  assert.ok(escapeTest.summary.includes("逃生舱模式"));
+  assert.ok(escapeTest.summary.includes("代理转发暂不可用"));
   assert.ok(escapeTest.summary.includes("Clash API 不可达"));
   assert.equal(escapeTest.summary, escapeTest.collapsedSummary);
 
@@ -558,7 +559,7 @@ test("evaluateGatewayTestFeedback and formatNativeProbeFlash distinguish control
     singboxVersion: "1.14.9",
   });
   assert.equal(wizardEscape.kind, "warn");
-  assert.ok(wizardEscape.message.includes("数据面暂不可用"));
+  assert.ok(wizardEscape.message.includes("代理转发暂不可用"));
 
   const wizardClashFail = formatNativeProbeFlash({
     gatewaySafety: { lkg_env_fallback: false, escape_hatch: false },
@@ -625,7 +626,7 @@ test("30s offline rescue card and 5-platform Fail-Open guide data satisfy accura
   });
   const renderedStep1 = renderGuideTemplate(RESCUE_30S_CARD.step1Detail, net);
   assert.ok(renderedStep1.includes("http://192.168.10.254"));
-  assert.ok(renderedStep1.includes("续租"));
+  assert.ok(renderedStep1.includes("重连 Wi-Fi"));
   assert.ok(!renderedStep1.includes("整机断电"));
   assert.ok(!RESCUE_30S_CARD.escapeHatchTip.includes("锁死"));
   assert.ok(RESCUE_30S_CARD.step2Detail.includes("原部署目录"));
