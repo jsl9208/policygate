@@ -23,7 +23,7 @@ func TestDetourPublishBySource(t *testing.T) {
 	}
 	node := func(tag, via string) api.M {
 		return api.M{"tag": tag, "type": "trojan", "server": "192.0.2.1", "server_port": 443,
-			"password": "fixture", "detour": via, "bind_interface": "fixture0"}
+			"password": "fixture", "detour": via, "domain_strategy": "ipv4_only", "bind_interface": "fixture0"}
 	}
 	write("subscriptions.json", []api.M{{"id": "feed", "enabled": true}})
 	write(nodeparser.Cache("feed"), []api.M{
@@ -34,8 +34,11 @@ func TestDetourPublishBySource(t *testing.T) {
 	if !j.result.OK || !strings.Contains(strings.Join(j.result.Warnings, " "), "外部订阅中有 5 个节点") {
 		t.Fatalf("unexpected subscription diagnostics: %v %v", j.result.Errors, j.result.Warnings)
 	}
-	if _, ok := j.nodes[0]["detour"]; ok || j.nodes[0]["bind_interface"] != "fixture0" {
-		t.Fatal("cached DIRECT should retain direct dial settings")
+	if _, ok := j.nodes[0]["detour"]; ok || j.nodes[0]["domain_strategy"] != "ipv4_only" {
+		t.Fatal("cached DIRECT should retain safe direct dial settings")
+	}
+	if _, ok := j.nodes[0]["bind_interface"]; ok {
+		t.Fatal("cached subscription outbound must strip dangerous bind_interface")
 	}
 	if err := s.render(j); err != nil {
 		t.Fatal(err)
@@ -98,7 +101,7 @@ func TestNodeDetourClientValidation(t *testing.T) {
 	for _, version := range []string{"1.12.25", "1.13.6", "1.14.9"} {
 		raw := compile("singbox", version)
 		doc := singbox(raw, nil)
-		if doc == nil || strings.Count(raw, `"detour":`) != 8 || !strings.Contains(raw, `"bind_interface": "fixture0"`) || !strings.Contains(raw, `"domain_resolver": "local"`) {
+		if doc == nil || strings.Count(raw, `"detour":`) != 8 || strings.Contains(raw, `"bind_interface"`) || !strings.Contains(raw, `"domain_resolver": "local"`) {
 			t.Fatalf("%s: invalid sing-box chain: %s", version, raw)
 		}
 		for _, item := range api.Arr(doc["outbounds"]) {

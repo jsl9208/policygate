@@ -202,10 +202,24 @@ func ParseShadowTLSPluginOpts(raw string) ShadowTLSSpec {
 	return spec
 }
 
+// ShadowTLSSpecHasControlChar reports whether any decoded string field inside
+// a ShadowTLSSpec contains control characters or line separators.
+func ShadowTLSSpecHasControlChar(s ShadowTLSSpec) bool {
+	if hasControlChar(s.Host) || hasControlChar(s.Password) || hasControlChar(s.ClientFingerprint) {
+		return true
+	}
+	for _, a := range s.ALPN {
+		if hasControlChar(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // SingboxShadowTLSCompatible reports whether a Shadowsocks shadow-tls spec can
 // be expanded into a valid sing-box shadowtls + shadowsocks outbound pair.
 func SingboxShadowTLSCompatible(s ShadowTLSSpec) bool {
-	if s.Invalid || s.Version < 1 || s.Version > 3 || strings.TrimSpace(s.Host) == "" {
+	if s.Invalid || ShadowTLSSpecHasControlChar(s) || s.Version < 1 || s.Version > 3 || strings.TrimSpace(s.Host) == "" {
 		return false
 	}
 	if s.Version >= 2 && strings.TrimSpace(s.Password) == "" {
@@ -223,7 +237,7 @@ func ClashShadowTLSCompatible(s ShadowTLSSpec) bool {
 // SurgeShadowTLSCompatible validates Surge Shadowsocks + Shadow TLS parameters
 // (v2/v3, password required, SS2022 cipher allowlist, and anti-injection checks).
 func SurgeShadowTLSCompatible(s ShadowTLSSpec, tag, server string, port any, method, ssPassword string) bool {
-	if s.Invalid || strings.TrimSpace(server) == "" || portNumber(port) == 0 || strings.TrimSpace(ssPassword) == "" {
+	if s.Invalid || ShadowTLSSpecHasControlChar(s) || strings.TrimSpace(server) == "" || portNumber(port) == 0 || strings.TrimSpace(ssPassword) == "" {
 		return false
 	}
 	if s.Version != 2 && s.Version != 3 {
@@ -232,10 +246,10 @@ func SurgeShadowTLSCompatible(s ShadowTLSSpec, tag, server string, port any, met
 	if strings.TrimSpace(s.Password) == "" || strings.TrimSpace(s.Password) != s.Password {
 		return false
 	}
-	if t := strings.TrimSpace(tag); t != "" && (strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.Contains(t, "=")) {
+	if !SurgeCleanTag(tag) {
 		return false
 	}
-	if !surgeCleanField(tag, server, method, ssPassword, s.Password, s.Host) {
+	if !surgeCleanField(server, method, s.Host) || !SurgeCleanValue(ssPassword, s.Password) {
 		return false
 	}
 	m := strings.ToLower(strings.TrimSpace(method))

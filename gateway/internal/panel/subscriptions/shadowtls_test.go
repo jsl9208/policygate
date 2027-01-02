@@ -86,7 +86,7 @@ func TestParseShadowTLSSubscriptions(t *testing.T) {
 		}
 	})
 
-	t.Run("singbox_json_preserves_carrier_dial_options_and_semicolon_password", func(t *testing.T) {
+	t.Run("singbox_json_preserves_safe_carrier_dial_options_strips_dangerous_and_keeps_semicolon_password", func(t *testing.T) {
 		body := `{
   "outbounds": [
     {
@@ -94,7 +94,8 @@ func TestParseShadowTLSSubscriptions(t *testing.T) {
       "tag": "HK-STLS-Dial",
       "method": "2022-blake3-aes-128-gcm",
       "password": "AAAAAAAAAAAAAAAAAAAAAA==",
-      "detour": "hk-stls-carrier"
+      "detour": "hk-stls-carrier",
+      "netns": "/var/run/netns/ss-evil"
     },
     {
       "type": "shadowtls",
@@ -103,10 +104,19 @@ func TestParseShadowTLSSubscriptions(t *testing.T) {
       "server_port": 443,
       "version": 3,
       "password": "stls;semi;password",
+      "domain_strategy": "ipv4_only",
+      "connect_timeout": "5s",
+      "tcp_fast_open": true,
       "domain_resolver": "dns_direct",
       "routing_mark": 255,
       "bind_interface": "eth0",
-      "tls": {"enabled": true, "server_name": "cdn.example.com"}
+      "netns": "/var/run/netns/host",
+      "tls": {
+        "enabled": true,
+        "server_name": "cdn.example.com",
+        "certificate_path": "/etc/passwd",
+        "key_path": "/etc/shadow"
+      }
     }
   ]
 }`
@@ -118,8 +128,13 @@ func TestParseShadowTLSSubscriptions(t *testing.T) {
 			t.Fatalf("unexpected result: len=%d meta=%+v", len(nodes), meta)
 		}
 		st := nodes[0]
-		if st["domain_resolver"] != "dns_direct" || st["bind_interface"] != "eth0" || api.Int(st["routing_mark"]) != 255 {
-			t.Fatalf("carrier direct-dial options lost during folding: %+v", st)
+		if st["domain_strategy"] != "ipv4_only" || st["connect_timeout"] != "5s" || st["tcp_fast_open"] != true || st["domain_resolver"] != "dns_direct" {
+			t.Fatalf("safe carrier direct-dial options lost during folding: %+v", st)
+		}
+		for _, forbidden := range []string{"routing_mark", "bind_interface", "netns", "protect_path"} {
+			if _, exists := st[forbidden]; exists {
+				t.Fatalf("dangerous host/dial field %q leaked through shadowtls folding: %+v", forbidden, st)
+			}
 		}
 		if !strings.HasPrefix(api.S(st, "plugin_opts"), "{") || !strings.Contains(api.S(st, "plugin_opts"), "stls;semi;password") {
 			t.Fatalf("semicolon password not preserved losslessly: %v", st["plugin_opts"])

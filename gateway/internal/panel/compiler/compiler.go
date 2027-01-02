@@ -412,31 +412,55 @@ func compile(p api.M, snapshot *nodeparser.Inventory, targetCompat ...any) Resul
 	reg := c.object(p, "regions")
 	rs := c.list(reg, "list", true)
 	ss := c.list(p, "scenes", true)
+	reserved := nodeparser.ReservedOutboundTags()
 	known := map[string]bool{direct: true, "REJECT": true, auto: true, manual: true}
 	region := map[string]bool{auto: true, manual: true}
 	used := map[string]bool{}
 	enabledManual := map[string]bool{}
 	if snapshot != nil {
+		seenNodeTags := map[string]bool{}
 		for _, n := range snapshot.Nodes {
 			tag := api.S(n, "tag")
-			if tag != "" && !snapshot.Subscribed[tag] {
+			if tag == "" {
+				continue
+			}
+			if seenNodeTags[tag] {
+				c.bad("出站标签重复：%s", tag)
+			}
+			seenNodeTags[tag] = true
+			if reserved[tag] {
+				if snapshot.Subscribed[tag] {
+					c.Warnings = append(c.Warnings, fmt.Sprintf("外部订阅节点「%s」与系统保留名称重名，渲染时将自动隔离为后缀名称，内置出口仍优先生效", tag))
+				} else {
+					c.Warnings = append(c.Warnings, fmt.Sprintf("自建节点「%s」与系统保留名称重名，渲染时将自动隔离为后缀名称，内置出口仍优先生效", tag))
+				}
+			}
+			if !snapshot.Subscribed[tag] {
 				enabledManual[tag] = true
 			}
 		}
 	}
 	for _, v := range slices.Concat(rs, ss) {
 		n := api.S(api.Obj(v), "name")
-		if n == "" || known[n] {
+		if n == "" || known[n] || reserved[n] {
 			c.bad("名称为空或重名：%s", n)
 		} else if enabledManual[n] {
 			c.bad("策略组「%s」与已启用自建节点重名，请更换名称以避免遮蔽", n)
 		}
 		known[n] = true
 	}
+	if snapshot != nil {
+		for _, n := range snapshot.Nodes {
+			tag := api.S(n, "tag")
+			if tag != "" && snapshot.Subscribed[tag] && known[tag] && !reserved[tag] {
+				c.Warnings = append(c.Warnings, fmt.Sprintf("外部订阅节点「%s」与策略组重名，渲染时将自动隔离为后缀名称，策略组仍优先生效", tag))
+			}
+		}
+	}
 	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、非法符号与现有分组重名。
 	manualNodes := map[string]bool{}
 	for tag := range enabledManual {
-		if !known[tag] && render.NodeDetourTarget(tag) {
+		if !known[tag] && !reserved[tag] && render.NodeDetourTarget(tag) {
 			manualNodes[tag] = true
 		}
 	}

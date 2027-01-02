@@ -249,6 +249,7 @@ func (j job) adaptRuleSetClients(doc obj) {
 		}
 	}
 	used := names(tags(clients)...)
+	validOutbounds := names(tags(doc.objects("outbounds"))...)
 	byDetour := map[string]string{}
 	const base = "pg-ruleset-http"
 	next := 2
@@ -259,6 +260,9 @@ func (j job) adaptRuleSetClients(doc obj) {
 		detour := rs.trim("download_detour")
 		if detour == "" {
 			fail("download_detour 缺少有效出站")
+		}
+		if detour != direct && (detour == "REJECT" || detour == "REJECT-DROP" || detour == "PASS" || !validOutbounds[detour]) {
+			detour = direct
 		}
 		tag := byDetour[detour]
 		if tag == "" {

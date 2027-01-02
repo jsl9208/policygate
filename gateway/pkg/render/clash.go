@@ -1,12 +1,14 @@
 package render
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
 
 func (j job) clash() string {
 	j.resolve()
+	j.isolateNodeTags()
 	proxies := []obj{}
 	for _, n := range j.nodes {
 		proxies = append(proxies, clashProxy(n))
@@ -150,6 +152,87 @@ func clashDNS(servers obj) obj {
 	)
 }
 
+func yamlDoubleQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\x00':
+			b.WriteString(`\0`)
+		case '\u0085':
+			b.WriteString(`\N`)
+		case '\u2028':
+			b.WriteString(`\L`)
+		case '\u2029':
+			b.WriteString(`\P`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+var yamlReservedBareKeys = map[string]bool{
+	"true":  true,
+	"false": true,
+	"yes":   true,
+	"no":    true,
+	"on":    true,
+	"off":   true,
+	"y":     true,
+	"n":     true,
+	"null":  true,
+}
+
+func isSafeBareYAMLKey(k string) bool {
+	if k == "" || yamlReservedBareKeys[strings.ToLower(k)] {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if isLetter {
+			hasLetter = true
+		}
+		if i == 0 {
+			if !isLetter && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit && c != '_' && c != '-' && c != '.' && c != '!' {
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func yamlKey(k string) string {
+	if isSafeBareYAMLKey(k) {
+		return k
+	}
+	s, _ := yamlScalar(k)
+	return s
+}
+
 func yamlScalar(v any) (string, bool) {
 	switch s := v.(type) {
 	case obj, []any, []obj, []string:
@@ -157,6 +240,9 @@ func yamlScalar(v any) (string, bool) {
 	case nil:
 		return "null", true
 	case string:
+		if hasControlChar(s) {
+			return yamlDoubleQuote(s), true
+		}
 		return "'" + strings.ReplaceAll(s, "'", "''") + "'", true
 	default:
 		return str(s), true
@@ -184,7 +270,7 @@ func yaml(value any, pad string) string {
 		}
 		for _, k := range v.keys {
 			val := v.get(k)
-			line := pad + k + ":"
+			line := pad + yamlKey(k) + ":"
 			if s, ok := yamlScalar(val); ok {
 				line += " " + s
 			} else {

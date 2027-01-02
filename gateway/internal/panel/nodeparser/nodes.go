@@ -157,10 +157,13 @@ func merge(s *api.State, a []api.M) (Inventory, error) {
 }
 
 // Assign tags once for both publishing and reporting. Only enabled nodes
-// reserve names, and each source resolves its own detours.
+// reserve names, and each source resolves its own detours. System reserved
+// tags are always protected; policy group names are additionally reserved
+// before external subscription nodes are merged so external feeds cannot
+// shadow system outbounds or policy groups.
 func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 	out := []api.M{}
-	seen := map[string]bool{}
+	seen := ReservedOutboundTags()
 	subscribed := map[string]bool{}
 	add := func(nodes []api.M, external bool) {
 		mapping := map[string]string{}
@@ -200,6 +203,20 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 		}
 	}
 	add(a, false)
+	if s != nil && s.PolicyStore != nil {
+		if p, _, err := s.Policy(); err == nil && p != nil {
+			for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
+				if name := api.S(api.Obj(x), "name"); name != "" {
+					seen[name] = true
+				}
+			}
+			for _, x := range api.Arr(p["scenes"]) {
+				if name := api.S(api.Obj(x), "name"); name != "" {
+					seen[name] = true
+				}
+			}
+		}
+	}
 	s.Subs.RLock()
 	defer s.Subs.RUnlock()
 	subs, err := ReadList(s.SecretsDir, "subscriptions.json", "subscriptions")
@@ -223,11 +240,16 @@ func mergeRecords(s *api.State, a []api.M) ([]api.M, map[string]bool, error) {
 			tier = "bulk"
 		}
 		tags := api.Unique(append([]string{"sub:" + SubscriptionSlug(name, id)}, api.Strings(sub["tags"])...))
-		for i, o := range obs {
-			NormalizeSubscriptionDetour(o)
-			obs[i] = api.M{"subscription_id": id, "source_tag": api.S(o, "tag"), "outbound": o, "enabled": true, "tier": tier, "tags": slices.Clone(tags)}
+		cleaned := make([]api.M, 0, len(obs))
+		for _, o := range obs {
+			clean, ok := sanitizeCachedOutbound(o)
+			if !ok {
+				continue
+			}
+			NormalizeSubscriptionDetour(clean)
+			cleaned = append(cleaned, api.M{"subscription_id": id, "source_tag": api.S(clean, "tag"), "outbound": clean, "enabled": true, "tier": tier, "tags": slices.Clone(tags)})
 		}
-		add(obs, true)
+		add(cleaned, true)
 	}
 	return out, subscribed, cacheErr
 }
@@ -356,24 +378,47 @@ func snellSpecFromMap(o api.M) render.SnellSpec {
 
 func Compat(o api.M, targetCompat ...any) api.M {
 	t := strings.ToLower(api.S(o, "type"))
+	tlsObj := api.Obj(o["tls"])
 	trObj := api.Obj(o["transport"])
 	tr := strings.ToLower(api.S(trObj, "type"))
+	tag := api.S(o, "tag")
+	srv := api.S(o, "server")
+	sni := strings.TrimSpace(api.S(tlsObj, "server_name"))
+	via := strings.TrimSpace(api.S(o, "detour"))
+	surgeBase := render.SurgeCleanTag(tag) && render.SurgeCleanField(srv, via) && !hasAnyControlChar(o)
 	surge := false
 	switch t {
-	case "vmess", "trojan":
-		surge = tr == "" || tr == "ws"
+	case "trojan":
+		if surgeBase && render.SurgeCleanValue(api.S(o, "password")) && render.SurgeCleanField(sni) {
+			if tr == "" {
+				surge = true
+			} else if tr == "ws" {
+				h := api.Obj(trObj["headers"])
+				host := strings.TrimSpace(api.Or(api.S(h, "Host"), api.S(h, "host")))
+				surge = render.SurgeCleanValue(strings.TrimSpace(api.S(trObj, "path"))) && render.SurgeCleanField(host) && !strings.Contains(host, "|")
+			}
+		}
+	case "vmess":
+		if surgeBase && render.SurgeCleanField(api.S(o, "uuid")) && (tlsObj["enabled"] != true || render.SurgeCleanField(sni)) {
+			if tr == "" {
+				surge = true
+			} else if tr == "ws" {
+				h := api.Obj(trObj["headers"])
+				host := strings.TrimSpace(api.Or(api.S(h, "Host"), api.S(h, "host")))
+				surge = render.SurgeCleanValue(strings.TrimSpace(api.S(trObj, "path"))) && render.SurgeCleanField(host) && !strings.Contains(host, "|")
+			}
+		}
 	case "vless":
-		tls := api.Obj(o["tls"])
-		real := api.Obj(tls["reality"])
+		real := api.Obj(tlsObj["reality"])
 		headers := api.Obj(trObj["headers"])
-		surge = render.SurgeVLESSCompatible(render.SurgeVLESSSpec{
-			Tag:             api.S(o, "tag"),
-			Server:          api.S(o, "server"),
+		surge = render.SurgeCleanField(via) && render.SurgeVLESSCompatible(render.SurgeVLESSSpec{
+			Tag:             tag,
+			Server:          srv,
 			Port:            o["server_port"],
 			UUID:            api.S(o, "uuid"),
 			Flow:            api.S(o, "flow"),
-			TLS:             tls["enabled"] == true,
-			SNI:             api.S(tls, "server_name"),
+			TLS:             tlsObj["enabled"] == true,
+			SNI:             api.S(tlsObj, "server_name"),
 			Reality:         real["enabled"] == true,
 			RealityKey:      api.S(real, "public_key"),
 			RealityShortID:  api.S(real, "short_id"),
@@ -383,30 +428,51 @@ func Compat(o api.M, targetCompat ...any) api.M {
 			GRPCServiceName: api.S(trObj, "service_name"),
 		})
 	case "anytls":
-		surge = true
+		surge = surgeBase && render.SurgeCleanValue(api.S(o, "password")) && render.SurgeCleanField(sni)
 	case "hysteria2":
-		surge = api.Obj(o["obfs"]) == nil
+		surge = surgeBase && api.Obj(o["obfs"]) == nil && render.SurgeCleanValue(api.S(o, "password")) && render.SurgeCleanField(sni)
 	case "shadowsocks":
 		if render.IsShadowTLSPlugin(api.S(o, "plugin")) {
 			spec := render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts"))
-			surge = render.SurgeShadowTLSCompatible(spec, api.S(o, "tag"), api.S(o, "server"), o["server_port"], api.S(o, "method"), api.S(o, "password"))
+			surge = surgeBase && render.SurgeShadowTLSCompatible(spec, tag, srv, o["server_port"], api.S(o, "method"), api.S(o, "password"))
 		} else {
 			method := strings.ToLower(api.S(o, "method"))
-			surge = slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) && (!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+			if surgeBase && render.SurgeCleanField(api.Or(api.S(o, "method"), "aes-256-gcm")) && render.SurgeCleanValue(api.S(o, "password")) &&
+				slices.Contains([]string{"", "simple-obfs", "obfs", "obfs-local"}, strings.ToLower(api.S(o, "plugin"))) &&
+				(!strings.HasPrefix(method, "2022-") || method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm") {
+				surge = true
+				if opts := api.S(o, "plugin_opts"); opts != "" {
+					for _, part := range strings.Split(opts, ";") {
+						k, v, ok := strings.Cut(part, "=")
+						if ok && (strings.TrimSpace(k) == "obfs" || strings.TrimSpace(k) == "obfs-host") {
+							if !render.SurgeCleanField(strings.TrimSpace(v)) {
+								surge = false
+							}
+						}
+					}
+				}
+			}
 		}
 	case "socks":
-		surge = render.SurgeSOCKS5Compatible(socks5SpecFromMap(o))
+		surge = render.SurgeCleanField(via) && render.SurgeSOCKS5Compatible(socks5SpecFromMap(o))
 	case "snell":
-		surge = render.SurgeSnellCompatible(snellSpecFromMap(o))
+		surge = render.SurgeCleanField(via) && render.SurgeSnellCompatible(snellSpecFromMap(o))
 	}
-	clash := slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
+	clash := !hasAnyControlChar(o) && slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks"}, t)
+	if clash && tr == "ws" {
+		if h := api.Obj(trObj["headers"]); len(h) > 0 {
+			if _, ok := sanitizeHTTPHeaders(h); !ok {
+				clash = false
+			}
+		}
+	}
 	if t == "socks" {
-		clash = render.ClashSOCKS5Compatible(socks5SpecFromMap(o))
+		clash = !hasAnyControlChar(o) && render.ClashSOCKS5Compatible(socks5SpecFromMap(o))
 	} else if t == "snell" {
-		clash = render.ClashSnellCompatible(snellSpecFromMap(o))
+		clash = !hasAnyControlChar(o) && render.ClashSnellCompatible(snellSpecFromMap(o))
 	} else if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
 		port := api.Int(o["server_port"])
-		clash = strings.TrimSpace(api.S(o, "server")) != "" && port > 0 && port <= 65535 &&
+		clash = clash && strings.TrimSpace(srv) != "" && port > 0 && port <= 65535 &&
 			render.ClashShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
 	}
 	pin := api.S(o, "_tls_pin_sha256") != ""
@@ -419,10 +485,10 @@ func Compat(o api.M, targetCompat ...any) api.M {
 			snellSingboxOK = specOK && render.SingboxSnellEnabled(targetCompat[0])
 		}
 	}
-	singboxOK := (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
-		(t == "socks" && api.Obj(o["tls"])["enabled"] != true) ||
+	singboxOK := !hasAnyControlChar(o) && (slices.Contains([]string{"trojan", "vless", "vmess", "anytls", "tuic", "hysteria2", "shadowsocks", "http"}, t) ||
+		(t == "socks" && tlsObj["enabled"] != true) ||
 		snellSingboxOK) &&
-		(!pin || api.Obj(o["tls"])["insecure"] == true)
+		(!pin || tlsObj["insecure"] == true)
 	if t == "shadowsocks" && render.IsShadowTLSPlugin(api.S(o, "plugin")) {
 		singboxOK = singboxOK && render.SingboxShadowTLSCompatible(render.ParseShadowTLSPluginOpts(api.S(o, "plugin_opts")))
 	}

@@ -42,7 +42,11 @@ func (j *job) resolveSingbox(tc ...compat) map[string]string {
 				j.degrade("snell_outbound", "omit_safely", n.s("tag"), c.prefix()+" 低于 1.14.0 或尚未确认内核版本，不支持 Snell 出站，已跳过节点 "+n.s("tag"))
 				continue
 			}
-			active = append(active, singboxSnellOutbound(n))
+			clean, ok := sanitizeSingboxNode(singboxSnellOutbound(n))
+			if !ok {
+				continue
+			}
+			active = append(active, clean)
 			continue
 		}
 		if n.low("type") == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
@@ -52,11 +56,20 @@ func (j *job) resolveSingbox(tc ...compat) map[string]string {
 			}
 		}
 		n.del("_tls_pin_sha256")
-		active = append(active, n)
+		clean, ok := sanitizeSingboxNode(n)
+		if !ok {
+			continue
+		}
+		active = append(active, clean)
 	}
 	j.nodes = active
 	problems := j.resolve()
 	for _, n := range j.nodes {
+		if n.has("detour") {
+			if s, ok := n.get("detour").(string); !ok || hasControlChar(s) {
+				n.del("detour")
+			}
+		}
 		if n.trim("detour") != "" {
 			// The upstream outbound owns the socket and DNS lookup. Remove
 			// direct dial options before adapting legacy resolver settings.
@@ -68,6 +81,7 @@ func (j *job) resolveSingbox(tc ...compat) map[string]string {
 
 func (j job) outbounds(tc ...compat) []obj {
 	j.resolveSingbox(tc...)
+	j.isolateNodeTags()
 	regions, groups, _ := j.groups()
 	var out []obj
 	aux := []string{direct}
@@ -116,6 +130,9 @@ func (j job) outbounds(tc ...compat) []obj {
 	used := names(tags(out)...)
 	used.add(tags(j.nodes)...)
 	used.add("direct", "block", "dns-out")
+	for k := range reservedSystemTags() {
+		used.add(k)
+	}
 	for _, n := range j.nodes {
 		if n.low("type") == "shadowsocks" && IsShadowTLSPlugin(n.s("plugin")) {
 			ssOut, stlsOut := expandShadowTLSOutbound(n, used)
@@ -127,7 +144,7 @@ func (j job) outbounds(tc ...compat) []obj {
 	return out
 }
 
-func (j job) definitions() []obj {
+func (j job) definitions(valid set) []obj {
 	indices := map[string]int{}
 	var out []obj
 	add := func(r obj) {
@@ -145,24 +162,35 @@ func (j job) definitions() []obj {
 		indices[tag] = len(out)
 		out = append(out, r)
 	}
+	detour := j.effectiveDownloadDetour(valid)
 	for _, r := range j.cfg.objects("rules") {
 		if r.s("type") != "advanced" {
-			add(j.ruleSet(r))
+			add(j.ruleSet(r, detour))
 		}
 	}
 	for _, client := range j.cfg.objects("client_routes") {
 		if client.get("enabled") != false {
 			for _, cat := range client.sub("match").list("geosite") {
-				add(j.ruleSet(newObj("type", "geosite", "category", cat)))
+				add(j.ruleSet(newObj("type", "geosite", "category", cat), detour))
 			}
 		}
 	}
 	for _, section := range []string{"route", "dns"} {
 		for _, r := range j.cfg.sub(section).objects("rule_set") {
-			if d := j.downloadDetour(); d != direct && r.s("type") == "remote" {
-				r.set("download_detour", d)
-				if r.truth("url") {
-					r.set("url", j.github(r.s("url"), d))
+			if r.s("type") == "remote" {
+				if detour != direct {
+					r.set("download_detour", detour)
+					if r.truth("url") {
+						r.set("url", j.github(r.s("url"), detour))
+					}
+				} else if r.has("download_detour") {
+					explicit := r.trim("download_detour")
+					if explicit == "" || explicit == "REJECT" || explicit == "REJECT-DROP" || explicit == "PASS" || (valid != nil && !valid[explicit]) {
+						r.set("download_detour", direct)
+						if r.truth("url") {
+							r.set("url", j.github(r.s("url"), direct))
+						}
+					}
 				}
 			}
 			add(r)
@@ -298,7 +326,7 @@ func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 		}
 		entries = append(entries, e)
 	}
-	sets := j.definitions()
+	sets := j.definitions(valid)
 	dnsRules := dns.objects("rules")
 	var resolver any
 	if origins == nil {
@@ -319,7 +347,7 @@ func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 		if eval.yes("enabled") {
 			if c.modern && c.evaluate {
 				if find(sets, "tag", "geoip-cn") == nil {
-					sets = append(sets, j.ruleSet(newObj("type", "geoip", "category", "cn")))
+					sets = append(sets, j.ruleSet(newObj("type", "geoip", "category", "cn"), j.effectiveDownloadDetour(valid)))
 				}
 				dnsRules = appendEvaluation(dnsRules, eval, servers, dnsFinal)
 			} else {
