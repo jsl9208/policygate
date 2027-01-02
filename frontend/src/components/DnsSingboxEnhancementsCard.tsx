@@ -148,8 +148,8 @@ export function DnsSingboxEnhancementsCard({
     || (evalEnabled && (evalServer !== saved.server || evalFallbackServer !== saved.fallback));
 
   const evalFallbackWarning = useMemo(
-    () => evaluateEvalFallbackWarning(evalEnabled, evalServer, evalFallbackServer, dns.final),
-    [dns.final, evalEnabled, evalFallbackServer, evalServer]
+    () => evaluateEvalFallbackWarning(evalEnabled, evalServer, evalFallbackServer, dns, policy?.route),
+    [dns, evalEnabled, evalFallbackServer, evalServer, policy?.route]
   );
 
   const errors = policyData ? compileError(policyData) : "";

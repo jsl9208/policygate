@@ -70,9 +70,11 @@ func hasValidMatchResponse(r obj) bool {
 	if !r.has("match_response") {
 		return false
 	}
-	if r.trim("match_response") == "" {
+	mr := r.trim("match_response")
+	if mr == "" {
 		fail("dns.rules 中的 match_response 必须是非空字符串")
 	}
+	r.set("match_response", mr)
 	return true
 }
 
@@ -99,7 +101,8 @@ func appendEvaluation(rules []obj, eval, servers obj, final string) []obj {
 	inspect = func(items []obj, inheritedMatchResp bool) {
 		for _, r := range items {
 			used.add(r.s("tag"))
-			ruleMatchResp := inheritedMatchResp || hasValidMatchResponse(r)
+			hasMR := hasValidMatchResponse(r)
+			ruleMatchResp := inheritedMatchResp || hasMR
 			for _, k := range []string{"strategy", "ip_is_private", "ip_cidr", "geoip", "ip_accept_any"} {
 				if r.has(k) && (k == "strategy" || !ruleMatchResp) {
 					fail("dns.rules 与 evaluate_cn_fallback 冲突")

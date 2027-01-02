@@ -890,7 +890,7 @@ func deriveCompilerDNSFinal(servers, d, r api.M) string {
 			if s == nil {
 				return false
 			}
-			if detour := api.S(s, "detour"); detour != "" && detour != "🎯 全球直连" {
+			if detour := api.S(s, "detour"); detour != "" && detour != direct {
 				return false
 			}
 			if typ := api.S(s, "type"); typ == "fakeip" || typ == "rcode" {
@@ -910,7 +910,17 @@ func deriveCompilerDNSFinal(servers, d, r api.M) string {
 		}
 		return false
 	}
-	for _, candidate := range []string{"public", "local"} {
+	candidates := make([]string, 0, len(servers)+2)
+	candidates = append(candidates, "public", "local")
+	extra := make([]string, 0, len(servers))
+	for k := range servers {
+		if k != "public" && k != "local" {
+			extra = append(extra, k)
+		}
+	}
+	slices.Sort(extra)
+	candidates = append(candidates, extra...)
+	for _, candidate := range candidates {
 		if bootstrap(candidate) {
 			return candidate
 		}

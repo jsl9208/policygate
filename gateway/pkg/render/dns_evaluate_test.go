@@ -264,3 +264,103 @@ func TestLegacySpeculativeFieldEmitsDeprecatedNoticeWithoutBreakingRender(t *tes
 		t.Fatalf("expected gentle deprecated notices for speculative fields, got meta=%s", metaStr)
 	}
 }
+
+func TestMatchResponseTrimsWhitespaceInRenderedRulesAndNestedLogical(t *testing.T) {
+	for _, evalEnabled := range []string{"true", "false"} {
+		req := `{
+			"target": "singbox",
+			"compat": "1.14.0",
+			"config": {
+				"dns": {
+					"servers": {
+						"local": {"type": "udp", "server": "192.0.2.53"},
+						"public": {"type": "https", "server": "1.1.1.1"}
+					},
+					"final": "public",
+					"evaluate_cn_fallback": {"enabled": ` + evalEnabled + `, "server": "local"},
+					"rules": [
+						{"action": "evaluate", "server": "local", "tag": "custom_eval"},
+						{"match_response": "  custom_eval  ", "ip_cidr": ["192.0.2.0/24"], "action": "respond"},
+						{
+							"type": "logical",
+							"mode": "and",
+							"match_response": "\tcustom_eval \n",
+							"rules": [
+								{
+									"type": "logical",
+									"mode": "or",
+									"match_response": "  custom_eval ",
+									"rules": [{"geoip": ["cn"]}]
+								}
+							],
+							"action": "respond"
+						}
+					]
+				}
+			}
+		}`
+		doc, _ := renderSingboxDoc(t, req)
+		dnsDoc, _ := doc["dns"].(map[string]any)
+		rules, _ := dnsDoc["rules"].([]any)
+		if len(rules) < 3 {
+			t.Fatalf("evalEnabled=%s expected at least 3 dns rules, got %d", evalEnabled, len(rules))
+		}
+		topRule, _ := rules[1].(map[string]any)
+		if got := topRule["match_response"]; got != "custom_eval" {
+			t.Fatalf("evalEnabled=%s top-level match_response = %q, want %q", evalEnabled, got, "custom_eval")
+		}
+		outerLogical, _ := rules[2].(map[string]any)
+		if got := outerLogical["match_response"]; got != "custom_eval" {
+			t.Fatalf("evalEnabled=%s outer logical match_response = %q, want %q", evalEnabled, got, "custom_eval")
+		}
+		nestedRules, _ := outerLogical["rules"].([]any)
+		if len(nestedRules) != 1 {
+			t.Fatalf("evalEnabled=%s expected 1 nested logical rule, got %d", evalEnabled, len(nestedRules))
+		}
+		innerLogical, _ := nestedRules[0].(map[string]any)
+		if got := innerLogical["match_response"]; got != "custom_eval" {
+			t.Fatalf("evalEnabled=%s inner logical match_response = %q, want %q", evalEnabled, got, "custom_eval")
+		}
+	}
+}
+
+func TestEvaluateCNFallbackCustomDirectTagDerivesFinalConsistentWithCompiler(t *testing.T) {
+	const req = `{
+		"target": "singbox",
+		"compat": "1.14.0",
+		"config": {
+			"dns": {
+				"servers": {
+					"cn_isp": {"type": "udp", "server": "192.0.2.53"},
+					"foreign": {"type": "tls", "server": "8.8.8.8", "detour": "🐸 手动选择"}
+				},
+				"evaluate_cn_fallback": {
+					"enabled": true,
+					"server": "cn_isp",
+					"fallback_server": "foreign"
+				}
+			}
+		},
+		"proxies": [
+			{"type": "trojan", "tag": "edge", "server": "198.51.100.10", "server_port": 443, "password": "demo"}
+		]
+	}`
+
+	doc, _ := renderSingboxDoc(t, req)
+	dnsDoc, _ := doc["dns"].(map[string]any)
+	if dnsDoc["final"] != "cn_isp" {
+		t.Fatalf("dns.final = %v, want cn_isp", dnsDoc["final"])
+	}
+	rules, _ := dnsDoc["rules"].([]any)
+	foundFallback := false
+	for _, item := range rules {
+		r, _ := item.(map[string]any)
+		if r["match_response"] == "pg_cn_resp" && r["server"] == "foreign" {
+			foundFallback = true
+			break
+		}
+	}
+	if !foundFallback {
+		t.Fatalf("expected explicit match_response fallback rule to foreign when dns.final derived to cn_isp; rules=%v", rules)
+	}
+}

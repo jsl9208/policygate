@@ -102,6 +102,55 @@ dns:
 	if strings.Contains(strings.Join(res.Warnings, "\n"), "同时省略") {
 		t.Fatalf("unexpected double-omission warning when fallback_server is set: %v", res.Warnings)
 	}
+
+	// 6. Custom direct bootstrap server tag (neither "public" nor "local") + proxy server
+	// with omitted dns.final and omitted fallback_server derives dns.final to the custom direct tag,
+	// matching render.resolveDNS and rejecting self-fallback.
+	res = compileYAML(t, header+`
+dns:
+  servers:
+    cn_isp: {type: udp, server: 192.0.2.53}
+    foreign: {type: tls, server: 8.8.8.8, detour: "🐸 手动选择"}
+  evaluate_cn_fallback:
+    enabled: true
+    server: cn_isp
+`)
+	if res.OK {
+		t.Fatalf("expected compile error when custom direct tag derives as dns.final == server")
+	}
+
+	// 7. Custom direct tag with explicit direct detour constant ("🎯 全球直连") still qualifies as bootstrap
+	// and rejects self-fallback when derived as dns.final == server.
+	res = compileYAML(t, header+`
+dns:
+  servers:
+    direct_resolver: {type: udp, server: 192.0.2.53, detour: "🎯 全球直连"}
+    foreign: {type: tls, server: 8.8.8.8, detour: "🐸 手动选择"}
+  evaluate_cn_fallback:
+    enabled: true
+    server: direct_resolver
+`)
+	if res.OK {
+		t.Fatalf("expected compile error when custom direct tag with explicit direct detour derives as dns.final == server")
+	}
+
+	// 8. Custom direct tag derived as dns.final != evalServer succeeds with double-omission warning.
+	res = compileYAML(t, header+`
+dns:
+  servers:
+    direct_resolver: {type: udp, server: 192.0.2.53, detour: "🎯 全球直连"}
+    z_cn_alt: {type: https, server: dns.example.test, domain_resolver: direct_resolver}
+    foreign: {type: tls, server: 8.8.8.8, detour: "🐸 手动选择"}
+  evaluate_cn_fallback:
+    enabled: true
+    server: z_cn_alt
+`)
+	if !res.OK {
+		t.Fatalf("expected compile OK when derived custom direct tag differs from eval server, got errors: %v", res.Errors)
+	}
+	if !strings.Contains(strings.Join(res.Warnings, "\n"), "fallback_server 与 dns.final 同时省略") {
+		t.Fatalf("expected double-omission warning, got warnings: %v", res.Warnings)
+	}
 }
 
 func TestMatchResponseValidationAndLogicalRecursion(t *testing.T) {
