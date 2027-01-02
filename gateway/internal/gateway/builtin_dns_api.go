@@ -18,6 +18,12 @@ func (s *Server) registerDNSRoutes() {
 		fallbacks := make([]string, len(snap.FallbackUpstreams))
 		copy(fallbacks, snap.FallbackUpstreams)
 		status["fallback_upstreams"] = fallbacks
+		active := d.escapeHatch.Load()
+		status["escape_hatch"] = active
+		status["escape_hatch_upstreams"] = []string{}
+		if active {
+			status["escape_hatch_upstreams"] = escapeUpstreams(snap)
+		}
 		status["upstreams_source"] = snap.Source
 		status["max_fallback_upstreams"] = maxBuiltinDNSFallbackUpstreams
 		status["primary_degraded"] = d.primaryDegraded()

@@ -266,3 +266,32 @@ func TestPrimaryMetadataKeepsRuntimeFallbacks(t *testing.T) {
 		t.Fatal("unrelated overrides")
 	}
 }
+
+func TestProbeGatewaySafety(t *testing.T) {
+	m, _ := poolFixture(t)
+	for _, tc := range []struct{ info, flag, message string }{
+		{`{"lkg_env_fallback":true,"lkg_env_missing_fields":["GATEWAY_PBR_GW"]}`, "lkg_env_fallback", "GATEWAY_PBR_GW"},
+		{`{"escape_hatch":true,"escape_hatch_kind":"config","escape_hatch_reason":"invalid config","escape_hatch_upstreams":["192.0.2.1:53"]}`, "escape_hatch", "invalid config"},
+	} {
+		agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/info":
+				fmt.Fprint(w, tc.info)
+			case "/v1/healthz":
+				if tc.flag == "escape_hatch" {
+					w.WriteHeader(503)
+				}
+				fmt.Fprint(w, tc.info)
+			default:
+				fmt.Fprint(w, `{}`)
+			}
+		}))
+		defer agent.Close()
+		g := m.Pool()[0]
+		g.CtlURL = agent.URL
+		result := m.Probe(context.Background(), g)
+		if result["reachable"] != true || result[tc.flag] != true || api.Obj(m.Status.Get(g)["gateway_safety"])[tc.flag] != true || !strings.Contains(api.S(result, "last_error"), tc.message) {
+			t.Fatal(result)
+		}
+	}
+}

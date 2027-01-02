@@ -137,13 +137,16 @@ func (h *HAController) action(a HAAction) error {
 }
 func (s *Server) haHealth(ctx context.Context) haHealthResult {
 	sup := s.supervisor
+	if sup.InEscapeHatch() {
+		return haProcessDown
+	}
 	sup.mu.Lock()
 	running := sup.running && !sup.stopped && (sup.consecutiveCrashes < 2 || time.Since(sup.startedAt) > 15*time.Second)
 	sup.mu.Unlock()
 	if !running || s.dns.cfg.Enabled && !s.dns.running.Load() {
 		return haProcessDown
 	}
-	if !sup.ProbeClashAPI(ctx) || !dataplaneReady(ctx, s.cfg) {
+	if !sup.ProbeClashAPI(ctx) || !sup.checkDataplaneReady(ctx) {
 		return haProbeMiss
 	}
 	return haHealthy

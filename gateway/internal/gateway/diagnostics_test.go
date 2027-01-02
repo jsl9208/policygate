@@ -309,12 +309,12 @@ esac
 	}
 	ctx := context.Background()
 	t.Setenv("ROUTE", "192.0.2.1 dev eth0 src 192.0.2.2")
-	cfg := Config{LANIface: "auto", TransitIface: resolveTransitIface(ctx, "auto")}
+	cfg := Config{LANIface: "auto", TransitIface: resolveTransitIface(ctx, Config{TransitIface: "auto"})}
 	if cfg.TransitIface != "eth0" || resolveLANIface(ctx, cfg) != "eth1" || !pbrPolicy(cfg).routePresent(ctx) {
 		t.Fatal("unexpected LAN or transit selection")
 	}
 	t.Setenv("ROUTE", "192.0.2.1 via 192.0.2.3 dev eth1")
-	if resolveTransitIface(ctx, "auto") != "" {
+	if resolveTransitIface(ctx, Config{TransitIface: "auto"}) != "" {
 		t.Fatal("accepted an off-link gateway")
 	}
 }

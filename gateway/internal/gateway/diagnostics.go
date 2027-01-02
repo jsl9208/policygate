@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -81,11 +82,12 @@ var (
 
 // Mirror the hook's interface selection on each probe: Docker may renumber
 // interfaces on restart. A route via another hop is not a transit attachment.
-func resolveTransitIface(ctx context.Context, iface string) string {
+func resolveTransitIface(ctx context.Context, cfg Config) string {
+	iface := cfg.TransitIface
 	if iface != "auto" {
 		return iface
 	}
-	gw := strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW"))
+	gw := cmp.Or(cfg.PBRGW, strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")))
 	if net.ParseIP(gw).To4() == nil {
 		return ""
 	}
@@ -115,7 +117,7 @@ func resolveLANIface(ctx context.Context, cfg Config) string {
 	if err != nil {
 		return ""
 	}
-	lan := strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))
+	lan := cmp.Or(cfg.LANIP, strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP")))
 	for _, line := range strings.Split(raw, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 || fields[2] != "inet" {
@@ -132,7 +134,7 @@ func resolveLANIface(ctx context.Context, cfg Config) string {
 
 // CollectDiagnostics performs a strictly read-only inspection of sysctls, nftables, ip rules, TUN, and DNS port.
 func CollectDiagnostics(ctx context.Context, cfg Config, overlay ConfigOverlaySummary, hook *DataplaneHook) DiagnosticsResponse {
-	cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+	cfg.TransitIface = resolveTransitIface(ctx, cfg)
 	cfg.LANIface = resolveLANIface(ctx, cfg)
 	sysctls := map[string]*int{
 		"ip_forward":             readSysctlInt("/proc/sys/net/ipv4/ip_forward"),
@@ -409,7 +411,7 @@ func tproxyPolicy() policyRoute {
 }
 
 func pbrPolicy(cfg Config) policyRoute {
-	return policyRoute{envOrDefault("PBR_PREF", "2000"), envOrDefault("PBR_RETURN_TABLE", envOrDefault("PBR_TABLE", "90")), 0x1000, "default via " + strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")) + " dev " + cfg.TransitIface}
+	return policyRoute{envOrDefault("PBR_PREF", "2000"), envOrDefault("PBR_RETURN_TABLE", envOrDefault("PBR_TABLE", "90")), 0x1000, "default via " + cmp.Or(cfg.PBRGW, strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW"))) + " dev " + cfg.TransitIface}
 }
 
 func (p policyRoute) matches(rules []string) bool {
@@ -456,7 +458,7 @@ func dataplaneReady(ctx context.Context, cfg Config) bool {
 		return probeTunInterfaceUp(cfg.TunIface) && check(tunPolicy(cfg))
 	}
 	if cfg.NetworkMode == "pbr_return" {
-		cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+		cfg.TransitIface = resolveTransitIface(ctx, cfg)
 		if cfg.TransitIface == "" || !check(pbrPolicy(cfg)) {
 			return false
 		}
@@ -509,7 +511,7 @@ func pbrDataplaneDrift(ctx context.Context, cfg Config) (bool, error) {
 	if err != nil || len(ifaces) != 2 {
 		return false, nil
 	}
-	cfg.TransitIface = resolveTransitIface(ctx, cfg.TransitIface)
+	cfg.TransitIface = resolveTransitIface(ctx, cfg)
 	lan := resolveLANIface(ctx, cfg)
 	return cfg.TransitIface != "" && lan != "" && (cfg.TransitIface != ifaces[0] || lan != ifaces[1]), nil
 }

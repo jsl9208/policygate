@@ -59,6 +59,29 @@ func (k *Resolver) Network() api.M {
 	return k.network
 }
 
+// Safety follows the same settings generation, expiry and invalidation as Network.
+func (k *Resolver) Safety() api.M {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.networkFresh() {
+		return nil
+	}
+	return k.safety
+}
+
+func (k *Resolver) recordNetwork(gen, epoch uint64, info api.M) {
+	k.mu.Lock()
+	if gen == k.Settings.Generation() && epoch == k.probeEpoch {
+		k.network = api.Copy(api.Obj(info["network_topology"]), "network_mode", "lan_iface", "lan_ip", "lan_subnet", "lan_gateway_ip", "transit_iface", "transit_ip", "transit_subnet", "pbr_gw")
+		k.nextTrace = api.Obj(info["nexttrace"])["available"] == true
+		k.safety = gwdriver.GatewaySafety(info)
+		k.networkGeneration = gen
+		k.networkEpoch = epoch
+		k.networkUntil = time.Now().Add(time.Minute)
+	}
+	k.mu.Unlock()
+}
+
 // Caller holds k.mu.
 func (k *Resolver) networkFresh() bool {
 	return k.networkGeneration == k.Settings.Generation() && k.networkEpoch == k.probeEpoch && time.Now().Before(k.networkUntil)
@@ -83,6 +106,7 @@ func (k *Resolver) clearNetworkAt(gen, epoch uint64) {
 	defer k.mu.Unlock()
 	if gen == k.networkGeneration && epoch == k.probeEpoch {
 		k.network = nil
+		k.safety = nil
 		k.nextTrace = false
 	}
 }
@@ -97,15 +121,7 @@ func (k *Resolver) RecordInfoAt(gen, epoch uint64, info api.M, driver string) {
 	}
 	available := driver == "native_agent" && api.Obj(info["nexttrace"])["available"] == true
 	if driver == "native_agent" {
-		k.mu.Lock()
-		if gen == k.Settings.Generation() && epoch == k.probeEpoch {
-			k.network = api.Copy(api.Obj(info["network_topology"]), "network_mode", "lan_iface", "lan_ip", "lan_subnet", "lan_gateway_ip", "transit_iface", "transit_ip", "transit_subnet", "pbr_gw")
-			k.nextTrace = available
-			k.networkGeneration = gen
-			k.networkEpoch = epoch
-			k.networkUntil = time.Now().Add(time.Minute)
-		}
-		k.mu.Unlock()
+		k.recordNetwork(gen, epoch, info)
 	}
 	v := api.Obj(info["singbox"])
 	p := api.Copy(info, "network_mode", "proxy_engine")

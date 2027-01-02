@@ -172,7 +172,16 @@ func (s *Service) test(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	if driver == "native_agent" {
 		health, _ := d.Call(ctx, "GET", "/v1/healthz", nil)
-		out["health"] = api.Copy(health, "ok", "status", "dataplane_ready", "singbox", "last_apply", "error")
+		summary := api.Copy(health, "ok", "status", "dataplane_ready", "dns_running", "singbox", "last_apply", "error")
+		out["health"] = summary
+		safety := gwdriver.GatewaySafety(info)
+		if safety == nil {
+			safety = gwdriver.GatewaySafety(health)
+		}
+		if safety != nil {
+			out["gateway_safety"] = safety
+			maps.Copy(summary, safety)
+		}
 		if driver == rt.GatewayDriver && v.GatewayCtlSocket == rt.GatewayCtlSocket && v.GatewayCtlURL == rt.GatewayCtlURL {
 			s.Kernel.RecordInfoAt(gen, epoch, info, driver)
 		}

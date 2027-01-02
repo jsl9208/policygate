@@ -576,6 +576,13 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 	opCtx, opCancel := context.WithTimeout(s.lifecycle, verifyTimeout+15*time.Second)
 	defer opCancel()
 
+	if s.InEscapeHatch() {
+		defer s.unwindIfEscaped()
+		if err := s.prepareRecovery(opCtx, false); err != nil {
+			msg := s.logs.Redact(err.Error())
+			return ApplyResponse{Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 500
+		}
+	}
 	var certSnap *CertActivationSnapshot
 	var parsedCand map[string]any
 	_ = json.Unmarshal([]byte(rawJSON), &parsedCand)
@@ -646,6 +653,7 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 		s.commitAppliedAndFinish(generation, appliedAt, true)
 		s.reconfigureFallback(isNewConfig)
 		s.recordLastApply(true, commitSHA, false, "")
+		s.ExitEscapeHatch()
 		s.logs.Append("agent", "info", fmt.Sprintf("applied config successfully (commit=%s, generation=%s, pid=%d)", commitSHA, generation, s.CurrentPID()))
 		return ApplyResponse{
 			OK:           true,
@@ -717,6 +725,9 @@ func (s *Supervisor) ApplyConfigWithOptions(ctx context.Context, req ApplyReques
 				}
 			}
 			rolledBack = certRollbackOK && certFinalized
+			if rolledBack {
+				s.ExitEscapeHatch()
+			}
 			if !rolledBack {
 				errCode = "RA_CERT_ROLLBACK_FAILED"
 				s.mu.Lock()
@@ -761,6 +772,11 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		return ApplyResponse{OK: false, Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 409
 	}
 	defer s.applyMu.Unlock()
+	return s.reloadLocked(ctx, verifyTimeout, false)
+}
+
+func (s *Supervisor) reloadLocked(ctx context.Context, verifyTimeout time.Duration, automatic bool) (ApplyResponse, int) {
+	start := time.Now()
 	s.setApplyInProgress(true)
 	defer s.setApplyInProgress(false)
 
@@ -768,7 +784,14 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		verifyTimeout = s.cfg.VerifyTimeout
 	}
 	target := s.currentActivePath()
-	if target == "" {
+	if s.InEscapeHatch() {
+		var err error
+		target, err = s.resolveStartupConfigPath()
+		if err != nil {
+			msg := s.logs.Redact(err.Error())
+			return ApplyResponse{Error: &msg}, 500
+		}
+	} else if target == "" {
 		target = s.cfg.ConfigPath
 	}
 	raw, err := os.ReadFile(target)
@@ -790,9 +813,20 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 	defer s.setManagedPause(false)
 
 	// Decouple restart/probe from caller HTTP/UDS ctx so client disconnect never kills a healthy new sing-box child.
-	opCtx, opCancel := context.WithTimeout(s.lifecycle, verifyTimeout+s.cfg.StopGraceTimeout+5*time.Second)
+	budget := verifyTimeout + s.cfg.StopGraceTimeout + 5*time.Second
+	if s.InEscapeHatch() {
+		budget += 15 * time.Second
+	}
+	opCtx, opCancel := context.WithTimeout(s.lifecycle, budget)
 	defer opCancel()
 
+	if s.InEscapeHatch() {
+		defer s.unwindIfEscaped()
+		if err := s.prepareRecovery(opCtx, automatic); err != nil {
+			msg := s.logs.Redact(err.Error())
+			return ApplyResponse{Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 500
+		}
+	}
 	if err := s.restartAndProbe(opCtx, target, verifyTimeout); err != nil {
 		msg := s.logs.Redact(fmt.Sprintf("reload failed: %v", err))
 		return ApplyResponse{
@@ -807,6 +841,7 @@ func (s *Supervisor) Reload(ctx context.Context, verifyTimeout time.Duration) (A
 		}, 500
 	}
 	s.commitLoadedMetadata(true)
+	s.ExitEscapeHatch()
 	s.reconfigureFallback(false)
 	return ApplyResponse{
 		OK:           true,
@@ -916,6 +951,13 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
 
+	if s.InEscapeHatch() {
+		defer s.unwindIfEscaped()
+		if err := s.prepareRecovery(s.lifecycle, false); err != nil {
+			msg := s.logs.Redact(err.Error())
+			return ApplyResponse{Error: &msg, DurationMS: time.Since(start).Milliseconds()}, 500
+		}
+	}
 	// Capture FULL current active config + cert snapshot BEFORE mutating so manual rollback failure/timeout
 	// atomically restores original config + original active cert + original watch_config + live process!
 	hadCurCfg := fileExists(s.cfg.ConfigPath)
@@ -987,7 +1029,11 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 		}
 		recoveryNote := ""
 		recoveryOK := false
-		if curActiveSnap != nil && len(curActiveSnap.raw) > 0 {
+		if s.InEscapeHatch() && curActiveSnap != nil && !s.ValidateConfig(s.lifecycle, string(curActiveSnap.raw), false).OK {
+			// The previous disk bytes were not running. Never launch a revoked
+			// or invalid generation as a side effect of a failed rescue.
+			recoveryNote = "; previous config failed validation"
+		} else if curActiveSnap != nil && len(curActiveSnap.raw) > 0 {
 			recTimeout := s.cfg.VerifyTimeout
 			if recTimeout <= 0 {
 				recTimeout = defaultVerifyTimeout
@@ -1007,7 +1053,9 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 			recoveryNote = "; no previous active config snapshot available for recovery"
 		}
 		errCode := "RA_ROLLBACK_FAILED"
-		if !recoveryOK {
+		if recoveryOK {
+			s.ExitEscapeHatch()
+		} else {
 			errCode = "RA_ROLLBACK_RECOVERY_FAILED"
 			s.mu.Lock()
 			s.raErrorCode = errCode
@@ -1090,6 +1138,7 @@ func (s *Supervisor) Rollback(ctx context.Context, verifyTimeout time.Duration) 
 
 	s.logs.Append("agent", "warn", fmt.Sprintf("manual rollback to LKG succeeded (pid=%d)", s.CurrentPID()))
 	s.recordLastApply(true, backup.commit, true, "")
+	s.ExitEscapeHatch()
 	return ApplyResponse{
 		OK:           true,
 		Applied:      true,
@@ -1120,12 +1169,14 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 		return err
 	}
 
-	verified := false
-	defer func() {
-		if !verified {
-			s.stopCurrent(s.cfg.StopGraceTimeout)
-		}
-	}()
+	if err := s.probeStarted(ctx); err != nil {
+		s.stopCurrent(s.cfg.StopGraceTimeout)
+		return err
+	}
+	return nil
+}
+
+func (s *Supervisor) probeStarted(ctx context.Context) error {
 	s.mu.Lock()
 	doneCh := s.doneCh
 	startedAt := s.startedAt
@@ -1148,15 +1199,14 @@ func (s *Supervisor) restartAndProbe(ctx context.Context, configPath string, ver
 
 		clashReady := s.ProbeClashAPI(ctx)
 		if clashReady && time.Since(startedAt) >= stability && ctx.Err() == nil {
-			if !dataplaneReady(ctx, s.cfg) {
-				return errors.New("required dataplane rule or route missing")
+			if !s.checkDataplaneReady(ctx) {
+				return fmt.Errorf("%w: required dataplane rule or route missing", errDataplane)
 			}
 			// Final liveness double-check after stability window.
 			select {
 			case <-doneCh:
 				return errors.New("sing-box process exited during stability window")
 			default:
-				verified = true
 				return nil
 			}
 		}
@@ -1238,7 +1288,7 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 	path, digest, commit, gen, appliedAt := s.activePath, s.activeSHA256, s.commitSHA, s.activeGeneration, s.appliedAt
 	running := s.running
 	s.mu.Unlock()
-	if path == "" && !running && !fileExists(s.cfg.ConfigPath) {
+	if path == "" && !running && !s.InEscapeHatch() && !fileExists(s.cfg.ConfigPath) {
 		return nil, nil
 	}
 	if path == "" {
@@ -1249,6 +1299,10 @@ func (s *Supervisor) backupActive(ctx context.Context) (*configSnapshot, error) 
 	if !running {
 		if backup, checkErr := s.verifiedLKG(ctx); checkErr == nil {
 			return backup, nil
+		} else if s.InEscapeHatch() && !errors.Is(checkErr, ErrRevocationsCorrupted) {
+			// A first valid publish must be able to replace a broken startup
+			// config without promoting unprobed bytes to LKG.
+			return nil, nil
 		}
 	}
 	if err == nil && len(raw) > 0 && fmt.Sprintf("%x", sha256.Sum256(raw)) == digest {

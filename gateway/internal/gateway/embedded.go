@@ -19,31 +19,11 @@ func StartEmbedded(ctx context.Context, cfg Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	logs := NewLogBuffer(defaultLogRingCapacity, cfg.Tokens()...)
-	dp := NewDataplaneHook(cfg.DataplaneScript, logs)
-	dp.NetworkMode = cfg.NetworkMode
-	sup := NewSupervisor(cfg, logs, dp)
-	stopInit := context.AfterFunc(ctx, sup.BeginShutdown)
-	defer stopInit()
-	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := sup.Initialize(initCtx); err != nil {
+	s, err := startCore(ctx, cfg)
+	if err != nil {
 		return nil, err
 	}
-	if err := sup.startGateway(); err != nil {
-		return nil, err
-	}
-	s := NewServer(cfg, sup, logs, dp, Version)
-	if sup.certManager != nil {
-		sup.certManager.StartWatcher()
-	}
-	sup.StartDataplaneWatcher()
-	if err := s.dns.Start(); err != nil {
-		s.StopEmbedded()
-		return nil, err
-	}
-	stopInit()
-	s.startHA()
+	sup := s.supervisor
 	s.stopLifecycle = context.AfterFunc(ctx, func() {
 		s.ha.GracefulHandoff(2 * time.Second)
 		sup.BeginShutdown()

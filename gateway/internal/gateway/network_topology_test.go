@@ -74,7 +74,7 @@ func TestAutoTransitInterface(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GATEWAY_TRANSIT_IFACE", tc.setting)
 			n := NetworkTopology{LANIface: "eth0", TransitIface: LoadConfig().TransitIface}
-			n.resolveTransit(func() []interfacePrefix { return tc.candidates })
+			n.resolveTransit(Config{}, func() []interfacePrefix { return tc.candidates })
 			if n.PBRGW != "172.28.90.254" || n.TransitIface != tc.iface || n.TransitIP != tc.ip || n.TransitSubnet != tc.subnet {
 				t.Fatalf("unexpected transit topology: %+v", n)
 			}

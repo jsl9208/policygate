@@ -144,7 +144,7 @@ def parse_compose_services(path: Path) -> dict[str, dict[str, object]]:
 
 
 def render_compose_expr(expr: str, env: dict[str, str]) -> str:
-    """Evaluate Docker Compose ${VAR}, ${VAR:-def}, ${VAR-def}, ${VAR:+alt}, ${VAR+alt} interpolation."""
+    """Evaluate Docker Compose ${VAR}, ${VAR:-def}, ${VAR-def}, ${VAR:+alt}, ${VAR+alt}, ${VAR:?err}, ${VAR?err} interpolation."""
     out: list[str] = []
     i = 0
     n = len(expr)
@@ -170,7 +170,7 @@ def render_compose_expr(expr: str, env: dict[str, str]) -> str:
                 out.append(expr[i:])
                 break
             inner = expr[i + 2 : j]
-            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\+|-|\+)([\s\S]*))?$", inner)
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\+|:\?|-|\+|\?)([\s\S]*))?$", inner)
             if not m:
                 out.append(expr[i : j + 1])
             else:
@@ -178,6 +178,10 @@ def render_compose_expr(expr: str, env: dict[str, str]) -> str:
                 is_set = var in env
                 val = env.get(var, "")
                 if op is None:
+                    out.append(val)
+                elif op in (":?", "?"):
+                    if not is_set or (op == ":?" and val == ""):
+                        raise ValueError(f"{var}: {render_compose_expr(arg, env) or 'required'}")
                     out.append(val)
                 elif op == ":-":
                     out.append(val if (is_set and val != "") else render_compose_expr(arg, env))
@@ -759,6 +763,9 @@ def main() -> int:
     compose_files = sorted(ROOT.glob("docker-compose*.yml"))
     compose_data = {p.name: parse_compose_services(p) for p in compose_files}
 
+    for doc in ("docs/INSTALL-BY-AGENT.md", "docs/NATIVE-GATEWAY-STACK.md", "skills/policygate-ops/SKILL.md"):
+        if "upgrade-gateway.sh" not in (ROOT / doc).read_text(encoding="utf-8"):
+            errors.append(f"[upgrade] {doc}: missing upgrade-gateway.sh")
     check_links_and_assets(errors)
     check_router_alignment(errors)
     check_env_vars_and_compose_passthrough(compose_data, errors)

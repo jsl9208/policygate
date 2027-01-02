@@ -82,6 +82,7 @@ type Resolver struct {
 	checked           bool
 	localProbe        *localProbeCall
 	network           api.M
+	safety            api.M
 	nextTrace         bool
 	networkGeneration uint64
 	networkEpoch      uint64
@@ -163,6 +164,7 @@ func (k *Resolver) InvalidateAndRefresh() api.M {
 	k.local = nil
 	k.localProbe = nil
 	k.network = nil
+	k.safety = nil
 	k.nextTrace = false
 	k.networkUntil = time.Time{}
 	_ = os.Remove(filepath.Join(k.DataDir, file))

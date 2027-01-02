@@ -324,6 +324,9 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		maps.Copy(api.Obj(res["gateway"]), s.Drivers.Current().Metadata())
 	}
 	if rt.GatewayDriver == "native_agent" && rt.DeploymentMode != "client_only" && s.Controller != nil {
+		if safety := s.Kernel.Safety(); len(safety) > 0 {
+			res["gateway_safety"] = safety
+		}
 		if network := s.Kernel.Network(); len(network) > 0 {
 			res["gateway_network"] = network
 		}

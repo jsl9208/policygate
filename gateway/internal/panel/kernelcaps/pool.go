@@ -20,6 +20,13 @@ func (k *Resolver) RecordMember(g gwdriver.GatewayEntry, info api.M) {
 	if k.Drivers == nil {
 		return
 	}
+	if g.ID == gwdriver.PrimaryID && g.Driver == "native_agent" {
+		gen, epoch := k.Settings.Generation(), k.ProbeEpoch()
+		rt := k.Runtime()
+		if rt.GatewayDriver == g.Driver && rt.GatewayCtlSocket == g.CtlSocket && rt.GatewayCtlURL == g.CtlURL {
+			k.recordNetwork(gen, epoch, info)
+		}
+	}
 	v := api.Obj(info["singbox"])
 	version, _ := version(api.S(v, "version"))
 	if version == "" {

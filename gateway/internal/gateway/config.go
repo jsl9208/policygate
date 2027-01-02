@@ -51,6 +51,13 @@ type Config struct {
 	LANIface               string
 	TransitIface           string
 	TunIface               string
+	PBRGW                  string
+	LANIP                  string
+	LANSubnet              string
+	LKGEnvFallback         bool
+	LKGEnvMissingFields    []string
+	LKGEnvSavedAt          string
+	lkgEnvOverrides        map[string]string
 	ClashProbeURL          string
 	MaxRequestBytes        int64
 	ValidateTimeout        time.Duration
@@ -126,7 +133,7 @@ func LoadConfig() Config {
 	wanDirectRaw := strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_DIRECT_VERIFIED")))
 	wanDirectVerified := wanDirectRaw == "1" || wanDirectRaw == "true" || wanDirectRaw == "yes"
 
-	return Config{
+	cfg := Config{
 		DNS:                    loadBuiltinDNSConfig(),
 		SocketPath:             socketPath,
 		HTTPListen:             strings.TrimSpace(os.Getenv("GATEWAY_CTL_LISTEN")),
@@ -145,6 +152,9 @@ func LoadConfig() Config {
 		LANIface:               strings.TrimSpace(os.Getenv("GATEWAY_LAN_IFACE")),
 		TransitIface:           strings.TrimSpace(os.Getenv("GATEWAY_TRANSIT_IFACE")),
 		TunIface:               envOrDefault("GATEWAY_TUN_IFACE", defaultTunIface),
+		PBRGW:                  strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")),
+		LANIP:                  strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP")),
+		LANSubnet:              strings.TrimSpace(os.Getenv("GATEWAY_LAN_SUBNET")),
 		ClashProbeURL:          strings.TrimSpace(os.Getenv("GATEWAY_CLASH_PROBE_URL")),
 		MaxRequestBytes:        defaultMaxRequestBytes,
 		ValidateTimeout:        defaultValidateTimeout,
@@ -159,6 +169,12 @@ func LoadConfig() Config {
 		WANProbeIface:          strings.TrimSpace(os.Getenv("GATEWAY_WAN_PROBE_IFACE")),
 		WANProbeDirectVerified: wanDirectVerified,
 	}
+	cfg.applyLKGEnvFallback()
+	return cfg
+}
+
+func (c Config) LKGEnvPath() string {
+	return filepath.Join(filepath.Dir(c.ConfigPath), "lkg-env.json")
 }
 
 // Validate enforces Fail-Closed startup invariants.

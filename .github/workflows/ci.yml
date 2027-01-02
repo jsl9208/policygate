@@ -57,10 +57,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          docker compose -f docker-compose.aio.yml config -q
-          docker compose --env-file .env.aio.example -f docker-compose.aio.yml config -q
-          docker compose -f docker-compose.stack.yml config -q
-          docker compose --env-file .env.stack.example -f docker-compose.stack.yml config -q
+          unset GATEWAY_NETWORK_MODE
+          for kind in stack aio gateway; do
+            file="docker-compose.$kind.yml"
+            if output=$(docker compose -f "$file" config -q 2>&1); then
+              echo "$file unexpectedly accepted a missing GATEWAY_NETWORK_MODE" >&2
+              exit 1
+            fi
+            echo "$output" | grep -F GATEWAY_NETWORK_MODE
+            docker compose --env-file ".env.$kind.example" -f "$file" config -q
+          done
           docker compose --env-file .env.stack.example -f docker-compose.stack.yml --profile agh config -q
           docker compose -f docker-compose.yml config -q
       - name: Check shell syntax by shebang

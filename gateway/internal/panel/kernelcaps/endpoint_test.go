@@ -65,3 +65,35 @@ func TestRemoteNextTraceCache(t *testing.T) {
 		t.Fatal("feature leaked across gateways")
 	}
 }
+
+func TestGatewaySafetyLiveOnly(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Settings{DataDir: st.DataDir, SecretsDir: st.SecretsDir, Runtime: config.Runtime{GatewayDriver: "native_agent", GatewayCtlURL: "http://gateway.example.org"}}
+	k := Resolver{State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)}}
+	gen := k.Settings.Generation()
+	info := api.M{"singbox": api.M{"version": "1.14.9"}, "escape_hatch": true, "escape_hatch_reason": "unit-reason", "token": "never"}
+	k.RecordInfo(gen, info, "native_agent")
+	if snap := k.Safety(); snap["escape_hatch_reason"] != "unit-reason" || snap["token"] != nil {
+		t.Fatal(snap)
+	}
+	var disk api.M
+	if err := store.ReadJSON(st.DataDir, file, &disk); err != nil || disk["gateway_safety"] != nil || disk["escape_hatch_reason"] != nil || disk["escape_hatch"] != nil {
+		t.Fatal(disk, err)
+	}
+	k.RecordInfo(gen, api.M{"escape_hatch": false}, "native_agent")
+	if snap := k.Safety(); snap["escape_hatch"] != false || snap["escape_hatch_reason"] != nil {
+		t.Fatal(snap)
+	}
+	k.RecordInfo(gen+1, info, "native_agent")
+	k.RecordInfoAt(gen, k.ProbeEpoch()+1, info, "native_agent")
+	if k.Safety()["escape_hatch"] != false {
+		t.Fatal("stale probe overwrote current state")
+	}
+	k.networkUntil = time.Now().Add(-time.Second)
+	if k.Safety() != nil {
+		t.Fatal("stale warning")
+	}
+}

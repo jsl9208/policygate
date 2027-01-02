@@ -29,7 +29,7 @@ func (s *Supervisor) canWatchDataplane() bool {
 		return false
 	}
 	s.mu.Lock()
-	ok := s.running && !s.stopped && !s.shuttingDown && !s.managedPause
+	ok := s.escape == nil && s.running && !s.stopped && !s.shuttingDown && !s.managedPause
 	s.mu.Unlock()
 	return ok
 }

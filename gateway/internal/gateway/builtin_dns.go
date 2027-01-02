@@ -39,6 +39,7 @@ type builtinDNS struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 	running     atomic.Bool
+	escapeHatch atomic.Bool
 	activeLoops atomic.Int32
 
 	envUpstreams dnsUpstreamsSnapshot
@@ -472,14 +473,35 @@ type dnsForwardResult struct {
 	failed   bool
 }
 
+var defaultEscapeHatchDNSUpstreams = []string{"223.5.5.5:53", "119.29.29.29:53"}
+
+func escapeUpstreams(snap *dnsUpstreamsSnapshot) []string {
+	if len(snap.FallbackUpstreams) > 0 {
+		return snap.FallbackUpstreams
+	}
+	return defaultEscapeHatchDNSUpstreams
+}
+
+func (d *builtinDNS) SetEscapeHatch(active bool) {
+	if !active && d.escapeHatch.Load() {
+		d.resetBreaker()
+		d.cache.clear()
+	}
+	d.escapeHatch.Store(active)
+}
+
 func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwardResult {
 	snap := d.currentUpstreams()
 	primary := snap.Upstream
 	fallbacks := snap.FallbackUpstreams
+	escape := d.escapeHatch.Load()
+	if escape {
+		fallbacks = escapeUpstreams(snap)
+	}
 
 	var key string
 	var generation uint64
-	if network == "udp" && len(pkt) == q.end && q.class == 1 && (q.qtype == dnsA || q.qtype == dnsAAAA) {
+	if !escape && network == "udp" && len(pkt) == q.end && q.class == 1 && (q.qtype == dnsA || q.qtype == dnsAAAA) {
 		key = string(pkt[2:])
 		var cached []byte
 		var cachedUpstream, cachedReason string
@@ -514,7 +536,11 @@ func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwar
 		return dnsForwardResult{wire: out, msg: m, upstream: primary, reason: "Upstream"}
 	}
 
-	tryPrimary, isProbe, breakerGen := d.beginPrimaryAttempt(true)
+	var tryPrimary, isProbe bool
+	var breakerGen uint64
+	if !escape {
+		tryPrimary, isProbe, breakerGen = d.beginPrimaryAttempt(true)
+	}
 	var lastFailWire []byte
 	var lastFailMsg dnsMessage
 	var lastFailUpstream string
@@ -556,7 +582,7 @@ func (d *builtinDNS) forward(network string, pkt []byte, q dnsMessage) dnsForwar
 		}
 	}
 
-	if !tryPrimary && d.ctx.Err() == nil {
+	if !escape && !tryPrimary && d.ctx.Err() == nil {
 		out, m, err := d.forwardTo(primary, network, pkt, q)
 		if err == nil && !isFailoverRCode(m.flags&15) {
 			d.recordPrimaryResult(true, true, false, breakerGen)

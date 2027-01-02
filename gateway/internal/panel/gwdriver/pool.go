@@ -283,9 +283,21 @@ func (m *Manager) dnsDrift(status api.M) bool {
 		api.S(status, "upstreams_sha256") != "" && store.ReadJSON(m.DataDir, "dns_upstreams.json", &upstreams) == nil && gateway.DNSDigest(upstreams) != status["upstreams_sha256"]
 }
 
+// GatewaySafety copies only live non-secret safety fields, never the full agent response.
+func GatewaySafety(info api.M) api.M {
+	if info["escape_hatch"] == nil && info["lkg_env_fallback"] == nil {
+		return nil
+	}
+	out := api.Copy(info, "lkg_env_missing_fields", "lkg_env_saved_at", "escape_hatch_kind", "escape_hatch_reason", "escape_hatch_since", "escape_hatch_upstreams")
+	out["lkg_env_fallback"] = info["lkg_env_fallback"] == true
+	out["escape_hatch"] = info["escape_hatch"] == true
+	return out
+}
+
 func (m *Manager) Probe(ctx context.Context, g GatewayEntry) api.M {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
+	gen := m.Settings.Generation()
 	d := m.ForCurrent(g.Runtime(m.Runtime()))
 	h, he := d.Call(ctx, "GET", "/v1/healthz", nil)
 	info, err := d.Call(ctx, "GET", "/v1/info", nil)
@@ -297,7 +309,7 @@ func (m *Manager) Probe(ctx context.Context, g GatewayEntry) api.M {
 			_ = JSON(Client(3*time.Second), r, &clash)
 		}
 	}
-	if err == nil && m.OnInfo != nil {
+	if err == nil && m.OnInfo != nil && gen == m.Settings.Generation() {
 		m.OnInfo(g, info)
 	}
 	sha := api.S(api.Obj(info["active_config"]), "sha256")
@@ -319,6 +331,21 @@ func (m *Manager) Probe(ctx context.Context, g GatewayEntry) api.M {
 		cause = "健康检查、DNS 或监控接口异常，请检查后重测"
 	}
 	s := api.M{"reachable": err == nil, "singbox_running": api.Obj(h["singbox"])["running"] == true, "singbox_version": api.S(api.Obj(info["singbox"]), "version"), "config_sha256": sha, "dns_enabled": dns["enabled"] == true, "dns_rewrites_sha256": api.S(dns, "rewrites_sha256"), "dns_upstreams_sha256": api.S(dns, "upstreams_sha256"), "sync_state": state, "last_checked_at": api.Now(), "last_error": cause, "clash_reachable": clash != nil}
+	safety := GatewaySafety(info)
+	if safety == nil {
+		safety = GatewaySafety(h)
+	}
+	if safety != nil {
+		s["gateway_safety"] = safety
+		s["lkg_env_fallback"], s["escape_hatch"] = safety["lkg_env_fallback"], safety["escape_hatch"]
+		if !g.Maintenance && err == nil {
+			if safety["escape_hatch"] == true {
+				s["last_error"] = "逃生舱 DNS 已启用，" + api.Or(api.S(safety, "escape_hatch_reason"), "请检查网关配置")
+			} else if safety["lkg_env_fallback"] == true {
+				s["last_error"] = "环境兜底运行，请补齐 " + strings.Join(api.Strings(safety["lkg_env_missing_fields"]), ", ")
+			}
+		}
+	}
 	c := &m.Status
 	c.mu.Lock()
 	if c.entries == nil {

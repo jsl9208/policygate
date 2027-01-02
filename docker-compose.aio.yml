@@ -30,7 +30,7 @@ services:
       DATA_DIR: /data
       SECRETS_DIR: /secrets
       GATEWAY_API_URL: "${GATEWAY_API_URL:-http://127.0.0.1:9095}"
-      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-none}"
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:?请传入 --env-file .env.aio，或显式导出 GATEWAY_NETWORK_MODE=none|side_router|pbr_return}"
       GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
       GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-auto}"
       GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"

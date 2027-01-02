@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -137,5 +138,72 @@ func TestNetworkStatusIsolation(t *testing.T) {
 				t.Fatal(calls.Load())
 			}
 		})
+	}
+}
+
+func TestEmbeddedSafetyAndReadiness(t *testing.T) {
+	st, err := store.New(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_BUILTIN_DNS_ENABLED", "1")
+	t.Setenv("GATEWAY_BUILTIN_DNS_LISTEN", "127.0.0.1:0")
+	t.Setenv("GATEWAY_BUILTIN_DNS_REWRITES_PATH", st.DataDir+"/rewrites.json")
+	t.Setenv("GATEWAY_BUILTIN_DNS_UPSTREAMS_PATH", st.DataDir+"/upstreams.json")
+	t.Setenv("GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS", "192.0.2.4:53")
+	t.Setenv("GATEWAY_CONFIG_PATH", st.DataDir+"/nonexistent")
+	t.Setenv("GATEWAY_BOOTSTRAP_CONFIG", st.DataDir+"/missing")
+	t.Setenv("GATEWAY_NETWORK_MODE", "side_router")
+	t.Setenv("GATEWAY_CTL_SOCKET", "")
+	t.Setenv("GATEWAY_CTL_LISTEN", "")
+	g := gateway.LoadConfig()
+	g.SingBoxBin = st.DataDir + "/sing-box"
+	g.DataplaneScript = ""
+	g.LKGEnvFallback = true
+	g.LKGEnvMissingFields = []string{"GATEWAY_LAN_IFACE"}
+	g.LKGEnvSavedAt = "2027-01-01T00:00:00Z"
+	core, err := gateway.StartEmbedded(context.Background(), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.StopEmbedded()
+	cfg := config.Settings{AdminToken: "admin-unit", DataDir: st.DataDir, SecretsDir: st.SecretsDir, Embedded: true, Runtime: config.Runtime{GatewayDriver: "native_agent", DeploymentMode: "side_router", DNSProvider: "builtin"}}
+	panel, err := Open(cfg, st, config.NewRuntimeSettingsStore(cfg, st), core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer panel.Close()
+	for _, tc := range []struct {
+		path string
+		code int
+	}{
+		{"/health", 200}, {"/health?ready=1", 503}, {"/api/status", 200},
+		{"/api/settings/gateway/test", 200}, {"/api/settings/gateway/overlay/detect", 200},
+	} {
+		method := "GET"
+		if strings.Contains(tc.path, "settings") {
+			method = "POST"
+		}
+		r := httptest.NewRequest(method, tc.path, strings.NewReader(`{"gateway_driver":"native_agent"}`))
+		r.Header.Set("X-Admin-Token", cfg.AdminToken)
+		w := httptest.NewRecorder()
+		panel.ServeHTTP(w, r)
+		var res api.M
+		if w.Code != tc.code || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatal(tc, w.Code, w.Body)
+		}
+		if strings.HasPrefix(tc.path, "/health") {
+			continue
+		}
+		safety := api.Obj(res["gateway_safety"])
+		if len(safety) != 8 || safety["escape_hatch"] != true || safety["escape_hatch_kind"] != "config" || safety["lkg_env_fallback"] != true || safety["lkg_env_saved_at"] != g.LKGEnvSavedAt || api.S(safety, "escape_hatch_reason") == "" || api.S(safety, "escape_hatch_since") == "" || api.Strings(safety["escape_hatch_upstreams"])[0] != "192.0.2.4:53" {
+			t.Fatal(tc, w.Body)
+		}
+		if method == "POST" {
+			health := api.Obj(res["health"])
+			if res["ok"] != true || health["ok"] != false || health["dns_running"] != true || health["status"] != "escape_hatch" || health["lkg_env_fallback"] != true || health["escape_hatch"] != true {
+				t.Fatal(tc, w.Body)
+			}
+		}
 	}
 }

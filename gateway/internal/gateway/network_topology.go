@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"cmp"
 	"io"
 	"net"
 	"net/netip"
@@ -112,8 +113,8 @@ func findInterfaceForPeer(candidates []interfacePrefix, peer netip.Addr, exclude
 	return "", "", ""
 }
 
-func (n *NetworkTopology) resolveTransit(prefixes func() []interfacePrefix, boundVIPs ...string) {
-	pbrGW, _ := netip.ParseAddr(strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW")))
+func (n *NetworkTopology) resolveTransit(cfg Config, prefixes func() []interfacePrefix, boundVIPs ...string) {
+	pbrGW, _ := netip.ParseAddr(cmp.Or(cfg.PBRGW, strings.TrimSpace(os.Getenv("GATEWAY_PBR_GW"))))
 	if pbrGW.Is4() && pbrGW.IsPrivate() {
 		n.PBRGW = pbrGW.String()
 	}
@@ -155,15 +156,15 @@ func networkTopology(cfg Config, boundVIPs ...string) NetworkTopology {
 		}
 	}
 	n.LANIP, n.LANSubnet = interfaceNetwork(n.LANIface, boundVIPs...)
-	if ip, e := netip.ParseAddr(strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP"))); e == nil && ip.Is4() && ip.IsPrivate() && !slices.Contains(boundVIPs, ip.String()) {
+	if ip, e := netip.ParseAddr(cmp.Or(cfg.LANIP, strings.TrimSpace(os.Getenv("GATEWAY_LAN_IP")))); e == nil && ip.Is4() && ip.IsPrivate() && !slices.Contains(boundVIPs, ip.String()) {
 		n.LANIP = ip.String()
 	}
-	if p, e := netip.ParsePrefix(strings.TrimSpace(os.Getenv("GATEWAY_LAN_SUBNET"))); e == nil && p.Addr().Is4() && p.Masked().Addr().IsPrivate() {
+	if p, e := netip.ParsePrefix(cmp.Or(cfg.LANSubnet, strings.TrimSpace(os.Getenv("GATEWAY_LAN_SUBNET")))); e == nil && p.Addr().Is4() && p.Masked().Addr().IsPrivate() {
 		n.LANSubnet = p.Masked().String()
 	}
 	if n.LANGatewayIP == n.LANIP {
 		n.LANGatewayIP = ""
 	}
-	n.resolveTransit(localInterfacePrefixes, boundVIPs...)
+	n.resolveTransit(cfg, localInterfacePrefixes, boundVIPs...)
 	return n
 }

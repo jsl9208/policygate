@@ -160,39 +160,12 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		return 1
 	}
 
-	logs := NewLogBuffer(defaultLogRingCapacity, cfg.Tokens()...)
-	dataplane := NewDataplaneHook(cfg.DataplaneScript, logs)
-	dataplane.NetworkMode = cfg.NetworkMode
-	sup := NewSupervisor(cfg, logs, dataplane)
-
-	stopShutdown := context.AfterFunc(signals, sup.BeginShutdown)
-	defer stopShutdown()
-	initCtx, initCancel := context.WithTimeout(sup.lifecycle, 20*time.Second)
-	if err := sup.Initialize(initCtx); err != nil {
-		initCancel()
-		fmt.Fprintf(stderr, "gateway-ctl initialization error: %v\n", err)
-		return 1
-	}
-	initCancel()
-
-	if err := sup.startGateway(); err != nil {
+	srv, err := startCore(signals, cfg)
+	if err != nil {
 		fmt.Fprintf(stderr, "gateway-ctl startup failed: %v\n", err)
 		return 1
 	}
-	srv := NewServer(cfg, sup, logs, dataplane, Version)
-	if sup.certManager != nil {
-		sup.certManager.StartWatcher()
-	}
-	sup.StartDataplaneWatcher()
-
-	if err := srv.dns.Start(); err != nil {
-		sup.Shutdown(context.Background())
-		fmt.Fprintf(stderr, "gateway-ctl DNS startup failed: %v\n", err)
-		return 1
-	}
-
-	stopShutdown()
-	srv.startHA()
+	sup, logs := srv.supervisor, srv.logs
 	var httpServers []*http.Server
 	errCh := make(chan error, 2)
 
@@ -200,6 +173,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		udsLn, err := listenUnixSocket(cfg.SocketPath)
 		if err != nil {
 			srv.ha.GracefulHandoff(2 * time.Second)
+			_ = srv.dns.Shutdown(context.Background())
 			sup.Shutdown(context.Background())
 			fmt.Fprintf(stderr, "gateway-ctl UDS listen error (%s): %v\n", cfg.SocketPath, err)
 			return 1
@@ -222,6 +196,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 		tcpLn, err := net.Listen("tcp", cfg.HTTPListen)
 		if err != nil {
 			srv.ha.GracefulHandoff(2 * time.Second)
+			_ = srv.dns.Shutdown(context.Background())
 			sup.BeginShutdown()
 			cleanupListeners(httpServers, cfg.SocketPath)
 			sup.Shutdown(context.Background())
@@ -267,18 +242,98 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 	return 0
 }
 
+// startCore is shared by standalone and embedded gateways after cfg.Validate.
+func startCore(ctx context.Context, cfg Config) (*Server, error) {
+	logs := NewLogBuffer(defaultLogRingCapacity, cfg.Tokens()...)
+	dp := NewDataplaneHook(cfg.DataplaneScript, logs)
+	dp.NetworkMode = cfg.NetworkMode
+	sup := NewSupervisor(cfg, logs, dp)
+	stopInit := context.AfterFunc(ctx, sup.BeginShutdown)
+	defer stopInit()
+	srv := NewServer(cfg, sup, logs, dp, Version)
+	initCtx, cancel := context.WithTimeout(sup.lifecycle, 20*time.Second)
+	err := sup.Initialize(initCtx)
+	cancel()
+	kind := "config"
+	if err == nil {
+		err = sup.startGateway()
+		kind = "singbox"
+		if errors.Is(err, errDataplane) {
+			kind = "dataplane"
+		}
+	}
+	if err != nil {
+		if !cfg.DNS.Enabled || ctx.Err() != nil || errors.Is(err, ErrRevocationsCorrupted) || errors.Is(err, ErrRevokedUser) {
+			sup.BeginShutdown()
+			return nil, err
+		}
+		if _, revErr := loadPersistedRevocations(cfg.RevocationsPath()); revErr != nil {
+			sup.BeginShutdown()
+			return nil, revErr
+		}
+		if kind == "config" {
+			sup.unwindFailedStart()
+		}
+		sup.EnterEscapeHatch(kind, err)
+	}
+	if err := srv.dns.Start(); err != nil {
+		sup.Shutdown(context.Background())
+		return nil, fmt.Errorf("DNS startup failed: %w", err)
+	}
+	sup.certManager.StartWatcher()
+	if !sup.InEscapeHatch() {
+		sup.StartDataplaneWatcher()
+		if cfg.DNS.Enabled {
+			sup.saveHealthyEnv()
+		} else if cfg.NetworkMode != "none" && !cfg.LKGEnvFallback {
+			// Without built-in DNS, preserve the asynchronous startup contract.
+			go func() {
+				if sup.probeStartup() == nil {
+					sup.saveHealthyEnv()
+				}
+			}()
+		}
+	}
+	stopInit()
+	srv.startHA()
+	return srv, nil
+}
+
+func (s *Supervisor) probeStartup() error {
+	timeout := s.cfg.VerifyTimeout
+	if timeout <= 0 {
+		timeout = defaultVerifyTimeout
+	}
+	ctx, cancel := context.WithTimeout(s.lifecycle, timeout)
+	defer cancel()
+	return s.probeStarted(ctx)
+}
+
+var errDataplane = errors.New("dataplane not ready")
+
 // A failed apply may already have installed rules. Always unwind on startup failure.
 func (s *Supervisor) startGateway() error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.lifecycle, 20*time.Second)
 	defer cancel()
 	if err := s.dataplane.Run(ctx, "apply"); err != nil {
-		s.Shutdown(ctx)
+		s.unwindFailedStart()
+		return fmt.Errorf("%w: %w", errDataplane, err)
+	}
+	s.setManagedPause(true)
+	err := s.startLocked()
+	if err == nil && s.cfg.DNS.Enabled {
+		err = s.probeStartup()
+	}
+	if err != nil {
+		s.unwindFailedStart()
+		s.mu.Lock()
+		s.managedPause = false
+		s.mu.Unlock()
 		return err
 	}
-	if err := s.Start(); err != nil {
-		s.Shutdown(ctx)
-		return err
-	}
+	s.setManagedPause(false)
 	return nil
 }
 

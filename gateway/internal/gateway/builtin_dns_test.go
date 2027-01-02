@@ -62,7 +62,15 @@ func (f *fakeDNS) answer(pkt []byte, tcp bool) []byte {
 
 func startFakeDNS(t *testing.T) *fakeDNS {
 	t.Helper()
-	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	return startFakeDNSAt(t, "127.0.0.1:0")
+}
+
+func startFakeDNSAt(t *testing.T, addr string) *fakeDNS {
+	t.Helper()
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil && addr != "127.0.0.1:0" {
+		return startFakeDNS(t)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +78,10 @@ func startFakeDNS(t *testing.T) *fakeDNS {
 	f := &fakeDNS{addr: tcp.Addr().String()}
 	udp, err := net.ListenPacket("udp", f.addr)
 	if err != nil {
+		if addr != "127.0.0.1:0" {
+			tcp.Close()
+			return startFakeDNS(t)
+		}
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { udp.Close() })

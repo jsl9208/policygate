@@ -48,7 +48,11 @@ func NewServer(cfg Config, sup *Supervisor, logs *LogBuffer, dataplane *Dataplan
 	}
 	s.ha = newHA(haPath(cfg), s.haHealth)
 	if sup != nil {
+		sup.mu.Lock()
 		sup.reloadObserver = s.ha
+		sup.dns = s.dns
+		s.dns.SetEscapeHatch(sup.escape != nil)
+		sup.mu.Unlock()
 	}
 	s.registerRoutes()
 	return s

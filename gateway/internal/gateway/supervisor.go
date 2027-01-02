@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -57,7 +58,7 @@ type ReloadObserver interface {
 // restartAndProbe stops the candidate on every failed readiness check.
 func (s *Supervisor) plannedReload(timeout time.Duration) func() {
 	o := s.reloadObserver
-	if o == nil {
+	if o == nil || s.InEscapeHatch() {
 		return func() {}
 	}
 	if timeout <= 0 {
@@ -73,6 +74,8 @@ func (s *Supervisor) plannedReload(timeout time.Duration) func() {
 }
 
 type Supervisor struct {
+	escape         *escapeHatch
+	dns            *builtinDNS
 	reloadObserver ReloadObserver
 	cfg            Config
 	logs           *LogBuffer
@@ -136,6 +139,9 @@ type Supervisor struct {
 
 func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Supervisor {
 	life, cancel := context.WithCancel(context.Background())
+	if dataplane != nil && cfg.LKGEnvFallback {
+		dataplane.EnvOverrides = cfg.lkgEnvOverrides
+	}
 	sup := &Supervisor{
 		lifecycle: life,
 		cancel:    cancel,
@@ -252,6 +258,10 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 	if err != nil {
 		return fmt.Errorf("read active config %s: %w", path, err)
 	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return fmt.Errorf("invalid JSON in active config %s", path)
+	}
 	sum := sha256.Sum256(raw)
 	overlay, clashInfo := ParseConfigOverlay(raw)
 	allListeners := extractAllInboundSummaries(raw)
@@ -261,15 +271,11 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 			listeners = append(listeners, item)
 		}
 	}
-	var doc map[string]any
-	var extraSecrets []string
-	if json.Unmarshal(raw, &doc) == nil && doc != nil {
-		extraSecrets = extractManagedInboundSecrets(doc)
-		if endpoints, ok := doc["endpoints"].([]any); ok {
-			for _, entry := range endpoints {
-				if ep, ok := entry.(map[string]any); ok && ep["type"] == "tailscale" {
-					extraSecrets = append(extraSecrets, asString(ep["auth_key"]))
-				}
+	extraSecrets := extractManagedInboundSecrets(doc)
+	if endpoints, ok := doc["endpoints"].([]any); ok {
+		for _, entry := range endpoints {
+			if ep, ok := entry.(map[string]any); ok && ep["type"] == "tailscale" {
+				extraSecrets = append(extraSecrets, asString(ep["auth_key"]))
 			}
 		}
 	}
@@ -302,6 +308,10 @@ func (s *Supervisor) loadConfigMetadata(path string) error {
 func (s *Supervisor) Start() error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	return s.startLocked()
+}
+
+func (s *Supervisor) startLocked() error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -566,12 +576,16 @@ func (s *Supervisor) cancelRestartLocked() {
 }
 
 func (s *Supervisor) scheduleRestartLocked() {
-	if s.stopped || s.running || s.managedPause || s.restartTimer != nil {
+	if s.stopped || s.running || s.managedPause || s.escape != nil || s.restartTimer != nil {
 		return
 	}
 	s.restarts++
 	backoff := min(5*time.Second, 500*time.Millisecond<<min(s.consecutiveCrashes, 4))
 	s.consecutiveCrashes++
+	if s.cfg.DNS.Enabled && s.consecutiveCrashes >= 3 {
+		// Hand off to applyMu after the child waiter has closed doneCh.
+		backoff = 0
+	}
 	generation := s.generation
 	s.logs.Append("agent", "warn", fmt.Sprintf("scheduling sing-box restart in %s", backoff))
 	s.restartTimer = time.AfterFunc(backoff, func() { s.restartGeneration(generation) })
@@ -586,6 +600,12 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 		return
 	}
 	s.cancelRestartLocked()
+	if s.cfg.DNS.Enabled && s.consecutiveCrashes >= 3 {
+		s.mu.Unlock()
+		s.EnterEscapeHatch("singbox", errors.New("sing-box crashed three times in succession"))
+		s.unwindFailedStart()
+		return
+	}
 	path := s.activePath
 	s.mu.Unlock()
 	s.setManagedPause(true)
@@ -651,15 +671,21 @@ func (s *Supervisor) BeginShutdown() {
 
 func (s *Supervisor) Shutdown(ctx context.Context) {
 	s.BeginShutdown()
-	if s.fallback != nil {
-		s.fallback.Stop()
-	}
 	if s.certManager != nil {
 		s.certManager.WaitWatcherStopped()
 	}
 	s.WaitDataplaneWatcherStopped(ctx)
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	s.unwindFailedStart()
+}
+
+// Caller holds applyMu. Leave the lifecycle and control plane intact.
+func (s *Supervisor) unwindFailedStart() {
+	if s.fallback != nil {
+		s.fallback.Stop()
+	}
+	// Startup, escape mode and shutdown all suppress automatic restarts.
 	s.stopCurrent(s.cfg.StopGraceTimeout)
 	if s.dataplane != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -734,6 +760,7 @@ func normalizeClashProbeURL(listen string) string {
 func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	s.mu.Lock()
 	running := s.running
+	probe := running && s.escape == nil
 	generation := s.generation
 	pid := s.pid
 	var uptime int64
@@ -748,18 +775,23 @@ func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 	}
 	s.mu.Unlock()
 
-	clashReady := running && s.ProbeClashAPI(ctx)
-	routeReady := running && dataplaneReady(ctx, s.cfg)
+	clashReady := probe && s.ProbeClashAPI(ctx)
+	routeReady := probe && s.checkDataplaneReady(ctx)
 	status := "degraded"
 	s.mu.Lock()
 	running = running && s.running && generation == s.generation && !s.stopped
-	if running && clashReady && routeReady && !s.managedPause && time.Since(s.startedAt) >= s.cfg.StabilityWindow {
+	dnsRunning := s.dns != nil && s.dns.running.Load()
+	safety := s.safetyLocked()
+	if s.escape != nil {
+		status = "escape_hatch"
+	} else if running && clashReady && routeReady && (!s.cfg.DNS.Enabled || dnsRunning) && !s.managedPause && time.Since(s.startedAt) >= s.cfg.StabilityWindow {
 		status = "ready"
 	}
 	s.mu.Unlock()
 
-	return map[string]any{
-		"ok":              running,
+	payload := map[string]any{
+		"ok":              running && status != "escape_hatch",
+		"dns_running":     dnsRunning,
 		"dataplane_ready": routeReady,
 		"status":          status,
 		"singbox": SingBoxProcessStatus{
@@ -771,6 +803,8 @@ func (s *Supervisor) HealthSnapshot(ctx context.Context) map[string]any {
 		},
 		"last_apply": lastApply,
 	}
+	maps.Copy(payload, safety)
+	return payload
 }
 
 func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
@@ -810,7 +844,7 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 		lkgAvailable = true
 	}
 
-	return map[string]any{
+	payload := map[string]any{
 		"network_topology": topology,
 		"ha_vips":          topology.HAVIPs,
 		"agent_version":    agentVersion,
@@ -826,6 +860,8 @@ func (s *Supervisor) InfoSnapshot(agentVersion, arch string) map[string]any {
 			Overlay:      overlay,
 		},
 	}
+	maps.Copy(payload, s.EscapeHatchSnapshot())
+	return payload
 }
 
 func (s *Supervisor) CurrentOverlay() ConfigOverlaySummary {

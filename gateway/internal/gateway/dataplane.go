@@ -14,10 +14,11 @@ import (
 // DataplaneHook manages optional invocations of the dataplane script (apply / clear).
 // When NetworkMode is "none" or the script path is not present on disk, hooks skip cleanly.
 type DataplaneHook struct {
-	ScriptPath  string
-	NetworkMode string
-	Logs        *LogBuffer
-	Timeout     time.Duration
+	ScriptPath   string
+	NetworkMode  string
+	Logs         *LogBuffer
+	Timeout      time.Duration
+	EnvOverrides map[string]string
 }
 
 func NewDataplaneHook(scriptPath string, logs *LogBuffer) *DataplaneHook {
@@ -60,6 +61,9 @@ func (d *DataplaneHook) Run(ctx context.Context, action string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(tctx, d.ScriptPath, action)
+	if len(d.EnvOverrides) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), d.EnvOverrides)
+	}
 	// Cancel ip/nft children with their shell so no delayed mutation races clear.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -93,4 +97,18 @@ func (d *DataplaneHook) Run(ctx context.Context, action string) error {
 		d.Logs.Append("agent", "info", msg)
 	}
 	return nil
+}
+
+func mergeEnv(env []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(env)+len(overrides))
+	for _, item := range env {
+		key, _, _ := strings.Cut(item, "=")
+		if _, replaced := overrides[key]; !replaced {
+			out = append(out, item)
+		}
+	}
+	for key, value := range overrides {
+		out = append(out, key+"="+value)
+	}
+	return out
 }

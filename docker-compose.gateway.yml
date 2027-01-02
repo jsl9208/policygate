@@ -38,15 +38,15 @@ services:
       GATEWAY_CTL_TOKEN_PREV_FILE: "${GATEWAY_CTL_TOKEN_PREV_FILE:+/run/secrets/gateway-ctl/previous}"
       GATEWAY_CTL_LISTEN: "${GATEWAY_CTL_LISTEN:-0.0.0.0:9096}"
       GATEWAY_DATAPLANE_SCRIPT: /usr/local/libexec/policygate-dataplane.sh
-      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:-none}"
+      GATEWAY_NETWORK_MODE: "${GATEWAY_NETWORK_MODE:?请传入 --env-file .env.gateway，或显式导出 GATEWAY_NETWORK_MODE=none|side_router|pbr_return}"
       GATEWAY_PROXY_ENGINE: "${GATEWAY_PROXY_ENGINE:-tproxy}"
-      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-eth0}"
+      GATEWAY_LAN_IFACE: "${GATEWAY_LAN_IFACE:-auto}"
       GATEWAY_TRANSIT_IFACE: "${GATEWAY_TRANSIT_IFACE:-}"
       GATEWAY_PBR_GW: "${GATEWAY_PBR_GW:-}"
       # Unset inherits GATEWAY_PBR_GW; explicit empty string opts out of peer DNS probe DNAT.
       PBR_PEER_IP: "${PBR_PEER_IP-${GATEWAY_PBR_GW:-}}"
-      GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-192.168.1.0/24}"
-      GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-192.168.1.3}"
+      GATEWAY_LAN_SUBNET: "${GATEWAY_LAN_SUBNET:-}"
+      GATEWAY_LAN_IP: "${GATEWAY_LAN_IP:-}"
       # Leave unset so the dataplane automatically targets built-in :53 DNS (or legacy 1053 when disabled).
       GATEWAY_DNS_PORT: "${GATEWAY_DNS_PORT:-}"
       GATEWAY_BUILTIN_DNS_ENABLED: "${GATEWAY_BUILTIN_DNS_ENABLED:-1}"
