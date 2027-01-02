@@ -812,7 +812,7 @@ fetch_official_sums() {
             return 0
         fi
     fi
-    curl -q -fsSL --noproxy '*' --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 "$url" -o "$dst" 2>/dev/null
+    curl -q -fsSL --noproxy '*' --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 "$url" -o "$dst"
 }
 
 fetch_official_singbox_release() {
@@ -827,7 +827,7 @@ fetch_official_singbox_release() {
         fi
     fi
     curl -q -fsSL --noproxy '*' --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --retry 2 \
-        -H 'Accept: application/vnd.github+json' -H 'User-Agent: PolicyGate-Updater' "$url" -o "$dst" 2>/dev/null
+        -H 'Accept: application/vnd.github+json' -H 'User-Agent: PolicyGate-Updater' "$url" -o "$dst"
 }
 
 # 从官方 GitHub Release JSON 的 assets[] 中提取目标资产的 sha256 digest（纯 awk 括号深度解析，兼容 gawk/mawk，不依赖 jq/python3）。
@@ -967,7 +967,7 @@ write_kernel_failure_status() {
 }
 
 write_app_failure_status() {
-    local action=$1 target=$2 log_file=$3
+    local action=$1 target=$2 log_file=$3 interrupted=${4:-0}
     local rolled=false err_line=""
     if [[ $action == upgrade ]]; then
         if [[ -n $log_file && -f $log_file ]]; then
@@ -977,21 +977,39 @@ write_app_failure_status() {
             err_line=$(grep -E 'PolicyGate:|Activation failed|Rollback healthy|failed readiness' "$log_file" | tail -n 1 || true)
             [[ -n $err_line ]] || err_line=$(tail -n 1 "$log_file" || true)
         fi
-        [[ -n $err_line ]] || err_line="升级执行异常中断，请查看 journalctl -u policygate-updater"
+        if [[ -z $err_line ]]; then
+            if [[ $interrupted == 1 ]]; then
+                err_line="升级执行异常中断，请查看 journalctl -u policygate-updater"
+            else
+                err_line="升级执行失败，请查看 journalctl -u policygate-updater"
+            fi
+        fi
         err_line=${err_line:0:220}
         if [[ $rolled == true ]]; then
             write_status "$req_id" "upgrade" "failed" "$target" 0 "新版本健康检查未通过，已自动回退到上一版本" "$req_source" true "$err_line"
+        elif [[ $interrupted == 1 ]]; then
+            write_status "$req_id" "upgrade" "failed" "$target" 0 "升级异常中断，状态未知，请检查服务状态与 journalctl -u policygate-updater" "$req_source" false "$err_line"
         else
-            write_status "$req_id" "upgrade" "failed" "$target" 0 "升级失败或异常中断，服务保持原版本不变" "$req_source" false "$err_line"
+            write_status "$req_id" "upgrade" "failed" "$target" 0 "升级失败，服务保持原版本不变" "$req_source" false "$err_line"
         fi
     else
         if [[ -n $log_file && -f $log_file ]]; then
             err_line=$(grep -E 'PolicyGate:|Snapshot damaged|failed readiness' "$log_file" | tail -n 1 || true)
             [[ -n $err_line ]] || err_line=$(tail -n 1 "$log_file" || true)
         fi
-        [[ -n $err_line ]] || err_line="回退执行异常中断，请查看 journalctl -u policygate-updater"
+        if [[ -z $err_line ]]; then
+            if [[ $interrupted == 1 ]]; then
+                err_line="回退执行异常中断，请查看 journalctl -u policygate-updater"
+            else
+                err_line="回退执行失败，请查看 journalctl -u policygate-updater"
+            fi
+        fi
         err_line=${err_line:0:220}
-        write_status "$req_id" "rollback" "failed" "$target" 0 "版本回退失败或异常中断" "$req_source" false "$err_line"
+        if [[ $interrupted == 1 ]]; then
+            write_status "$req_id" "rollback" "failed" "$target" 0 "版本回退异常中断，状态未知，请检查服务状态与 journalctl -u policygate-updater" "$req_source" false "$err_line"
+        else
+            write_status "$req_id" "rollback" "failed" "$target" 0 "版本回退失败" "$req_source" false "$err_line"
+        fi
     fi
 }
 
@@ -1008,10 +1026,10 @@ cleanup() {
                 write_kernel_failure_status "$req_action" "${current_target_tag:-$req_version}" "$run_log" || :
                 ;;
             upgrade)
-                write_app_failure_status "upgrade" "${req_version}" "$run_log" || :
+                write_app_failure_status "upgrade" "${req_version}" "$run_log" 1 || :
                 ;;
             rollback)
-                write_app_failure_status "rollback" "${req_snapshot}" "$run_log" || :
+                write_app_failure_status "rollback" "${req_snapshot}" "$run_log" 1 || :
                 ;;
         esac
     fi
@@ -1093,19 +1111,7 @@ if [[ $req_action == upgrade ]]; then
         write_status "$req_id" "upgrade" "succeeded" "$req_version" 100 "更新完成" "$req_source" false ""
         exit 0
     else
-        rolled=false
-        if grep -Fq "Rollback healthy" "$run_log"; then
-            rolled=true
-        fi
-        err_line=$(grep -E 'PolicyGate:|Activation failed|Rollback healthy|failed readiness' "$run_log" | tail -n 1 || true)
-        [[ -n $err_line ]] || err_line=$(tail -n 1 "$run_log" || true)
-        [[ -n $err_line ]] || err_line="升级执行失败，请查看 journalctl -u policygate-updater"
-        err_line=${err_line:0:220}
-        if [[ $rolled == true ]]; then
-            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "新版本健康检查未通过，已自动回退到上一版本" "$req_source" true "$err_line"
-        else
-            write_status "$req_id" "upgrade" "failed" "$req_version" 0 "升级失败，服务保持原版本不变" "$req_source" false "$err_line"
-        fi
+        write_app_failure_status "upgrade" "$req_version" "$run_log"
         exit 1
     fi
 elif [[ $req_action == rollback ]]; then
@@ -1118,11 +1124,7 @@ elif [[ $req_action == rollback ]]; then
         write_status "$req_id" "rollback" "succeeded" "$req_snapshot" 100 "已无损回退至历史快照" "$req_source" true ""
         exit 0
     else
-        err_line=$(grep -E 'PolicyGate:|Snapshot damaged|failed readiness' "$run_log" | tail -n 1 || true)
-        [[ -n $err_line ]] || err_line=$(tail -n 1 "$run_log" || true)
-        [[ -n $err_line ]] || err_line="回退执行失败，请查看 journalctl -u policygate-updater"
-        err_line=${err_line:0:220}
-        write_status "$req_id" "rollback" "failed" "$req_snapshot" 0 "版本回退失败" "$req_source" false "$err_line"
+        write_app_failure_status "rollback" "$req_snapshot" "$run_log"
         exit 1
     fi
 elif [[ $req_action == kernel_upgrade ]]; then

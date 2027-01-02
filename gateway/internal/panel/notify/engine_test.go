@@ -295,16 +295,26 @@ func TestSysupdateEventsWhitelistAndDelivery(t *testing.T) {
 		}
 	}
 
-	// 2. Legacy persisted config without the new keys must inherit true on load/GET.
+	// 2. Legacy persisted config without the new keys must inherit true on disk reload and fresh Engine startup.
 	if err := store.WriteJSON(filepath.Join(e.state.SecretsDir, configFile), M{
-		"events": M{"gateway_health": true},
+		"events": M{"gateway_health": false},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.Reload(); err != nil {
+		t.Fatalf("reload legacy config: %v", err)
+	}
 	gotCfg := call(t, m, "GET", "config", "", 200)
 	gotEvents := api.Obj(gotCfg["events"])
-	if gotEvents["sysupdate_succeeded"] != true || gotEvents["sysupdate_rolled_back"] != true {
-		t.Fatalf("legacy config did not inherit enabled sysupdate events: %v", gotEvents)
+	if gotEvents["gateway_health"] != false || gotEvents["sysupdate_succeeded"] != true || gotEvents["sysupdate_rolled_back"] != true {
+		t.Fatalf("reloaded legacy config did not merge persisted and new sysupdate events: %v", gotEvents)
+	}
+	fresh := New(e.state)
+	freshMux := http.NewServeMux()
+	fresh.Register(freshMux)
+	freshEvents := api.Obj(call(t, freshMux, "GET", "config", "", 200)["events"])
+	if freshEvents["gateway_health"] != false || freshEvents["sysupdate_succeeded"] != true || freshEvents["sysupdate_rolled_back"] != true {
+		t.Fatalf("new Engine did not merge persisted and new sysupdate events: %v", freshEvents)
 	}
 
 	// 3. Emit + Run must deliver both sysupdate events to configured webhook.

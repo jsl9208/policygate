@@ -175,14 +175,14 @@ func TestLocalProbeRunsOutsideLockAndCoalesces(t *testing.T) {
 
 	const workers = 8
 	results := make([]api.M, workers)
+	launched := make(chan struct{}, workers-1)
+	followerDone := make(chan int, workers-1)
 	var wg sync.WaitGroup
-	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			results[idx] = k.Resolve(true, false)
-		}(i)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0] = k.Resolve(true, false)
+	}()
 
 	select {
 	case <-started:
@@ -190,24 +190,19 @@ func TestLocalProbeRunsOutsideLockAndCoalesces(t *testing.T) {
 		t.Fatal("timed out waiting for probe to start")
 	}
 
-	// Wait until all remaining workers have joined the in-flight probe call so
-	// singleflight coalescing is verified deterministically under heavy load.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		k.mu.Lock()
-		joined := 0
-		if k.localProbe != nil {
-			joined = k.localProbe.waiters
-		}
-		k.mu.Unlock()
-		if joined == workers-1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(release)
-			t.Fatalf("timed out waiting for %d followers to coalesce (joined=%d)", workers-1, joined)
-		}
-		time.Sleep(time.Millisecond)
+	// Launch concurrent followers while the first probe is in flight; they must
+	// coalesce onto the active call rather than spawning duplicate probes.
+	for i := 1; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			launched <- struct{}{}
+			results[idx] = k.Resolve(false, false)
+			followerDone <- idx
+		}(i)
+	}
+	for range workers - 1 {
+		<-launched
 	}
 
 	// While probeFn is blocked, lock-acquiring helpers must return immediately without stalling.
@@ -223,6 +218,14 @@ func TestLocalProbeRunsOutsideLockAndCoalesces(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		close(release)
 		t.Fatal("lock-acquiring methods blocked while local sing-box probe was in flight")
+	}
+
+	// Followers must still be waiting on the in-flight probe (not returning empty early).
+	select {
+	case idx := <-followerDone:
+		close(release)
+		t.Fatalf("follower %d returned before in-flight local probe finished", idx)
+	default:
 	}
 
 	close(release)
@@ -252,6 +255,8 @@ func TestInvalidateAndRefreshRejectsStaleInFlightLocalProbe(t *testing.T) {
 
 	oldStarted := make(chan struct{})
 	releaseOld := make(chan struct{})
+	newStarted := make(chan struct{})
+	releaseNew := make(chan struct{})
 	var callNum atomic.Int32
 	k := &Resolver{
 		State: &api.State{PolicyStore: st, Config: cfg, Settings: config.NewRuntimeSettingsStore(cfg, st)},
@@ -261,6 +266,8 @@ func TestInvalidateAndRefreshRejectsStaleInFlightLocalProbe(t *testing.T) {
 				<-releaseOld
 				return api.M{"detected_version": "1.13.0", "source": "local_panel", "tags_known": false, "tags": []string{}}
 			}
+			close(newStarted)
+			<-releaseNew
 			return api.M{"detected_version": "1.14.5", "source": "local_panel", "tags_known": false, "tags": []string{}}
 		},
 	}
@@ -276,29 +283,48 @@ func TestInvalidateAndRefreshRejectsStaleInFlightLocalProbe(t *testing.T) {
 		t.Fatal("timed out waiting for epoch-0 probe")
 	}
 
-	// InvalidateAndRefresh must advance epoch, bypass the stale epoch-0 call, and finish promptly.
+	// InvalidateAndRefresh must advance epoch and start epoch-1 probe without waiting on epoch-0.
 	refreshDone := make(chan api.M, 1)
 	go func() {
 		refreshDone <- k.InvalidateAndRefresh()
 	}()
+	select {
+	case <-newStarted:
+	case <-time.After(2 * time.Second):
+		close(releaseOld)
+		close(releaseNew)
+		t.Fatal("InvalidateAndRefresh blocked on stale epoch-0 local probe")
+	}
+
+	// Release the stale epoch-0 probe while epoch-1 is still in flight (k.checked == false).
+	// Stale epoch-0 must neither populate k.local nor leak its old version into the response.
+	close(releaseOld)
+	var staleRes api.M
+	select {
+	case staleRes = <-oldDone:
+	case <-time.After(2 * time.Second):
+		close(releaseNew)
+		t.Fatal("timed out waiting for stale epoch-0 caller to finish")
+	}
+	if staleRes["local_panel_version"] == "1.13.0" {
+		close(releaseNew)
+		t.Fatalf("stale epoch-0 probe leaked old version into snapshot during refresh window: %v", staleRes["local_panel_version"])
+	}
+
+	// Now allow epoch-1 probe to complete and verify fresh epoch-1 state is committed.
+	close(releaseNew)
 	var refreshed api.M
 	select {
 	case refreshed = <-refreshDone:
 	case <-time.After(2 * time.Second):
-		close(releaseOld)
-		t.Fatal("InvalidateAndRefresh blocked on stale epoch-0 local probe")
+		t.Fatal("timed out waiting for epoch-1 InvalidateAndRefresh")
 	}
 	if refreshed["local_panel_version"] != "1.14.5" || k.ProbeEpoch() != 1 {
-		close(releaseOld)
 		t.Fatalf("unexpected refreshed state: version=%v epoch=%d", refreshed["local_panel_version"], k.ProbeEpoch())
 	}
 
-	// Now allow the stale epoch-0 probe to complete; it must NOT overwrite epoch-1 cache.
-	close(releaseOld)
-	<-oldDone
-
 	after := k.Resolve(false, false)
 	if after["local_panel_version"] != "1.14.5" {
-		t.Fatalf("stale epoch-0 probe overwrote cached local version: got %v, want 1.14.5", after["local_panel_version"])
+		t.Fatalf("unexpected cached local version after refresh: got %v, want 1.14.5", after["local_panel_version"])
 	}
 }

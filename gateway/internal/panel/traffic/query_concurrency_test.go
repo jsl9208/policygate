@@ -1,13 +1,17 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -278,5 +282,77 @@ func TestWALReadWriteConcurrencyAndReadOnlyPool(t *testing.T) {
 	}
 	if totalAfter != 1300 {
 		t.Fatalf("totalAfter = %d, want 1300", totalAfter)
+	}
+}
+
+func TestOpenDBFallsBackToSingleConnectionWhenReadPoolFails(t *testing.T) {
+	cases := []struct {
+		name     string
+		failOpen bool
+	}{
+		{name: "readDB open error", failOpen: true},
+		{name: "readDB ping error", failOpen: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origOpen := openSQLite
+			defer func() { openSQLite = origOpen }()
+
+			var logBuf bytes.Buffer
+			origLog := log.Writer()
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(origLog)
+
+			calls := 0
+			openSQLite = func(driverName, dataSourceName string) (*sql.DB, error) {
+				calls++
+				if calls == 2 {
+					if tc.failOpen {
+						return nil, errors.New("simulated read pool open error")
+					}
+					// Opening an uncreatable read-only path succeeds lazily in sql.Open and fails on Ping().
+					return origOpen(driverName, "file:"+filepath.Join(t.TempDir(), "missing", "traffic_stats.db")+"?mode=ro")
+				}
+				return origOpen(driverName, dataSourceName)
+			}
+
+			c, _ := fullTrafficFixture(t, nil)
+			defer c.Close()
+
+			if c.db == nil {
+				t.Fatal("expected primary writer db to stay open")
+			}
+			if c.readDB != nil {
+				t.Fatal("expected failed readDB to be cleared to nil")
+			}
+			if c.reader() != c.db {
+				t.Fatal("expected reader() to fall back to primary single connection c.db")
+			}
+			if !strings.Contains(logBuf.String(), "falling back to single connection") {
+				t.Fatalf("expected warning log on read pool fallback, got %q", logBuf.String())
+			}
+
+			// Verify write flush and HTTP summary queries continue working on the single-connection fallback.
+			now := time.Now().UTC()
+			c.process(context.Background(), []any{
+				M{"id": "fb-1", "metadata": M{"host": "fallback.example", "sourceIP": "192.0.2.25"}, "upload": 120, "download": 380, "chains": []any{"DIRECT"}},
+			}, now)
+			if err := c.flush(now); err != nil {
+				t.Fatalf("flush failed on fallback db: %v", err)
+			}
+
+			mux := http.NewServeMux()
+			c.Register(mux)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/traffic/summary?range=24h&scope=all", nil))
+			var out M
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+				t.Fatalf("summary query failed on fallback db: %d %s", w.Code, w.Body.String())
+			}
+			if got := int64(api.Int(api.Obj(out["kpis"])["total_bytes"])); got != 500 {
+				t.Fatalf("total_bytes = %d, want 500", got)
+			}
+		})
 	}
 }

@@ -69,10 +69,8 @@ func probe(bin string) api.M {
 }
 
 type localProbeCall struct {
-	epoch   uint64
-	done    chan struct{}
-	res     api.M
-	waiters int
+	epoch uint64
+	done  chan struct{}
 }
 
 type Resolver struct {
@@ -175,18 +173,16 @@ func (k *Resolver) InvalidateAndRefresh() api.M {
 // ensureLocalProbe executes the local sing-box version probe outside k.mu and
 // coalesces concurrent probes for the same probeEpoch so callers do not block
 // unrelated lock holders or spawn duplicate subprocesses.
-func (k *Resolver) ensureLocalProbe(refresh bool) (api.M, bool) {
+func (k *Resolver) ensureLocalProbe(refresh bool) {
 	k.mu.Lock()
 	if !refresh && k.checked {
-		res := k.local
 		k.mu.Unlock()
-		return res, true
+		return
 	}
 	if call := k.localProbe; call != nil && call.epoch == k.probeEpoch {
-		call.waiters++
 		k.mu.Unlock()
 		<-call.done
-		return call.res, true
+		return
 	}
 	epoch := k.probeEpoch
 	bin := k.Config.SingBoxBin
@@ -201,7 +197,6 @@ func (k *Resolver) ensureLocalProbe(refresh bool) (api.M, bool) {
 	res := fn(bin)
 
 	k.mu.Lock()
-	call.res = res
 	if k.probeEpoch == epoch {
 		k.local = res
 		k.checked = true
@@ -211,7 +206,6 @@ func (k *Resolver) ensureLocalProbe(refresh bool) (api.M, bool) {
 	}
 	k.mu.Unlock()
 	close(call.done)
-	return res, true
 }
 
 // CachedFeature compares drafts with the last confirmed target state. Expiry
@@ -228,10 +222,8 @@ func CachedCompat(s *api.State) api.M {
 }
 
 func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
-	var probedLocal api.M
-	hasProbedLocal := false
 	if !cachedOnly {
-		probedLocal, hasProbedLocal = k.ensureLocalProbe(refresh)
+		k.ensureLocalProbe(refresh)
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -249,9 +241,6 @@ func (k *Resolver) snapshot(refresh, cachedOnly bool) api.M {
 		p = nil
 	}
 	localMap := k.local
-	if !k.checked && hasProbedLocal {
-		localMap = probedLocal
-	}
 	p, warning, hasStandby := k.poolCaps(p)
 	source := api.Or(api.S(p, "source"), "native_agent_live")
 	detected, _ := version(api.S(p, "detected_version"))

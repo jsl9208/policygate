@@ -137,7 +137,7 @@ func TestUpdaterDirectFallbackNoProxyAndRedactsStderr(t *testing.T) {
 		t.Skip("linux amd64/arm64 required")
 	}
 
-	t.Run("upgrade fetch_official_sums uses --noproxy * and silences stderr credentials", func(t *testing.T) {
+	t.Run("upgrade fetch_official_sums uses --noproxy * and redacts proxied stderr", func(t *testing.T) {
 		box := newUpdaterSandbox(t)
 		if err := os.WriteFile(box.manageBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
@@ -182,7 +182,6 @@ if [[ $has_noproxy != 1 ]]; then
   echo "curl: (56) hijacked by HTTPS_PROXY http://env-user:env-pass@proxy.example.invalid:3128" >&2
   exit 56
 fi
-echo "curl: noisy diagnostic http://env-user:env-pass@proxy.example.invalid:3128" >&2
 printf '%s  %s\n' > "$out_file"
 exit 0
 `, curlLog, pkgHex, pkgName)
@@ -221,7 +220,7 @@ exit 0
 		}
 	})
 
-	t.Run("kernel_upgrade fetch_official_singbox_release uses --noproxy * and silences stderr", func(t *testing.T) {
+	t.Run("kernel_upgrade fetch_official_singbox_release uses --noproxy * and preserves direct stderr diagnostics", func(t *testing.T) {
 		box := newUpdaterSandbox(t)
 		if err := os.WriteFile(box.manageBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
@@ -243,12 +242,31 @@ exit 0
 		}
 
 		curlLog := filepath.Join(box.root, "curl.log")
-		// Both proxy and direct fallback fail with noisy credential stderr; we assert
-		// --noproxy * was passed on fallback and zero credentials leak to stdout/stderr.
+		// Proxied call emits credential-bearing error (must be silenced via 2>/dev/null);
+		// direct --noproxy * fallback emits DNS diagnostic (must be preserved on stderr).
 		mockCurl := fmt.Sprintf(`#!/usr/bin/env bash
 printf 'ARGS: %%s\n' "$*" >> %q
-echo "curl: (56) proxy failure http://kcfg-user:kcfg-pass@proxy.example.invalid:3128 http://kenv-user:kenv-pass@proxy.example.invalid:3128" >&2
-exit 56
+use_cfg=0
+has_noproxy=0
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -K) use_cfg=1; shift 2 ;;
+    --noproxy)
+      if [[ ${2:-} == "*" ]]; then has_noproxy=1; fi
+      shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ $use_cfg == 1 ]]; then
+  echo "curl: (56) proxy failure http://kcfg-user:kcfg-pass@proxy.example.invalid:3128" >&2
+  exit 56
+fi
+if [[ $has_noproxy != 1 ]]; then
+  echo "curl: (56) hijacked by env proxy http://kenv-user:kenv-pass@proxy.example.invalid:3128" >&2
+  exit 56
+fi
+echo "curl: (6) Could not resolve host: api.github.com" >&2
+exit 6
 `, curlLog)
 		if err := os.WriteFile(filepath.Join(box.mockBinDir, "curl"), []byte(mockCurl), 0o700); err != nil {
 			t.Fatal(err)
@@ -274,6 +292,9 @@ exit 56
 			if strings.Contains(string(out), leaked) {
 				t.Fatalf("stderr leaked credential token %q: %s", leaked, string(out))
 			}
+		}
+		if !strings.Contains(string(out), "Could not resolve host: api.github.com") {
+			t.Fatalf("expected direct-fallback DNS error to be preserved on stderr, got: %s", string(out))
 		}
 		logBytes, err := os.ReadFile(curlLog)
 		if err != nil {
@@ -329,6 +350,9 @@ func TestUpdaterCleanupWritesFailedStatusOnAppInterruption(t *testing.T) {
 		st := box.readStatus(t)
 		if st.ID != "req_term_upg" || st.Action != "upgrade" || st.State != "failed" || st.Target != "v2.2.0" || st.RolledBack {
 			t.Fatalf("expected failed upgrade status on SIGTERM, got %+v (out=%s)", st, out.String())
+		}
+		if !strings.Contains(st.Message, "状态未知") || !strings.Contains(st.Message, "journalctl -u policygate-updater") || strings.Contains(st.Message, "保持原版本不变") {
+			t.Fatalf("interrupted upgrade without Rollback healthy must report unknown state, got %q", st.Message)
 		}
 	})
 
@@ -398,6 +422,9 @@ func TestUpdaterCleanupWritesFailedStatusOnAppInterruption(t *testing.T) {
 		if st.ID != "req_sete_1" || st.Action != "upgrade" || st.State != "failed" || st.Target != "v2.2.2" {
 			t.Fatalf("expected cleanup to write failed status on set -e exit, got %+v", st)
 		}
+		if !strings.Contains(st.Message, "状态未知") || strings.Contains(st.Message, "保持原版本不变") {
+			t.Fatalf("unexpected set -e interrupted message: %q", st.Message)
+		}
 	})
 
 	t.Run("rollback SIGTERM writes failed status", func(t *testing.T) {
@@ -425,6 +452,9 @@ func TestUpdaterCleanupWritesFailedStatusOnAppInterruption(t *testing.T) {
 		st := box.readStatus(t)
 		if st.ID != "req_term_snap" || st.Action != "rollback" || st.State != "failed" || st.Target != snap {
 			t.Fatalf("expected failed rollback status on SIGTERM, got %+v", st)
+		}
+		if !strings.Contains(st.Message, "状态未知") || !strings.Contains(st.Message, "journalctl -u policygate-updater") {
+			t.Fatalf("interrupted rollback must report unknown state, got %q", st.Message)
 		}
 	})
 
