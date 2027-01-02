@@ -1211,6 +1211,8 @@ class SmokeRunner:
         preflight = subprocess.run(
             [
                 str(upgrade_script),
+                "--env-file",
+                ".env.stack.example",
                 "--image",
                 img_repo,
                 "--target-tag",
