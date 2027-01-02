@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/internal/panel/rulesets"
 	"policygate/gateway/internal/panel/store"
@@ -405,7 +406,7 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			res["policy"] = p
 			res["raw_yaml"] = raw
 			inventory, errNodes := nodeparser.SnapshotWithSources(s)
-			compiled := compile(p, &inventory)
+			compiled := compile(p, &inventory, kernelcaps.CachedCompat(s))
 			if errNodes != nil {
 				compiled.bad("节点读取失败")
 				compiled.OK = false
@@ -646,7 +647,7 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 	return res, nil
 }
 
-func resolve(p api.M, t string, nodes []api.M, client string) api.M {
+func resolve(p api.M, t string, nodes []api.M, client string, targetCompat ...any) api.M {
 	regions, scenes, nodeByTag := map[string]api.M{}, map[string]api.M{}, map[string]api.M{}
 	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
 		regions[api.S(api.Obj(x), "name")] = api.Obj(x)
@@ -675,14 +676,14 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 			for _, rawOpt := range api.Strings(s["options"]) {
 				o := norm(rawOpt)
 				if regions[o] != nil {
-					if len(nodeparser.Match(regions[o], nodes, client)) > 0 {
+					if len(nodeparser.Match(regions[o], nodes, client, targetCompat...)) > 0 {
 						t = o
 						break
 					}
 					continue
 				}
 				if scenes[o] == nil && o != direct && o != "REJECT" && o != manual && o != auto {
-					if n := nodeByTag[o]; n != nil && nodeparser.Compat(n)[client] == true {
+					if n := nodeByTag[o]; n != nil && nodeparser.Compat(n, targetCompat...)[client] == true {
 						t = o
 						break
 					}
@@ -699,7 +700,7 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 			break
 		}
 		if regions[t] != nil || t == manual || t == auto {
-			a := nodeparser.Match(regions[t], nodes, client)
+			a := nodeparser.Match(regions[t], nodes, client, targetCompat...)
 			if len(a) == 0 && regions[t] == nil {
 				a = []string{"DIRECT"}
 			}
@@ -841,8 +842,8 @@ func ForPublish(p api.M, nodes []api.M) Result {
 }
 
 // ForPublishInventory preserves final tag provenance throughout preflight.
-func ForPublishInventory(p api.M, inventory nodeparser.Inventory) Result {
-	c := compile(p, &inventory)
+func ForPublishInventory(p api.M, inventory nodeparser.Inventory, targetCompat ...any) Result {
+	c := compile(p, &inventory, targetCompat...)
 	_, issues := analyze(p)
 	for _, m := range issues {
 		if m["severity"] == "error" {
