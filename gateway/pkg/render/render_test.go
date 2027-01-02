@@ -2021,7 +2021,7 @@ func TestRemoteAccessAllowDomainTargets(t *testing.T) {
 					"bind_address": "198.51.100.4",
 					"users":        []map[string]any{{"name": "ra-u-a", "secret": "trojan-secret-0123456789"}},
 					"scope":        "lan_only",
-					"lan_cidrs":    []string{"192.168.10.0/24"},
+					"lan_cidrs":    []string{"192.168.1.0/24"},
 				},
 				{
 					"tag":                   "ra-exit-dom",
@@ -2030,7 +2030,7 @@ func TestRemoteAccessAllowDomainTargets(t *testing.T) {
 					"bind_address":          "198.51.100.5",
 					"users":                 []map[string]any{{"name": "ra-u-b", "secret": "anytls-secret-0123456789"}},
 					"scope":                 "lan_direct_exit",
-					"lan_cidrs":             []string{"192.168.50.0/24"},
+					"lan_cidrs":             []string{"172.28.10.0/24"},
 					"allowed_gateway_ports": []int{8080},
 					"allow_domain_targets":  true,
 				},
@@ -2041,7 +2041,7 @@ func TestRemoteAccessAllowDomainTargets(t *testing.T) {
 					"bind_address":         "198.51.100.6",
 					"users":                []map[string]any{{"name": "ra-u-c", "secret": "trojan-secret-9876543210"}},
 					"scope":                "lan_direct_exit",
-					"lan_cidrs":            []string{"192.168.60.0/24"},
+					"lan_cidrs":            []string{"172.28.90.0/24"},
 					"allow_domain_targets": false,
 				},
 			},
@@ -2091,9 +2091,9 @@ func TestRemoteAccessAllowDomainTargets(t *testing.T) {
 			t.Fatalf("unexpected multi-endpoint ACL layout: rules[0]=%v rules[1]=%v rules[2]=%v rules[7]=%v rules[14]=%v", rules[0], rules[1], rules[2], rules[7], rules[14])
 		}
 		active := []endpoint{
-			{tag: "ra-lan-only", lanCIDRs: []string{"192.168.10.0/24"}},
-			{tag: "ra-exit-dom", exit: true, exitDomain: true, lanCIDRs: []string{"192.168.50.0/24"}},
-			{tag: "ra-exit-nodom", exit: true, exitDomain: false, lanCIDRs: []string{"192.168.60.0/24"}},
+			{tag: "ra-lan-only", lanCIDRs: []string{"192.168.1.0/24"}},
+			{tag: "ra-exit-dom", exit: true, exitDomain: true, lanCIDRs: []string{"172.28.10.0/24"}},
+			{tag: "ra-exit-nodom", exit: true, exitDomain: false, lanCIDRs: []string{"172.28.90.0/24"}},
 		}
 		runCheck := func(doc obj) (panicked bool) {
 			defer func() {
@@ -2133,7 +2133,7 @@ func TestRemoteAccessAllowDomainTargets(t *testing.T) {
 				r.set("ip_cidr", kept)
 			}},
 			{"missing exit ip_is_private", func(doc obj) { doc.sub("route").objects("rules")[9].del("ip_is_private") }},
-			{"ra-exit overlaps lan_cidrs", func(doc obj) { doc.sub("route").objects("rules")[10].set("ip_cidr", []any{"192.168.50.0/24"}) }},
+			{"ra-exit overlaps lan_cidrs", func(doc obj) { doc.sub("route").objects("rules")[10].set("ip_cidr", []any{"172.28.10.0/24"}) }},
 			{"ra-exit contains 0.0.0.0/0", func(doc obj) { doc.sub("route").objects("rules")[11].set("ip_cidr", []any{"0.0.0.0/0"}) }},
 			{"ra-exit contains domain_regex", func(doc obj) { doc.sub("route").objects("rules")[11].set("domain_regex", []any{".+"}) }},
 			{"missing udp domain reject", func(doc obj) { doc.sub("route").objects("rules")[1].set("network", "tcp") }},

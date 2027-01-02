@@ -77,7 +77,7 @@ func TestRemoteAccessExitDomainIntegration(t *testing.T) {
 				"bind_address":          "198.51.100.10",
 				"users":                 []map[string]any{{"name": "ra-u-tester", "secret": "trojan-integration-secret-0123"}},
 				"scope":                 "lan_direct_exit",
-				"lan_cidrs":             []string{"192.168.50.0/24"},
+				"lan_cidrs":             []string{"192.168.1.0/24"},
 				"allowed_gateway_ports": []int{8080},
 				"allow_domain_targets":  true,
 			}},
@@ -162,7 +162,7 @@ func TestRemoteAccessExitDomainIntegration(t *testing.T) {
 			return nil, false
 		case "lan.example.test":
 			if qtype == 1 {
-				return []net.IP{net.ParseIP("192.168.50.10")}, false
+				return []net.IP{net.ParseIP("192.168.1.10")}, false
 			}
 			return nil, false
 		case "gateway.example.test":
