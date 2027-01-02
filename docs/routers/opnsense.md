@@ -80,7 +80,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    - **Interface**：`TRANSIT_PG`；
    - **IP address**：`10.0.0.2`；
    - **Name**：`PolicyGate_GW`；
-   - **网关监控探针注意事项**：OPNsense 默认使用 `dpinger` 对网关发起 ICMP 监控。推荐将 `Monitor IP` 设为 `10.0.0.2`（直接探测 PolicyGate 中转口 ICMP），**不要**把监控 IP 设为公网 DNS（否则探针会被静态路由固定到中转口且在代理节点抖动时误判整条网关宕机）；若不希望自动摘除网关，可勾选 `Disable Gateway Action` 或按需勾选 `Disable Gateway Monitoring`。
+   - **网关监控与 Fail-Open 网关组设置**：OPNsense 默认使用 `dpinger` 对网关发起 ICMP 监控。推荐将 `Monitor IP` 设为 `10.0.0.2`（直接探测 PolicyGate 中转口 ICMP，双机 HA 填中转口浮动 VIP `10.0.0.250`），**不要**把监控 IP 设为公网 DNS（否则探针会被静态路由固定到中转口并在代理节点抖动时误判整条网关宕机）。启用 Fail-Open 时：**保持开启网关监控且不勾选 `Disable Gateway Action`**，随后进入 `System → Gateways → Group`（pfSense：`System → Routing → Gateway Groups`）新建网关组 **`PolicyGate_FailOpen`**（`Tier 1 = PolicyGate_GW`、`Tier 2 = WAN`、`Trigger Level = Member Down`），并在下方第 4 步让 LAN 策略路由规则的 `Gateway` **直接选择该网关组**（`Allow default gateway switching` 仅影响系统默认网关，不能替代策略规则显式选组）。仅在明确希望人工干预切换时才勾选 `Disable Gateway Action`。注意：`dpinger` 探测中转口 ICMP，若中转口仍通但仅代理进程失败仍需手动停规则；DNS 层仅在内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 以实际 VIP 归属验收），终端唯一 DNS 不可用时仍需恢复默认 DNS 并续租；上线前请在单台测试终端实测断路回退。
 3. **配置地址别名（避免破坏内网隔离并排除 PolicyGate 自身）**：
    - 路径：`Firewall → Aliases → Add`；
    - 新建 **`LOCAL_NETS`**（类型 `Network(s)`）：填入 `192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`（及你自定义的本地网段）；
@@ -90,7 +90,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    - **严禁**把宽泛的「`Pass LAN net → LOCAL_NETS`」置顶到你原有的 `Block / Reject` 或 VLAN 隔离规则之上（OPNsense / pfSense 按自上而下首次命中生效，置顶宽泛 Pass 会直接绕过既有的内网隔离策略！）；
    - **正确位置**：完整保留所有既有拦截、VLAN 隔离与管理访问规则不动，仅在**原本允许 LAN 上网的 `Default allow LAN to any` 规则正上方**添加以下规则：
      - **（全网放量前必加）PolicyGate 自身直通**：Action `Pass`，Source `PG_HOST`（`192.168.1.2`），Destination `Invert` 勾选 + `LOCAL_NETS`（即 `!LOCAL_NETS`），Gateway **`default`**（防止 PolicyGate 自身出站流量回环进入 PBR）；
-     - **策略路由引流规则（先单机灰度）**：Action `Pass`，Source 先填单台测试终端 `192.168.1.100/32`（验证通过后放量时改为受控终端别名或 `LAN net`，因上方已先匹配 `PG_HOST` 走 `default` 所以不会造成自指回环），Destination 勾选 **`Invert`（反选）+ `LOCAL_NETS`**（仅非本地公网流量命中本规则；访问路由器管理页、NAS 和跨 VLAN 流量继续交给原有隔离与默认路由规则处理），**Gateway** 选择 **`PolicyGate_GW`**。
+     - **策略路由引流规则（先单机灰度）**：Action `Pass`，Source 先填单台测试终端 `192.168.1.100/32`（验证通过后放量时改为受控终端别名或 `LAN net`，因上方已先匹配 `PG_HOST` 走 `default` 所以不会造成自指回环），Destination 勾选 **`Invert`（反选）+ `LOCAL_NETS`**（仅非本地公网流量命中本规则；访问路由器管理页、NAS 和跨 VLAN 流量继续交给原有隔离与默认路由规则处理），**Gateway** 选择上一步创建的 **`PolicyGate_FailOpen`** 网关组（若未启用 Fail-Open 网关组，则选单个 `PolicyGate_GW`）。
    - **收紧 `TRANSIT_PG` 接口规则（切勿放开 `any → LAN net`）**：
      - 进入 `Firewall → Rules → TRANSIT_PG`；
      - 终端出向走 `PolicyGate_GW` 时 pf 已自动建立状态表允许对称回程包，**不要**新增宽泛的 `Pass Source: any → Destination: LAN net`；

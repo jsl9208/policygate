@@ -869,6 +869,19 @@ export type GatewayPoolSyncState =
 export type GatewayPoolRole = "primary" | "standby";
 export type GatewayPoolTransport = "uds" | "http" | "ssh";
 
+export type GatewayEscapeHatchKind = "dataplane" | "singbox" | "config";
+
+export interface GatewaySafetyStatus {
+  lkg_env_fallback: boolean;
+  lkg_env_missing_fields?: string[];
+  lkg_env_saved_at?: string;
+  escape_hatch: boolean;
+  escape_hatch_kind?: GatewayEscapeHatchKind;
+  escape_hatch_reason?: string;
+  escape_hatch_since?: string;
+  escape_hatch_upstreams?: string[];
+}
+
 export interface GatewayPoolStatus {
   reachable: boolean;
   singbox_running: boolean;
@@ -881,6 +894,9 @@ export interface GatewayPoolStatus {
   last_checked_at: string | null;
   last_error: string;
   sync_state: GatewayPoolSyncState;
+  gateway_safety?: GatewaySafetyStatus | null;
+  lkg_env_fallback?: boolean;
+  escape_hatch?: boolean;
 }
 
 export interface GatewayPoolEntry {
@@ -1164,6 +1180,7 @@ export interface PanelStatus {
   };
   gateway?: GatewayMetadata | null;
   gateway_kernel?: GatewayKernelSummary | null;
+  gateway_safety?: GatewaySafetyStatus | null;
   features?: FeatureFlags;
 }
 
@@ -1874,6 +1891,8 @@ export interface BuiltinDnsStatus {
   upstream?: string;
   fallback_upstreams?: string[];
   primary_degraded?: boolean;
+  escape_hatch?: boolean;
+  escape_hatch_upstreams?: string[];
   upstreams_source?: "env" | "file";
   max_fallback_upstreams?: number;
   rewrites_count?: number;
@@ -1982,6 +2001,8 @@ export interface DnsStatusResponse {
   upstream?: string;
   fallback_upstreams?: string[];
   primary_degraded?: boolean;
+  escape_hatch?: boolean;
+  escape_hatch_upstreams?: string[];
   upstreams_source?: "env" | "file";
   max_fallback_upstreams?: number;
   rewrites_count?: number;
@@ -2184,6 +2205,16 @@ export interface RuntimeSettingsResponse {
 export interface NativeGatewayHealthSummary {
   ok?: boolean;
   status?: string;
+  dns_running?: boolean;
+  dataplane_ready?: boolean;
+  lkg_env_fallback?: boolean;
+  lkg_env_missing_fields?: string[];
+  lkg_env_saved_at?: string;
+  escape_hatch?: boolean;
+  escape_hatch_kind?: GatewayEscapeHatchKind;
+  escape_hatch_reason?: string;
+  escape_hatch_since?: string;
+  escape_hatch_upstreams?: string[];
   singbox?: {
     running?: boolean;
     pid?: number;
@@ -2213,6 +2244,7 @@ export interface GatewayTestResponse {
   proxy_engine?: string | null;
   lkg_available?: boolean;
   health?: NativeGatewayHealthSummary | null;
+  gateway_safety?: GatewaySafetyStatus | null;
   clash_api_ok?: boolean | null;
   error: string | null;
 }
@@ -2256,6 +2288,7 @@ export interface GatewayOverlayDetectResponse {
   lkg_available?: boolean;
   commit_sha?: string;
   health?: NativeGatewayHealthSummary | null;
+  gateway_safety?: GatewaySafetyStatus | null;
   error: string | null;
 }
 

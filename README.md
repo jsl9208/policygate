@@ -11,7 +11,7 @@
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00add8)](gateway/go.mod)
 [![Platform](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-64748b)](docs/INSTALL-MANUAL.md)
 
-[核心特性](#核心特性) · [工作流程](#工作流程) · [界面预览](#界面预览) · [配合 AI 助手使用](#配合-ai-助手使用) · [快速部署](#快速部署) · [路由器配置与文档](#路由器配置与文档)
+[核心特性](#核心特性) · [工作流程](#工作流程) · [界面预览](#界面预览) · [配合 AI 助手使用](#配合-ai-助手使用) · [快速部署](#快速部署) · [断网 30 秒急救卡](#断网-30-秒急救卡) · [路由器配置与文档](#路由器配置与文档)
 
 <br />
 
@@ -157,6 +157,17 @@ PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
 # Linux 原生 systemd 分离模式：仅升级面板二进制，保持网关在线
 sudo policygate-manage upgrade --panel-only
 ```
+
+### 断网 30 秒急救卡
+
+先恢复局域网正常上网，再从容排查日志和配置（Web 面板右上角 `?` 图标也内置了纯离线版急救卡）：
+
+1. **先在主路由恢复直连与可用 DNS**：用手机连上 Wi-Fi 打开主路由管理页 → 先关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或续租，确认能正常打开网站。
+2. **按需在宿主机回滚上一版本**：SSH 登录宿主机，按部署方式执行对应回滚命令：
+   - **Docker 部署（支持 `stack` / `aio` / `gateway`）**：`./scripts/upgrade-gateway.sh --rollback`（需在原部署目录、以创建快照的同一用户执行，自定义指针需带原 `--state-file`；恢复旧镜像、Compose 与环境文件可能覆盖后续改动，执行前注意备份；双机 HA 活动节点手动回滚前请先手动切走 VIP）
+   - **Linux 原生 systemd 部署**：`sudo policygate-manage rollback`（需存在匹配部署模式的既有备份，且会保留独立管理的 `sing-box` 内核）
+
+> 仅当网关内置 `:53` 正常监听且降级上游可达时，逃生舱才提供国内降级解析；容器停止、内置 DNS 未启用或上游不可达时，仍需按第 1 步恢复可用 DNS 并续租。主路由 Fail-Open 推荐设置与 3 分钟离线自救清单详见 [图文组网与断网自救手册](docs/NETWORKING-GUIDE.md#4-断网-30-秒急救卡与离线自救手册)。
 
 <details>
 <summary><strong>本地构建升级、AIO 迁移至双容器栈与 v1.x 原地升级</strong></summary>

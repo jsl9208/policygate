@@ -11,6 +11,7 @@ import {
   Gauge,
   HardDrive,
   Info,
+  LifeBuoy,
   Loader2,
   Network,
   Plus,
@@ -43,6 +44,7 @@ import type {
   DnsStatusResponse,
   FeatureFlags,
   GatewayPoolResponse,
+  GatewaySafetyStatus,
   HAStatus,
   RuntimeFallbackState,
   RuntimeGroup,
@@ -82,6 +84,13 @@ import {
   isGatewayWarnOrError,
   summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
+import {
+  buildOverviewSafetyBanner,
+  formatEscapeHatchUpstreams,
+  resolveOverviewGatewaySafety,
+  shouldSuppressOverviewOfflineBanner,
+  type OverviewSnapshotScope,
+} from "../utils/gatewaySafety";
 import { resolveOverviewKpiCardClassName } from "../utils/startup";
 
 interface OverviewProps {
@@ -89,7 +98,11 @@ interface OverviewProps {
   modeControl: ModeControl;
   animateEntrance?: boolean;
   features?: FeatureFlags;
+  gatewaySafety?: GatewaySafetyStatus | null;
+  primaryApiUrl?: string | null;
   onFeaturesRefreshed?: (features: FeatureFlags) => void;
+  onRefreshSafety?: () => void;
+  onOpenRescueGuide?: () => void;
   onGoConnections: () => void;
   onGoScenes: () => void;
   onGoDns: () => void;
@@ -280,7 +293,11 @@ export function Overview({
   modeControl,
   animateEntrance = true,
   features,
+  gatewaySafety,
+  primaryApiUrl,
   onFeaturesRefreshed,
+  onRefreshSafety,
+  onOpenRescueGuide,
   onGoConnections,
   onGoScenes,
   onGoDns,
@@ -290,11 +307,14 @@ export function Overview({
 }: OverviewProps) {
   const [subView, setSubView] = useState<"overview" | "logs">("overview");
   const [overview, setOverview] = useState<RuntimeOverview | null>(null);
+  const [overviewScope, setOverviewScope] = useState<OverviewSnapshotScope | null>(null);
   const [loadError, setLoadError] = useState("");
   const [dnsStatus, setDnsStatus] = useState<DnsStatusResponse | null>(null);
   const [dnsConfig, setDnsConfig] = useState<DnsConfigResponse | null>(null);
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
   const [gatewayPool, setGatewayPool] = useState<GatewayPoolResponse | null>(null);
+  const [poolLoaded, setPoolLoaded] = useState(false);
+  const [poolFailed, setPoolFailed] = useState(false);
   const [haStatus, setHaStatus] = useState<HAStatus | null>(null);
   const [switchingHaBack, setSwitchingHaBack] = useState(false);
   const [selectedGatewayId, setSelectedGatewayId] = useState<string>("");
@@ -370,6 +390,72 @@ export function Overview({
     () => (activePoolGatewayId ? gatewayPool?.gateways.find((g) => g.id === activePoolGatewayId) ?? null : null),
     [activePoolGatewayId, gatewayPool]
   );
+  const activePoolGatewayIdRef = useRef(activePoolGatewayId);
+  activePoolGatewayIdRef.current = activePoolGatewayId;
+  const haStandbyHolding = isHaStandbyHolding(haStatus);
+  const primaryPoolApiUrl = useMemo(() => {
+    const primary = gatewayPool?.gateways.find(
+      (g) => g.id === PRIMARY_GATEWAY_ID || g.role === "primary"
+    );
+    return primary?.api_url || null;
+  }, [gatewayPool]);
+  const effectiveSafety = useMemo(
+    () =>
+      resolveOverviewGatewaySafety({
+        primarySafety: gatewaySafety,
+        multiGateway,
+        poolFailed,
+        haStandbyHolding,
+        selectedGateway,
+        primaryApiUrl: primaryPoolApiUrl || primaryApiUrl,
+        overview,
+      }),
+    [
+      gatewaySafety,
+      multiGateway,
+      poolFailed,
+      haStandbyHolding,
+      selectedGateway,
+      primaryPoolApiUrl,
+      primaryApiUrl,
+      overview,
+    ]
+  );
+  const suppressDuplicateOfflineBanner = useMemo(
+    () =>
+      shouldSuppressOverviewOfflineBanner({
+        effectiveSafety,
+        multiGateway,
+        admin,
+        poolLoaded,
+        poolFailed,
+        haStandbyHolding,
+        selectedGateway,
+        primaryApiUrl,
+        primaryPoolApiUrl,
+        overview,
+        overviewScope,
+        activeTargetId: activePoolGatewayId,
+      }),
+    [
+      effectiveSafety,
+      multiGateway,
+      admin,
+      poolLoaded,
+      poolFailed,
+      haStandbyHolding,
+      selectedGateway,
+      primaryApiUrl,
+      primaryPoolApiUrl,
+      overview,
+      overviewScope,
+      activePoolGatewayId,
+    ]
+  );
+  const safetyBanner = useMemo(
+    () => buildOverviewSafetyBanner(effectiveSafety),
+    [effectiveSafety]
+  );
   const isInspectingStandby = Boolean(multiGateway && selectedGateway && selectedGateway.role === "standby");
   const scopedGatewayParam = multiGateway && selectedGatewayId ? selectedGatewayId : undefined;
   const diagKey = activePoolGatewayId || PRIMARY_GATEWAY_ID;
@@ -397,11 +483,13 @@ export function Overview({
   const fetchOverview = useCallback(async (silent = false, explicitGatewayId?: string) => {
     const generation = ++overviewGeneration.current;
     const gwId = explicitGatewayId !== undefined ? explicitGatewayId : selectedGatewayIdRef.current;
+    const activeIdAtFetch = gwId || activePoolGatewayIdRef.current || "";
     if (!silent) setRefreshingOverview(true);
     try {
       const ov = gwId ? await api.getRuntimeOverview(gwId) : await loadOverview();
       if (!mountedRef.current || generation !== overviewGeneration.current) return;
       setOverview(ov);
+      setOverviewScope({ explicitId: gwId, activeIdAtFetch });
       setLoadError("");
       if (ov.memory_bytes > 0) {
         setMemoryBytes((prev) => (prev > 0 ? prev : ov.memory_bytes));
@@ -467,6 +555,8 @@ export function Overview({
     try {
       const pool = await api.getGateways();
       if (!mountedRef.current || gen !== poolGeneration.current) return;
+      setPoolLoaded(true);
+      setPoolFailed(Boolean(pool.error));
       setGatewayPool(pool);
       if (isMultiGatewayPool(pool)) {
         void fetchHaStatus();
@@ -483,6 +573,7 @@ export function Overview({
         selectedGatewayIdRef.current = "";
         setSelectedGatewayId("");
         setOverview(null);
+        setOverviewScope(null);
         setLoadError("");
         setDnsStatus(null);
         setTraffic({ up: 0, down: 0 });
@@ -493,7 +584,9 @@ export function Overview({
         void Promise.all([fetchOverview(false, ""), fetchDns("")]);
       }
     } catch {
-      // ignore pool read errors on overview boot
+      if (mountedRef.current && gen === poolGeneration.current) {
+        setPoolFailed(true);
+      }
     }
   }, [admin, fetchOverview, fetchDns, fetchHaStatus]);
 
@@ -508,10 +601,15 @@ export function Overview({
     if (prev && prev !== effectiveAutoGatewayId && !selectedGatewayIdRef.current) {
       overviewGeneration.current += 1;
       dnsGeneration.current += 1;
+      setOverview(null);
+      setOverviewScope(null);
+      setLoadError("");
+      setDnsStatus(null);
       setTraffic({ up: 0, down: 0 });
       setTrafficHistory(Array.from({ length: HISTORY_POINTS }, () => ({ up: 0, down: 0 })));
       setMemoryBytes(0);
       setWsLive(false);
+      setLoading(true);
       void Promise.all([fetchOverview(true, ""), fetchDns("")]);
     }
   }, [multiGateway, effectiveAutoGatewayId, fetchOverview, fetchDns]);
@@ -543,6 +641,7 @@ export function Overview({
     selectedGatewayIdRef.current = nextId;
     setSelectedGatewayId(nextId);
     setOverview(null);
+    setOverviewScope(null);
     setLoadError("");
     setDnsStatus(null);
     setTraffic({ up: 0, down: 0 });
@@ -1460,7 +1559,10 @@ export function Overview({
           </button>
           <button
             className="pp-btn text-xs"
-            onClick={() => void Promise.all([fetchOverview(false), fetchVps(), fetchDns(), fetchGatewayPool()])}
+            onClick={() => {
+              onRefreshSafety?.();
+              void Promise.all([fetchOverview(false), fetchVps(), fetchDns(), fetchGatewayPool()]);
+            }}
             disabled={refreshingOverview}
           >
             <RefreshCw size={13} className={refreshingOverview ? "animate-spin" : ""} /> 刷新
@@ -1494,6 +1596,116 @@ export function Overview({
         </div>
       )}
 
+      {subView === "overview" && safetyBanner && (
+        <StatusBanner
+          tone={safetyBanner.tone}
+          title={safetyBanner.title}
+          actions={
+            <>
+              {onOpenRescueGuide && (
+                <button
+                  type="button"
+                  data-testid="overview-safety-rescue-btn"
+                  className={safetyBanner.mode === "escape_hatch" ? "pp-btn pp-btn-primary text-xs" : "pp-btn text-xs"}
+                  onClick={onOpenRescueGuide}
+                >
+                  <LifeBuoy size={13} /> 查看 30 秒急救卡
+                </button>
+              )}
+              {safetyBanner.mode === "escape_hatch" && onGoPublish && (
+                <button
+                  type="button"
+                  data-testid="overview-safety-publish-btn"
+                  className="pp-btn text-xs"
+                  onClick={onGoPublish}
+                >
+                  前往发布修复
+                </button>
+              )}
+              {safetyBanner.mode === "lkg_env_fallback" && onGoSettings && (
+                <button
+                  type="button"
+                  data-testid="overview-safety-settings-btn"
+                  className="pp-btn text-xs"
+                  onClick={onGoSettings}
+                >
+                  前往系统设置
+                </button>
+              )}
+            </>
+          }
+        >
+          {safetyBanner.mode === "escape_hatch" ? (
+            <div className="space-y-1.5" data-testid="overview-safety-banner" data-safety-mode="escape_hatch">
+              <div>
+                代理转发暂不可用；内置 <code className="mono">:53</code> 监听正常且降级上游可达时，国内域名解析会直通降级上游。
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]">
+                <span>
+                  <span style={{ opacity: 0.78 }}>触发原因（{safetyBanner.kindLabel}）：</span>
+                  <span className="mono">{safetyBanner.reason}</span>
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                <span style={{ opacity: 0.78 }}>当前直通上游：</span>
+                {safetyBanner.upstreams.length > 0 ? (
+                  safetyBanner.upstreams.map((upstream) => (
+                    <span
+                      key={upstream}
+                      className="mono px-1.5 py-0.5 rounded text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-1)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      {upstream}
+                    </span>
+                  ))
+                ) : (
+                  <span className="mono">{safetyBanner.upstreamsText}</span>
+                )}
+              </div>
+              {safetyBanner.alsoLkgFallback && safetyBanner.missingFields.length > 0 && (
+                <div className="text-[11px]" style={{ opacity: 0.9 }}>
+                  同时缺少环境变量：{safetyBanner.missingFields.join("、")}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1.5" data-testid="overview-safety-banner" data-safety-mode="lkg_env_fallback">
+              <div>
+                本次启动缺少必要环境变量，已临时沿用上次正常快照继续转发。请先补齐原部署环境文件（Docker 如{" "}
+                <code className="mono">.env.stack</code> / <code className="mono">.env.aio</code> /{" "}
+                <code className="mono">.env.gateway</code>，systemd 为{" "}
+                <code className="mono">/etc/policygate/policygate.env</code>）：Docker 带{" "}
+                <code className="mono">--compose-file</code>、<code className="mono">--env-file</code>{" "}
+                及 <code className="mono">--target-tag</code> / <code className="mono">--image</code>{" "}
+                执行升级脚本重建；systemd 补齐后重启服务。
+              </div>
+              {safetyBanner.missingFields.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <span style={{ opacity: 0.8 }}>缺失环境变量：</span>
+                  {safetyBanner.missingFields.map((field) => (
+                    <span
+                      key={field}
+                      className="mono px-1.5 py-0.5 rounded text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-1)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      {field}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </StatusBanner>
+      )}
+
       {subView === "logs" ? (
         <RuntimeLogsPanel />
       ) : (
@@ -1521,6 +1733,10 @@ export function Overview({
                   ? "var(--accent-soft)"
                   : !gatewayConfigured
                   ? "var(--chip)"
+                  : effectiveSafety?.escape_hatch
+                  ? "var(--critical-soft)"
+                  : effectiveSafety?.lkg_env_fallback && overview?.online
+                  ? "var(--warning-soft)"
                   : overview?.online
                   ? "var(--good-soft)"
                   : "var(--critical-soft)",
@@ -1528,6 +1744,10 @@ export function Overview({
                   ? "var(--accent)"
                   : !gatewayConfigured
                   ? "var(--text-muted)"
+                  : effectiveSafety?.escape_hatch
+                  ? "var(--critical-ink)"
+                  : effectiveSafety?.lkg_env_fallback && overview?.online
+                  ? "var(--warning-ink)"
                   : overview?.online
                   ? "var(--good-ink)"
                   : "var(--critical-ink)",
@@ -1535,13 +1755,22 @@ export function Overview({
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  !isClientOnly && gatewayConfigured && overview?.online ? "pg-sonar-dot" : ""
+                  !isClientOnly &&
+                  gatewayConfigured &&
+                  overview?.online &&
+                  !effectiveSafety?.escape_hatch
+                    ? "pg-sonar-dot"
+                    : ""
                 }`}
                 style={{
                   background: isClientOnly
                     ? "var(--accent)"
                     : !gatewayConfigured
                     ? "var(--text-muted)"
+                    : effectiveSafety?.escape_hatch
+                    ? "var(--critical)"
+                    : effectiveSafety?.lkg_env_fallback && overview?.online
+                    ? "var(--warning)"
                     : overview?.online
                     ? "var(--good)"
                     : "var(--critical)",
@@ -1553,6 +1782,10 @@ export function Overview({
                 ? "纯客户端模式"
                 : !gatewayConfigured
                 ? "未配置网关"
+                : effectiveSafety?.escape_hatch
+                ? "逃生舱 DNS"
+                : effectiveSafety?.lkg_env_fallback && overview?.online
+                ? "环境兜底"
                 : overview?.online
                 ? "在线"
                 : "离线"}
@@ -1869,15 +2102,31 @@ export function Overview({
                     </span>
                   ) : dnsStatus.reachable ? (
                     dnsMode.isBuiltin ? (
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                        style={{
-                          background: dnsStatus.running ? "var(--good-soft)" : "var(--warning-soft)",
-                          color: dnsStatus.running ? "var(--good-ink)" : "var(--warning-ink)",
-                        }}
-                      >
-                        {dnsStatus.running ? "运行中" : "已停止"}
-                      </span>
+                      <>
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                          style={{
+                            background:
+                              dnsStatus.escape_hatch || effectiveSafety?.escape_hatch
+                                ? "var(--critical-soft)"
+                                : dnsStatus.running
+                                ? "var(--good-soft)"
+                                : "var(--warning-soft)",
+                            color:
+                              dnsStatus.escape_hatch || effectiveSafety?.escape_hatch
+                                ? "var(--critical-ink)"
+                                : dnsStatus.running
+                                ? "var(--good-ink)"
+                                : "var(--warning-ink)",
+                          }}
+                        >
+                          {dnsStatus.escape_hatch || effectiveSafety?.escape_hatch
+                            ? "逃生舱直通"
+                            : dnsStatus.running
+                            ? "运行中"
+                            : "已停止"}
+                        </span>
+                      </>
                     ) : (
                       <>
                         <span
@@ -1913,7 +2162,11 @@ export function Overview({
                     ? "尚未启用内置 DNS 服务或外接 AdGuard Home，点击前往配置"
                     : dnsStatus.reachable
                     ? dnsMode.isBuiltin
-                      ? `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 重写命中 ${(dnsStatus.num_rewritten ?? 0).toLocaleString()} 次 · 平均耗时 ${formatLatencyMs(dnsStatus.avg_processing_time_ms)} ms · 监听 ${dnsStatus.listen || ":53"}`
+                      ? dnsStatus.escape_hatch || effectiveSafety?.escape_hatch
+                        ? `逃生舱直通上游：${formatEscapeHatchUpstreams(
+                            dnsStatus.escape_hatch_upstreams ?? effectiveSafety?.escape_hatch_upstreams
+                          )} · 总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 监听 ${dnsStatus.listen || ":53"}`
+                        : `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 重写命中 ${(dnsStatus.num_rewritten ?? 0).toLocaleString()} 次 · 平均耗时 ${formatLatencyMs(dnsStatus.avg_processing_time_ms)} ms · 监听 ${dnsStatus.listen || ":53"}`
                       : `总查询 ${dnsStatus.num_dns_queries.toLocaleString()} 次 · 平均耗时 ${dnsStatus.avg_processing_time_ms} ms · 上游 ${dnsStatus.upstream_dns.length} 组 / 备用 ${dnsStatus.fallback_dns.length} 组`
                     : dnsMode.isBuiltin
                     ? dnsStatus.error || "内置 DNS 尚未在网关开启，点击查看开启指引"
@@ -1969,6 +2222,7 @@ export function Overview({
         </StatusBanner>
       ) : (
         !loading &&
+        !suppressDuplicateOfflineBanner &&
         ((overview && !overview.online) || (overview === null && Boolean(loadError))) && (
           <StatusBanner
             tone="critical"

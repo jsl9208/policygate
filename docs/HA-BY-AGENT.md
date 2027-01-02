@@ -272,7 +272,11 @@ curl -I --max-time 5 https://www.google.com
    - **进入 Phase 5 的前提**：同时满足 `ok === true`、`drill_passed === true`、`reverted === true`，且 `GET /api/ha/status` 显示 `active_gateway_id === "gw-primary"`、主网关全部 VIP 均 `bound: true`。否则停止切流，先按 `error` 排查。
 
 > **日常运维提示**：
-> - **计划维护宿主机（切走 VIP）**：升级或重启宿主机前，在对应节点点 **「切走 VIP」**，或调 `POST /api/ha/drain`（请求体 `{"gateway_id": "gw-primary"}` 或 `{"gateway_id": "<STANDBY_ID>"}`）。该接口下发后即返回，**重启前务必在面板或 `GET /api/ha/status` 确认对端已上报 `online: true`、`state: "active"` 且全部 VIP `bound: true`**（正常主动交接通常 `< 1 秒`）。维护完调 `POST /api/ha/resume`（带同一 `gateway_id`）或点 **「恢复待命」**。
+> - **生产网关升级铁律（禁止裸敲 `docker compose up -d --force-recreate`）**：升级或重建主网关 / 备网关 / AIO 容器时，**严禁**裸敲 `docker compose up -d --force-recreate`。Docker 统一使用 `./scripts/upgrade-gateway.sh`（支持 `stack` / `aio` / `gateway`，需带 `--compose-file`、`--env-file` 及 `--target-tag` / `--image`），Linux 原生 systemd 统一使用 `sudo policygate-manage upgrade --full` / `rollback`：
+>   - **Docker 自动升级与自动 HA 移交**：当当前节点持有 VIP 时，自动移交依赖宿主机已安装 `jq`、`curl` 且面板与管理员凭据可达（`docker-compose.gateway.yml` 独立备机的默认 `.env.gateway` 不含面板管理员凭据，**必须**显式传入 `--panel-url` 与 `--panel-token-file`）；仅在确认对端备机在线、健康且仲裁正常后调用 `POST /api/ha/drain`（对端不健康或面板不可达时**拒绝强切**并中止），随后在默认 **30 秒就绪检查窗口**内探活并检测崩溃快退，失败自动回滚旧镜像 ID 并复验，完成后自动调用 `POST /api/ha/resume` 恢复热备（遵循默认不自动抢回）；
+>   - **手动 `--rollback` 不自动执行 HA 移交（务必区分）**：`./scripts/upgrade-gateway.sh --rollback` 须在原部署目录、以创建快照的同一用户执行（自定义指针带原 `--state-file`，恢复旧镜像/Compose/环境文件可能覆盖后续改动），**直接恢复快照并退出，不调用 `drain`/`resume`**。计划对当前持有 VIP 的活动节点执行手动回滚前，**必须先手动切走 VIP**（`POST /api/ha/drain` 或面板点「切走 VIP」）并确认对端接管，回滚验收后再调 `POST /api/ha/resume` 恢复待命。systemd 使用 `sudo policygate-manage rollback`（需有匹配部署模式的备份，保留独立内核），活动节点同样先切走 VIP。
+> - **Compose 校验、LKG 环境兜底与逃生舱 DNS 联动**：三套网关 Compose 在插值阶段校验 `GATEWAY_NETWORK_MODE`（插值后缺失或为空即拒绝，仍须始终携带原部署 `--env-file`）；`lkg-env.json` 仅针对存在有效快照且模式允许的指定必填缺项兜底（显式非空值优先）；当节点因数据面/内核故障进入「逃生舱 DNS」时，健康接口上报进程异常（`local_healthy: false`），在备机健康且主路由仲裁满足 HA 超时配置条件时由备机接管 VIP（以实际 VIP 归属验收），同时故障节点控制面保持在线；内置 `:53` 正常监听且降级上游可达时可提供国内降级解析。
+> - **手动计划维护宿主机（切走 VIP）**：若需重启宿主机，先在对应节点点 **「切走 VIP」**，或调 `POST /api/ha/drain`（请求体 `{"gateway_id": "gw-primary"}` 或 `{"gateway_id": "<STANDBY_ID>"}`）。该接口下发后即返回，**重启前务必在面板或 `GET /api/ha/status` 确认对端已上报 `online: true`、`state: "active"` 且全部 VIP `bound: true`**（正常主动交接通常 `< 1 秒`）。维护完调 `POST /api/ha/resume`（带同一 `gateway_id`）或点 **「恢复待命」**。
 > - **默认不自动抢回**：故障切到备机后，顶栏会出现琥珀色 **「高可用已切备」** 提示；等主网关恢复且配置/DNS 同步后，在 **「实时总览」** 或 **「系统设置」** 点 **「切回主网关」**（`POST /api/ha/switchback`）。
 > - **告警通知**：接入备机或启用高可用后，在 **「系统设置 → 主动异常通知」** 可勾选「高可用主备切换」「高可用切换防抖」「备用网关离线」。
 

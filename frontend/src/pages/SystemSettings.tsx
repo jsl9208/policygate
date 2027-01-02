@@ -37,6 +37,10 @@ import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../componen
 import { GatewayPoolCard } from "../components/GatewayPoolCard";
 import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
+import {
+  evaluateGatewayTestFeedback,
+  formatNativeProbeFlash,
+} from "../utils/gatewaySafety";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { TailscaleCard } from "../components/TailscaleCard";
 import { BackupRestoreCard } from "../components/BackupRestoreCard";
@@ -633,18 +637,21 @@ export function SystemSettings({
         proxyEngine: res.proxy_engine,
         lkgAvailable: res.lkg_available,
         health: res.health,
+        gatewaySafety: res.gateway_safety ?? null,
         tproxyPort: res.tproxy_port,
         dnsPort: res.dns_port,
         mixedPort: res.mixed_port,
         latencyMs: elapsed,
       });
       setShowNativeAdvanced(true);
-      flash(
-        "ok",
-        `原生网关探测成功：sing-box ${res.singbox_version || "在线"}（TProxy ${res.tproxy_port ?? 7895} / DNS ${
-          res.dns_port ?? 1053
-        }）`
-      );
+      const probeFlash = formatNativeProbeFlash({
+        gatewaySafety: res.gateway_safety ?? null,
+        health: res.health,
+        singboxVersion: res.singbox_version,
+        tproxyPort: res.tproxy_port,
+        dnsPort: res.dns_port,
+      });
+      flash(probeFlash.kind, probeFlash.message);
       await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
     } catch (ex) {
       const msg = ex instanceof Error ? ex.message : String(ex);
@@ -667,6 +674,7 @@ export function SystemSettings({
       proxyEngine: res.proxy_engine,
       lkgAvailable: res.lkg_available,
       health: res.health,
+      gatewaySafety: res.gateway_safety ?? null,
       tproxyPort: res.tproxy_port,
       dnsPort: res.dns_port,
       mixedPort: res.mixed_port,
@@ -685,17 +693,41 @@ export function SystemSettings({
     setTestingGateway(true);
     setGatewayTestRes(null);
     try {
-      const res = await api.testGatewayConnection({
-        url: gatewayApiUrl.trim(),
-        secret: gatewaySecret || undefined,
-        use_saved_secret: !clearGatewaySecret && !gatewaySecret,
-      });
+      const canQueryNativeControl =
+        gatewayDriver === "native_agent" &&
+        (Boolean(gatewayCtlToken.trim()) ||
+          (!httpControl && gatewayCtlTokenFileAvail && !clearGatewayCtlToken) ||
+          Boolean(
+            savedGatewayEndpoints &&
+              savedGatewayEndpoints.httpControl === httpControl &&
+              (httpControl
+                ? savedGatewayEndpoints.ctlUrl.trim() === gatewayCtlUrl.trim()
+                : savedGatewayEndpoints.ctlSocket.trim() === gatewayCtlSocket.trim()) &&
+              !clearGatewayCtlToken
+          ));
+      const res = await api.testGatewayConnection(
+        canQueryNativeControl
+          ? {
+              url: gatewayApiUrl.trim(),
+              secret: gatewaySecret || undefined,
+              use_saved_secret: !clearGatewaySecret && !gatewaySecret,
+              gateway_driver: "native_agent",
+              ...controlTransport(httpControl, gatewayCtlSocket, gatewayCtlUrl),
+              gateway_ctl_token: gatewayCtlToken || undefined,
+              use_saved_ctl_token: !clearGatewayCtlToken && !gatewayCtlToken,
+            }
+          : {
+              url: gatewayApiUrl.trim(),
+              secret: gatewaySecret || undefined,
+              use_saved_secret: !clearGatewaySecret && !gatewaySecret,
+              gateway_driver: "legacy_ssh",
+            }
+      );
       setGatewayTestRes(res);
+      const feedback = evaluateGatewayTestFeedback(res);
+      flash(feedback.flashKind, feedback.flashMessage);
       if (res.ok) {
-        flash("ok", `网关连接成功：${res.version}（${res.latency_ms} ms）`);
         await Promise.all([fetchKernelCapabilities(false), onSettingsChanged()]);
-      } else {
-        flash("error", res.error || "网关连接测试失败");
       }
     } catch (ex) {
       flash("error", ex instanceof Error ? ex.message : String(ex));
@@ -1651,12 +1683,19 @@ export function SystemSettings({
               !gatewaySecret &&
               !clearGatewaySecret
           );
+          const gatewayTestFeedback = gatewayTestRes
+            ? evaluateGatewayTestFeedback(gatewayTestRes)
+            : null;
           const monHealthy =
-            gatewayTestRes?.ok === true ||
-            (!gatewayTestRes &&
-              monMatchesSaved &&
-              Boolean(gatewayApiUrl.trim() && kernelCaps?.source === "clash_api_version"));
-          const monFailed = gatewayTestRes?.ok === false;
+            gatewayTestFeedback !== null
+              ? gatewayTestFeedback.monitorOk
+              : Boolean(
+                  monMatchesSaved &&
+                    gatewayApiUrl.trim() &&
+                    kernelCaps?.source === "clash_api_version"
+                );
+          const monFailed =
+            gatewayTestFeedback !== null ? gatewayTestFeedback.monitorFailed : false;
 
           const driverShortCopy: Record<GatewayAccessType, { title: string; sub: string }> = {
             native_gateway: { title: "内置原生 sing-box", sub: "免 SSH · 原子重载与回滚" },
@@ -2156,18 +2195,33 @@ export function SystemSettings({
                           </button>
                         </div>
 
-                        {gatewayTestRes && (
+                        {gatewayTestFeedback && (
                           <div
                             className="rounded-lg px-3 py-2 text-xs"
+                            data-testid="gateway-test-feedback"
                             style={{
-                              background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                              color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
-                              border: `1px solid ${gatewayTestRes.ok ? "var(--good)" : "var(--critical)"}`,
+                              background:
+                                gatewayTestFeedback.tone === "critical"
+                                  ? "var(--critical-soft)"
+                                  : gatewayTestFeedback.tone === "warning"
+                                  ? "var(--warning-soft)"
+                                  : "var(--good-soft)",
+                              color:
+                                gatewayTestFeedback.tone === "critical"
+                                  ? "var(--critical-ink)"
+                                  : gatewayTestFeedback.tone === "warning"
+                                  ? "var(--warning-ink)"
+                                  : "var(--good-ink)",
+                              border: `1px solid ${
+                                gatewayTestFeedback.tone === "critical"
+                                  ? "var(--critical)"
+                                  : gatewayTestFeedback.tone === "warning"
+                                  ? "var(--warning)"
+                                  : "var(--good)"
+                              }`,
                             }}
                           >
-                            {gatewayTestRes.ok
-                              ? `连通正常 · ${gatewayTestRes.version} · 往返延迟 ${gatewayTestRes.latency_ms} ms`
-                              : gatewayTestRes.error}
+                            {gatewayTestFeedback.summary}
                           </div>
                         )}
                       </div>
@@ -2177,18 +2231,27 @@ export function SystemSettings({
               </div>
 
               {/* Compact Feedback Strip When Monitor Tray Is Collapsed */}
-              {!showMonitorTray && gatewayTestRes && (
+              {!showMonitorTray && gatewayTestFeedback && (
                 <div
                   className="rounded-lg px-3.5 py-2 text-xs flex items-center justify-between gap-2"
+                  data-testid="gateway-test-collapsed-feedback"
                   style={{
-                    background: gatewayTestRes.ok ? "var(--good-soft)" : "var(--critical-soft)",
-                    color: gatewayTestRes.ok ? "var(--good-ink)" : "var(--critical-ink)",
+                    background:
+                      gatewayTestFeedback.tone === "critical"
+                        ? "var(--critical-soft)"
+                        : gatewayTestFeedback.tone === "warning"
+                        ? "var(--warning-soft)"
+                        : "var(--good-soft)",
+                    color:
+                      gatewayTestFeedback.tone === "critical"
+                        ? "var(--critical-ink)"
+                        : gatewayTestFeedback.tone === "warning"
+                        ? "var(--warning-ink)"
+                        : "var(--good-ink)",
                   }}
                 >
                   <span className="min-w-0 break-words">
-                    {gatewayTestRes.ok
-                      ? `实时监控通道正常 · ${gatewayTestRes.version} · 往返延迟 ${gatewayTestRes.latency_ms} ms`
-                      : gatewayTestRes.error}
+                    {gatewayTestFeedback.collapsedSummary}
                   </span>
                   <button
                     type="button"

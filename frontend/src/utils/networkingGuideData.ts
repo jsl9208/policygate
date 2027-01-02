@@ -466,6 +466,109 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
 export const ROUTER_CAPABILITY_BANNER =
   "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面设备同步已原生支持 UniFi（设备同步 + DDNS 读取 WAN IP）、爱快 iKuai（3.x/4.x 只读设备名同步）、OpenWrt（纯 Go SSH 只读设备名同步，零插件通吃衍生固件）与华硕路由器（ASUSWRT / Merlin / KoolShare / AiMesh，支持纯 Go SSH 与 HTTP(S) WebUI 免开 SSH 只读同步），所有路由均可用手动设备别名 + conn-agent 容器归因。";
 
+export interface Rescue30sCommand {
+  id: "docker" | "systemd";
+  label: string;
+  code: string;
+}
+
+export interface Rescue30sCardSpec {
+  title: string;
+  badge: string;
+  subtitle: string;
+  step1Title: string;
+  step1Detail: string;
+  step2Title: string;
+  step2Detail: string;
+  commands: readonly Rescue30sCommand[];
+  escapeHatchTip: string;
+}
+
+export interface RouterFailOpenPlatformSpec {
+  id: Exclude<RouterPlatformId, "consumer-router">;
+  name: string;
+  summary: string;
+}
+
+export interface RouterFailOpenGuideSpec {
+  title: string;
+  summary: string;
+  boundary: string;
+  platforms: readonly RouterFailOpenPlatformSpec[];
+}
+
+export const RESCUE_30S_CARD: Rescue30sCardSpec = {
+  title: "断网 30 秒急救卡",
+  badge: "先止血再排查",
+  subtitle: "先让局域网恢复正常上网，再从容查看日志和修配置。",
+  step1Title: "第 1 步 · 先在主路由恢复直连与可用 DNS",
+  step1Detail:
+    "手机连上 Wi-Fi 打开主路由管理页（http://{{LAN_GW}}）→ 先关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由 {{LAN_GW}}）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或续租，确认能正常打开网站。",
+  step2Title: "第 2 步 · 按需在宿主机一行回滚上一版本",
+  step2Detail:
+    "SSH 登录宿主机，按部署方式粘贴对应命令（Docker 需在原部署目录、以创建快照的同一用户执行，自定义指针需带原 --state-file，会恢复旧镜像/Compose/环境文件并可能覆盖后续改动；systemd 需存在匹配部署模式的备份，且保留独立内核；双机 HA 活动节点手动回滚前请先手动切走 VIP）：",
+  commands: [
+    {
+      id: "docker",
+      label: "Docker 一键回滚（原部署目录 · 同快照用户）",
+      code: "./scripts/upgrade-gateway.sh --rollback",
+    },
+    {
+      id: "systemd",
+      label: "Linux systemd 一键回滚（保留独立内核）",
+      code: "sudo policygate-manage rollback",
+    },
+  ],
+  escapeHatchTip:
+    "边界说明：仅当内置 :53 正常监听且降级上游可达时，逃生舱才提供国内降级解析；若容器已停、内置 DNS 未启用或上游不可达，仍需按第 1 步恢复可用 DNS 并续租。",
+};
+
+export const ROUTER_FAIL_OPEN_GUIDE: RouterFailOpenGuideSpec = {
+  title: "主路由 Fail-Open 推荐设置（按故障类型区分回退能力）",
+  summary:
+    "应区分三类故障：① 策略接口/路由失效、② 对端中转主机不通、③ 中转口仍通但仅代理进程失败。请在单台测试终端（{{CANARY_IP}}）实测断路验收，并始终保留主路由手动停用规则作最终退路。",
+  boundary:
+    "边界说明：主路由 Fail-Open 仅作用于 IP 转发层且取决于路由器的健康判定能力；DNS 层仅在内置 :53 正常监听且降级上游可达时提供降级解析（双机 HA 接管受备机健康、主路由仲裁与超时配置影响，以实际 VIP 归属验收）。只要终端唯一 DNS 不可用，仍需将主路由或终端 DNS 改回自动并重连 Wi-Fi/续租。",
+  platforms: [
+    {
+      id: "unifi",
+      name: "UniFi",
+      summary:
+        "在 Policy-Based Routes 条目按当前版本关闭 Kill Switch 并保持开启 Fallback：所选出接口 down 时会回退默认或下一优先级 WAN；但普通 VLAN 上仅下一跳主机不通未必触发接口 down，请用单台测试终端实测断路判定，无法自动切回时在后台手动禁用该 PBR 条目。",
+    },
+    {
+      id: "opnsense",
+      name: "OPNsense / pfSense",
+      summary:
+        "为 PolicyGate_GW 设 Monitor IP={{TRANSIT_PG}}（双机 HA 填中转口浮动 VIP），不勾选 Disable Gateway Action，建网关组 PolicyGate_FailOpen（Tier 1 PolicyGate_GW / Tier 2 WAN）并让 LAN 策略规则的 Gateway 直接选该网关组（仅开 Allow default gateway switching 不能替代规则显式选组）；仅代理进程异常但中转口仍回 ping 时需手动停规则。",
+    },
+    {
+      id: "routeros",
+      name: "MikroTik RouterOS v7",
+      summary:
+        "在 to-policygate 默认路由加 check-gateway=ping（或 arp）且不加 blackhole；路由失效且 main 可用时按默认 mangle 顺序自动回退 main 直连。注意 ping 只测中转 IP（{{TRANSIT_PG}}）可达性，无法感知中转口仍通但代理进程失败的情况，此时需手动停用 mangle 规则。",
+    },
+    {
+      id: "ikuai",
+      name: "爱快 iKuai",
+      summary:
+        "区分外网线路分流与静态下一跳分流：外网线路模式下避免勾选「线路绑定」（防锁定故障线路）；静态下一跳模式因固件版本差异未必提供线路探测或自动切换，请按当前固件在单机断路实测，无法自动回退时在「流控分流 -> 分流设置」手动停用规则。",
+    },
+    {
+      id: "openwrt",
+      name: "OpenWrt",
+      summary:
+        "pbr 插件的 strict_enforcement 默认值为 1，务必核实并显式设为 0（处理策略接口 down 回退，但无法保证中转接口仍 UP 时自动发现下一跳不通）；若使用手写 table 90 静态默认路由，仅对端不通不会自行撤销，需配合探测脚本撤路由或手动停用 ip rule / pbr。",
+    },
+  ],
+};
+
+export function getRouterFailOpenNote(
+  routerId: RouterPlatformId
+): RouterFailOpenPlatformSpec | null {
+  return ROUTER_FAIL_OPEN_GUIDE.platforms.find((item) => item.id === routerId) ?? null;
+}
+
 export const HA_FLOATING_VIP_GUIDE = {
   title: "双机高可用（浮动 VIP）",
   badge: "可选 · 展开查看",
@@ -798,9 +901,9 @@ GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         ],
         commands: [
           {
-            label: "RouterOS v7 PBR 完整示例（含 LAN 入向限定、FastTrack 排除与 Exclude NAT）",
+            label: "RouterOS v7 PBR 完整示例（含 check-gateway=ping、LAN 入向限定、FastTrack 排除与 Exclude NAT）",
             code: `/routing table add name=to-policygate fib
-/ip route add dst-address=0.0.0.0/0 gateway={{TRANSIT_PG}} routing-table=to-policygate comment="PolicyGate PBR"
+/ip route add dst-address=0.0.0.0/0 gateway={{TRANSIT_PG}} check-gateway=ping routing-table=to-policygate comment="PolicyGate PBR"
 /ip firewall address-list add list=pg-bypass address={{LAN_SUBNET}}
 /ip firewall address-list add list=pg-bypass address=10.0.0.0/8
 /ip firewall address-list add list=pg-bypass address=172.16.0.0/12
@@ -866,14 +969,14 @@ GATEWAY_TRANSIT_IFACE={{TRANSIT_IFACE}}
 GATEWAY_PBR_GW={{TRANSIT_GW}}`,
         steps: [
           {
-            title: "新建中转接口与 PolicyGate 网关",
-            menuPath: "System -> Gateways -> Configuration -> Add",
-            detail: "在中转接口（{{TRANSIT_GW}}/{{TRANSIT_PREFIX}}，不勾 Upstream Gateway；中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段）上新增网关 PolicyGate_GW（IP {{TRANSIT_PG}}），Monitor IP 设为 {{TRANSIT_PG}} 或按需关闭网关动作防误切。",
+            title: "新建中转接口、PolicyGate 网关与 Fail-Open 网关组",
+            menuPath: "System -> Gateways -> Configuration & Group",
+            detail: "在中转接口（{{TRANSIT_GW}}/{{TRANSIT_PREFIX}}，不勾 Upstream Gateway；中转网段 {{TRANSIT_SUBNET}} 可任选家里未占用的私网段，避开现有主网/VLAN/Docker 网段）上新增网关 PolicyGate_GW（IP {{TRANSIT_PG}}，Monitor IP={{TRANSIT_PG}}，不勾选 Disable Gateway Action）；再新建网关组 PolicyGate_FailOpen（Tier 1 PolicyGate_GW / Tier 2 WAN，Trigger Level 选 Member Down）供下方 LAN 规则选用。",
           },
           {
             title: "在不破坏既有隔离规则的位置配置 LAN Policy Routing",
             menuPath: "Firewall -> Rules -> LAN（保留全部既有拒绝/VLAN 隔离规则在上方）",
-            detail: "切勿把宽泛的「LAN -> 全部私网 Pass」置顶覆盖隔离规则！在原有允许上网规则位置新增 PBR 规则：Source 先填测试机 {{CANARY_IP}}/32（全网放量时使用明确排除 {{GW_IP}} 的别名），Destination 选反转（Invert）LOCAL_NETS（RFC1918/本地网段别名），Gateway 选 PolicyGate_GW。灰度期仅测试机设 DNS={{GW_IP}}。",
+            detail: "切勿把宽泛的「LAN -> 全部私网 Pass」置顶覆盖隔离规则！在原有允许上网规则位置新增 PBR 规则：Source 先填测试机 {{CANARY_IP}}/32（全网放量时使用明确排除 {{GW_IP}} 的别名），Destination 选反转（Invert）LOCAL_NETS（RFC1918/本地网段别名），Gateway 直接选 PolicyGate_FailOpen 网关组（不使用自动回退时选单个 PolicyGate_GW）。灰度期仅测试机设 DNS={{GW_IP}}。",
           },
           {
             title: "收紧中转接口规则并关闭 Outbound NAT",

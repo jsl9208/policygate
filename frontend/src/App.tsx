@@ -31,6 +31,11 @@ import type {
 } from "./types";
 import { formatTopbarHaIndicator, HA_CHANGED_EVENT } from "./utils/haCluster";
 import {
+  createStatusRefreshGuard,
+  formatTopbarSafetyIndicator,
+  mergeRefreshedStatus,
+} from "./utils/gatewaySafety";
+import {
   createPolicyMutationCoordinator,
   executeCoordinatedPolicyMutation,
   executeCoordinatedRollback,
@@ -277,6 +282,7 @@ function Panel({
   );
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
   const policyCoordinatorRef = useRef(createPolicyMutationCoordinator());
+  const statusGuardRef = useRef(createStatusRefreshGuard());
   const hasPolicyDataRef = useRef(false);
   const panelMountedRef = useRef(true);
   const mainEntranceRef = useRef(createMainEntranceState());
@@ -342,17 +348,29 @@ function Panel({
     setDetourOptionsStale(coordinator.isOptionsStale());
   }, []);
 
-  const applyPolicyResponse = useCallback((next: PolicyResponse, freshStatus?: SystemStatus | null) => {
-    hasPolicyDataRef.current = true;
-    setPolicyData(next);
-    setPolicyRevision((rev) => rev + 1);
-    setStatus((prev) => {
-      if (freshStatus) {
-        return { ...freshStatus, dirty: next.dirty, has_live: next.has_live };
-      }
-      return prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev;
-    });
-  }, []);
+  const applyPolicyResponse = useCallback(
+    (next: PolicyResponse, freshStatus?: SystemStatus | null, statusGen?: number) => {
+      hasPolicyDataRef.current = true;
+      setPolicyData(next);
+      setPolicyRevision((rev) => rev + 1);
+      const acceptFreshStatus =
+        Boolean(freshStatus) &&
+        (statusGen === undefined || statusGuardRef.current.commit(statusGen));
+      setStatus((prev) => {
+        if (acceptFreshStatus && freshStatus) {
+          return {
+            ...freshStatus,
+            gateway_safety: freshStatus.gateway_safety ?? null,
+            gateway_network: freshStatus.gateway_network,
+            dirty: next.dirty,
+            has_live: next.has_live,
+          };
+        }
+        return prev ? { ...prev, dirty: next.dirty, has_live: next.has_live } : prev;
+      });
+    },
+    []
+  );
 
   const refreshPolicyAndStatus = useCallback(
     async (opts?: { includeNodes?: boolean }) => {
@@ -365,6 +383,7 @@ function Panel({
         return null;
       }
       setSyncingPolicy(coordinator.isSyncingRead());
+      const statusGen = statusGuardRef.current.begin();
       try {
         const [p, s, n] = await Promise.all([
           api.getPolicy(),
@@ -372,7 +391,7 @@ function Panel({
           opts?.includeNodes ? api.listNodes().catch(() => null) : Promise.resolve(null),
         ]);
         const accepted = coordinator.acceptRead(readToken, () => {
-          applyPolicyResponse(p, s);
+          applyPolicyResponse(p, s, statusGen);
           if (n) setNodesData(n);
           setPolicySyncError(null);
         });
@@ -430,15 +449,16 @@ function Panel({
         const res = await executeCoordinatedRollback(coordinator, {
           rollbackFn,
           syncPolicyFn: async () => {
+            const statusGen = statusGuardRef.current.begin();
             const [p, s, n] = await Promise.all([
               api.getPolicy(),
               api.getStatus().catch(() => null),
               api.listNodes().catch(() => null),
             ]);
-            return { policy: p, status: s, nodes: n };
+            return { policy: p, status: s, nodes: n, statusGen };
           },
-          applyPolicy: ({ policy: p, status: s, nodes: n }) => {
-            applyPolicyResponse(p, s);
+          applyPolicy: ({ policy: p, status: s, nodes: n, statusGen }) => {
+            applyPolicyResponse(p, s, statusGen);
             if (n) setNodesData(n);
             setPolicySyncError(null);
           },
@@ -478,6 +498,7 @@ function Panel({
       return;
     }
     setSyncingPolicy(coordinator.isSyncingRead());
+    const statusGen = statusGuardRef.current.begin();
 
     try {
       const [p, n, s, setup] = await Promise.all([
@@ -490,7 +511,7 @@ function Panel({
       if (!panelMountedRef.current) return;
 
       coordinator.acceptRead(readToken, () => {
-        applyPolicyResponse(p, s);
+        applyPolicyResponse(p, s, statusGen);
         setPolicySyncError(null);
       });
       setNodesData(n);
@@ -619,6 +640,52 @@ function Panel({
     [haStatus, haPool]
   );
 
+  const topbarSafetyIndicator = useMemo(
+    () => formatTopbarSafetyIndicator(status?.gateway_safety),
+    [status?.gateway_safety]
+  );
+
+  const refreshGatewaySafety = useCallback(async () => {
+    if (isClientOnly) return;
+    const statusGen = statusGuardRef.current.begin();
+    try {
+      const next = await api.getStatus();
+      if (!panelMountedRef.current || !statusGuardRef.current.commit(statusGen)) return;
+      setStatus((prev) => mergeRefreshedStatus(prev, next));
+    } catch {
+      // ignore transient safety refresh errors
+    }
+  }, [isClientOnly]);
+
+  useEffect(() => {
+    if (isClientOnly || showWizard || loading || loadErr || onDashboard) return;
+    let active = true;
+    const pollSafety = async () => {
+      const statusGen = statusGuardRef.current.begin();
+      try {
+        const next = await api.getStatus();
+        if (!active || !panelMountedRef.current || !statusGuardRef.current.commit(statusGen)) return;
+        setStatus((prev) => mergeRefreshedStatus(prev, next));
+      } catch {
+        // ignore transient safety poll errors
+      }
+    };
+    const timer = window.setInterval(() => void pollSafety(), 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isClientOnly, showWizard, loading, loadErr, onDashboard]);
+
+  const openRescueGuide = useCallback(() => {
+    setGuideInitialTab("rescue");
+    setGuideOpen(true);
+  }, []);
+
+  const handleSafetyIndicatorClick = useCallback(() => {
+    openRescueGuide();
+  }, [openRescueGuide]);
+
   const dirty = status?.dirty ?? policyData?.dirty ?? false;
   const hasLive = status?.has_live ?? policyData?.has_live ?? false;
   const appVersionRaw = status?.app_version?.trim() || "";
@@ -700,6 +767,8 @@ function Panel({
         dirty={dirty}
         hasLive={hasLive}
         liveShortSha={status?.live?.short_sha}
+        safetyIndicator={topbarSafetyIndicator}
+        onSafetyClick={handleSafetyIndicatorClick}
         haIndicator={topbarHaIndicator}
         dark={dark}
         routeTraceEnabled={routeTraceEnabled}
@@ -801,7 +870,11 @@ function Panel({
                     modeControl={modeControl}
                     animateEntrance={animateMainEntrance}
                     features={status?.features}
+                    gatewaySafety={status?.gateway_safety}
+                    primaryApiUrl={status?.gateway?.base_url}
                     onFeaturesRefreshed={handleFeaturesRefreshed}
+                    onRefreshSafety={() => void refreshGatewaySafety()}
+                    onOpenRescueGuide={openRescueGuide}
                     onGoConnections={() => navigateTab("connections")}
                     onGoScenes={() => navigateTab("scenes")}
                     onGoDns={() => navigateTab("dns")}

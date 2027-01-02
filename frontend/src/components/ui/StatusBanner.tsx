@@ -68,7 +68,7 @@ export function StatusBanner({
   return (
     <div
       role={effectiveRole}
-      className={`rounded-xl flex flex-wrap items-start justify-between gap-2.5 text-xs leading-relaxed ${
+      className={`rounded-xl flex flex-col sm:flex-row flex-wrap sm:items-start sm:justify-between gap-2.5 text-xs leading-relaxed ${
         compact ? "px-3 py-2" : "px-3.5 py-2.5"
       } ${className}`.trim()}
       style={TONE_STYLES[tone]}
@@ -81,7 +81,7 @@ export function StatusBanner({
         </div>
       </div>
       {actions !== undefined && (
-        <div className="flex items-center gap-2 shrink-0">{actions}</div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>
       )}
     </div>
   );

@@ -35,12 +35,15 @@ v2.0 的三个镜像共用 Go 程序 `policygate`。默认不包含 Python、Nod
 - **`[AUTO]`**：Agent 可在获得本任务授权后直接执行（只读探测、本地目录准备、生成随机本地令牌文件但不回显内容、编写未追踪的 `.env.aio` / `.env.stack` / `docker-compose.override.yml`、容器构建启动、健康检查与只读诊断 API 调用）。
 - **`[NEED_HUMAN]`**：Agent **必须在此暂停**，向用户输出清晰的问题清单、浏览器操作指引或精确的变更方案与回滚命令，**等待用户明确回复确认后**才能继续下一步。
 
-### 五条不可逾越的安全与工程红线
+### 六条不可逾越的安全与工程红线
 1. **绝不在聊天中收集敏感凭据**：**禁止**要求用户在对话中粘贴外部订阅 URL、AdGuard Home 账号密码、`clash_api.secret`、UniFi API Key、爱快（iKuai）账号密码/令牌、OpenWrt SSH 密码或私钥、华硕路由器 SSH 凭据/私钥或 WebUI 密码、`ADMIN_TOKEN`、`ADMIN_AUTH_TOKEN` 或 SSH 私钥原文。管理员令牌由用户在宿主机私有环境文件中设置，其他凭据由用户在网页端直接填写。
 2. **绝不泄露或提交机密文件**：**禁止**在终端输出、日志、`echo`、`cat` 回显或 `git add` 中包含 `secrets/` 目录下的任何文件（含 `secrets/gateway-ctl.token`）、`.env`、`.env.aio` 或 `.env.stack` 的敏感内容。
-3. **绝不修改受 Git 追踪的 Compose 文件**：**禁止**修改 `docker-compose.yml`、`docker-compose.aio.yml` 或 `docker-compose.stack.yml`。如需自定义端口映射、额外网络或挂载卷，**必须**通过未追踪的 `.env` / `.env.aio` / `.env.stack` 或 `docker-compose.override.yml` 实现，保持仓库工作区干净。
+3. **绝不修改受 Git 追踪的 Compose 文件**：**禁止**修改 `docker-compose.yml`、`docker-compose.aio.yml`、`docker-compose.stack.yml` 或 `docker-compose.gateway.yml`。如需自定义端口映射、额外网络或挂载卷，**必须**通过未追踪的 `.env` / `.env.aio` / `.env.stack` / `.env.gateway` 或 `docker-compose.override.yml` 实现，保持仓库工作区干净。
 4. **网络/路由变更前必须先展示方案并获确认**：在对宿主机 `sysctl`、路由器 PBR/Exclude NAT、`extras/pbr-return` 或任何防火墙规则执行写入前，**必须**先展示完整配置内容以及**精确回滚命令**，取得用户明确同意后方可执行。
 5. **绝不猜测网络参数与凭据**：**禁止**凭空猜测局域网 IP、端口、VLAN 接口名（如 `eth0.90` / `br0-lan.90`）、SSH 用户名或服务重启命令——必须先通过 Phase 0 询问用户，或通过 Phase 1 只读探测核实。
+6. **严禁对生产网关裸敲 `docker compose up -d --force-recreate`**：**禁止**绕过预检、快照、升级脚本默认 30 秒就绪检查与自动回滚，直接对运行中的生产网关（`stack` 的 `gateway`、`aio` 的 `policygate` 或独立备机）执行裸重建；Docker 网关升级或重建请按原部署环境与覆盖文件走 `./scripts/upgrade-gateway.sh`（支持 `stack` / `aio` / `gateway`，升级模式支持默认 30 秒就绪探活、崩溃快退自动回滚，并在满足 `jq`/`curl`/面板凭据条件时自动执行 HA `drain`/`resume`，独立 `gateway` 需另传 `--panel-url` 与 `--panel-token-file`；手动 `--rollback` 需在原部署目录、以创建快照的同一用户执行，且不自动执行 HA `drain`），Linux 原生 systemd 一律走 `sudo policygate-manage upgrade --full` / `rollback`。仅控制面零断流升级允许对 `panel` 执行带 `--env-file .env.stack` 的 `--no-deps --force-recreate panel`。
+
+> **内置防呆与保底机制边界（Compose 模式校验 + LKG 环境兜底 + 逃生舱 DNS）**：三套网关 Compose（`stack`/`aio`/`gateway`）均在插值阶段校验 `GATEWAY_NETWORK_MODE`——**插值后该变量缺失或为空即报错拦截**，仍须始终携带原部署 `--env-file` 以免仅设外部模式时丢失其他拓扑参数；`lkg-env.json`（零密钥 8 项拓扑快照）仅在存在有效快照、模式允许且命中指定必填缺项（模式缺失、`pbr_return` 缺 `GATEWAY_PBR_GW`/`GATEWAY_TRANSIT_IFACE`、`side_router` 缺原已配置的 `GATEWAY_LAN_IFACE`）时补齐缺项并在面板标黄提示「环境兜底运行」，**任何显式传入的非空值始终优先**（显式 `none` 不会强行恢复转发）；若数据面路由或代理内核启动失败或连续崩溃 3 次，且内置 `:53` 正常监听、降级上游可达时，逃生舱可提供国内降级解析并保持控制面可达，同时 `/v1/readyz` 返回 `503`（升级脚本默认 30 秒就绪窗口内检测到 `503` 会自动回滚旧镜像，普通启动进入逃生舱不会自动更换镜像；双机 HA 接管取决于备机健康、主路由仲裁与超时配置，以实际 VIP 归属验收）。
 
 ---
 
@@ -344,10 +347,10 @@ Agent 输出简洁验收报告：
 4. **遗留 `warn`/`error` 与建议动作**（若有）；
 5. **应急回滚速查**：
    - 策略版本回滚：Web 控制台 **「预演与发布 → 历史版本」** 一键回滚（原生网关运行期故障自动回退 LKG）；
-   - AIO 回滚：先切回备用网关和 DNS，再恢复旧镜像和备份；
-   - 分离栈内核回滚：`./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --rollback`；
+   - Docker 网关一键回滚（支持 `stack` / `aio` / `gateway`）：在原部署目录、以创建快照的同一用户执行 `./scripts/upgrade-gateway.sh --rollback`（自定义指针须带原 `--state-file`；会恢复旧镜像、Compose 与环境文件并可能覆盖后续改动，执行前注意备份；手动 `--rollback` 不自动执行 HA `drain`，双机 HA 活动节点请先手动切走 VIP）；
+   - Linux 原生 systemd 一键回滚：`sudo policygate-manage rollback`（需存在匹配部署模式的既有备份，独立管理的 `sing-box` 内核会被保留）；
    - OpenWrt 回程停用（兼容模式）：`/etc/init.d/pbr-return stop`；
-   - 紧急全网恢复直连：在主路由停用 PBR（或切回原默认网关）；若全屋 DHCP Option 6 唯一指向已停机的 PolicyGate，同步恢复主路由 DNS 下发、刷新终端租约并以 `dig +short www.baidu.com` 验收。
+   - 断网 30 秒急救与恢复直连：先在主路由关闭 PolicyGate 策略路由（旁路由模式把 DHCP 网关改回主路由）；如果终端唯一的 DNS 不可用，把 DNS 改回自动或可用的主路由地址，并重连 Wi-Fi 或续租，确认能正常打开网站后再在宿主机排查或执行上述回滚命令。
 
 ---
 

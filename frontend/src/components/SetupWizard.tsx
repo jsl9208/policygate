@@ -28,6 +28,7 @@ import {
 import { api } from "../api/client";
 import { MixedLoopbackReset } from "./GatewayOverlayPanel";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "./NativeGatewayStatusCard";
+import { formatNativeProbeFlash } from "../utils/gatewaySafety";
 import { useToast } from "./ToastProvider";
 import type {
   ConnAgentEntry,
@@ -509,18 +510,22 @@ export function SetupWizard({
         proxyEngine: detectRes.proxy_engine,
         lkgAvailable: detectRes.lkg_available,
         health: detectRes.health,
+        gatewaySafety: detectRes.gateway_safety ?? null,
         tproxyPort: detectRes.tproxy_port,
         dnsPort: detectRes.dns_port,
         mixedPort: detectRes.mixed_port,
         clashApiOk,
         latencyMs: elapsed,
       });
-      flash(
-        "ok",
-        `原生网关探测成功：sing-box ${detectRes.singbox_version || "在线"}（TProxy ${
-          detectRes.tproxy_port ?? 7895
-        } / DNS ${detectRes.dns_port ?? 1053}）`
-      );
+      const probeFlash = formatNativeProbeFlash({
+        gatewaySafety: detectRes.gateway_safety ?? null,
+        health: detectRes.health,
+        clashApiOk,
+        singboxVersion: detectRes.singbox_version,
+        tproxyPort: detectRes.tproxy_port,
+        dnsPort: detectRes.dns_port,
+      });
+      flash(probeFlash.kind, probeFlash.message);
     } catch (ex) {
       const msg = ex instanceof Error ? ex.message : String(ex);
       setNativeProbe({ ok: false, error: msg });

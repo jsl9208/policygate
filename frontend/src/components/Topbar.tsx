@@ -13,6 +13,7 @@ import {
 } from "../utils/domainTest";
 import { normalizeTraceTarget } from "../utils/traceTarget";
 import type { TopbarHaIndicator } from "../utils/haCluster";
+import type { TopbarSafetyIndicator } from "../utils/gatewaySafety";
 import { BrandLogo } from "./BrandLogo";
 import { Modal } from "./Modal";
 import { ModeSwitch, type ModeControl } from "./ModeSwitch";
@@ -25,6 +26,8 @@ interface TopbarProps {
   dirty: boolean;
   hasLive: boolean;
   liveShortSha?: string;
+  safetyIndicator?: TopbarSafetyIndicator | null;
+  onSafetyClick?: () => void;
   haIndicator?: TopbarHaIndicator | null;
   dark: boolean;
   hideQuickSearch?: boolean;
@@ -45,6 +48,8 @@ export function Topbar({
   dirty,
   hasLive,
   liveShortSha,
+  safetyIndicator,
+  onSafetyClick,
   haIndicator,
   dark,
   hideQuickSearch = false,
@@ -210,16 +215,28 @@ export function Topbar({
       : "测域名分流或追踪去程";
 
   const mobileHiddenBtnClass = mobileActionsInBottomNav ? "!hidden md:!inline-flex" : "";
+  const hasDualAlerts = Boolean(
+    safetyIndicator?.visible && onSafetyClick && haIndicator?.visible && onGoSettings
+  );
 
   return (
     <>
       <header
-        className="sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 md:px-5 w-full max-w-full pg-topbar pg-glass-bar"
+        className="sticky top-0 z-30 flex items-center justify-between gap-1.5 sm:gap-3 px-2.5 sm:px-4 md:px-5 w-full max-w-full pg-topbar pg-glass-bar"
         style={{ borderBottom: "1px solid var(--border)" }}
       >
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
+        <div
+          className="flex items-center gap-2 min-w-0 shrink-0"
+          aria-label="PolicyGate"
+        >
           <BrandLogo size={22} />
-          <span className="font-semibold text-[15px] tracking-tight whitespace-nowrap">PolicyGate</span>
+          <span
+            className={`${
+              hasDualAlerts ? "hidden sm:inline" : ""
+            } font-semibold text-[15px] tracking-tight whitespace-nowrap`.trim()}
+          >
+            PolicyGate
+          </span>
           <span className="hidden xl:inline text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
             统一网关控制与策略中心
           </span>
@@ -701,14 +718,59 @@ export function Topbar({
         )}
 
         {/* Status pill & utility buttons */}
-        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
+        <div className="flex items-center gap-1 sm:gap-2 min-w-0 shrink-0 ml-auto md:ml-0">
           <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
+          {safetyIndicator?.visible && onSafetyClick && (
+            <button
+              type="button"
+              data-testid="topbar-safety-indicator"
+              data-safety-mode={safetyIndicator.mode}
+              onClick={onSafetyClick}
+              aria-label={safetyIndicator.label}
+              className={`inline-flex items-center gap-1 sm:gap-1.5 ${
+                hasDualAlerts ? "px-1.5 sm:px-2 text-[11px] sm:text-xs" : "px-2 text-xs"
+              } 2xl:px-2.5 py-1 rounded-full font-medium cursor-pointer transition whitespace-nowrap`}
+              style={
+                safetyIndicator.tone === "critical"
+                  ? {
+                      background: "var(--critical-soft)",
+                      border: "1px solid var(--critical)",
+                      color: "var(--critical-ink)",
+                    }
+                  : {
+                      background: "var(--warning-soft)",
+                      border: "1px solid var(--warning)",
+                      color: "var(--warning-ink)",
+                    }
+              }
+              title={safetyIndicator.title}
+            >
+              <span
+                className="w-2 h-2 rounded-full inline-block shrink-0"
+                style={{
+                  background:
+                    safetyIndicator.tone === "critical" ? "var(--critical)" : "var(--warning)",
+                }}
+              />
+              {hasDualAlerts ? (
+                <>
+                  <span className="sm:hidden">{safetyIndicator.compactLabel}</span>
+                  <span className="hidden sm:inline">{safetyIndicator.label}</span>
+                </>
+              ) : (
+                <span>{safetyIndicator.label}</span>
+              )}
+            </button>
+          )}
           {haIndicator?.visible && onGoSettings && (
             <button
               type="button"
               data-testid="topbar-ha-indicator"
               onClick={onGoSettings}
-              className="inline-flex items-center gap-1.5 px-2 2xl:px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition whitespace-nowrap"
+              aria-label={haIndicator.label}
+              className={`inline-flex items-center gap-1 sm:gap-1.5 ${
+                hasDualAlerts ? "px-1.5 sm:px-2 text-[11px] sm:text-xs" : "px-2 text-xs"
+              } 2xl:px-2.5 py-1 rounded-full font-medium cursor-pointer transition whitespace-nowrap`}
               style={
                 haIndicator.tone === "critical"
                   ? {
@@ -737,7 +799,10 @@ export function Topbar({
           <button
             type="button"
             onClick={onGoPublish}
-            className="inline-flex items-center gap-1.5 px-2 2xl:px-2.5 py-1 rounded-full text-xs cursor-pointer transition whitespace-nowrap"
+            aria-label={!hasLive ? "尚未发布" : dirty ? "草稿有未发布改动" : "线上一致"}
+            className={`inline-flex items-center gap-1.5 ${
+              hasDualAlerts ? "px-1.5 sm:px-2" : "px-2"
+            } 2xl:px-2.5 py-1 rounded-full text-xs cursor-pointer transition whitespace-nowrap`}
             style={{
               background: "var(--surface-2)",
               border: "1px solid var(--border)",
@@ -752,7 +817,9 @@ export function Topbar({
             <span className="hidden sm:inline">
               {!hasLive ? "尚未发布" : dirty ? "草稿有未发布改动" : `线上一致 ${liveShortSha ? `(${liveShortSha})` : ""}`}
             </span>
-            <span className="sm:hidden max-[360px]:sr-only">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
+            <span className={hasDualAlerts ? "sr-only" : "sm:hidden max-[360px]:sr-only"}>
+              {!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}
+            </span>
           </button>
 
           {routeTraceEnabled && !mobileActionsInBottomNav && (

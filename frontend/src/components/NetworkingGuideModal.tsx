@@ -25,7 +25,9 @@ import {
   AIO_TO_SPLIT_MIGRATION_STEPS,
   HA_FLOATING_VIP_GUIDE,
   OFFLINE_TRIAGE_CARDS,
+  RESCUE_30S_CARD,
   ROUTER_CAPABILITY_BANNER,
+  ROUTER_FAIL_OPEN_GUIDE,
   ROUTER_GUIDES,
   TOPOLOGY_MODES,
   ZERO_DROP_PANEL_BUILD_UPGRADE_CMD,
@@ -33,6 +35,7 @@ import {
   applyGuideNetworkOverrides,
   deriveGuideNetworkInfo,
   formatDnsSummary,
+  getRouterFailOpenNote,
   mapDeploymentToGuideMode,
   renderGuideTemplate,
   type GuideNetworkConflict,
@@ -691,6 +694,28 @@ export function NetworkingGuideModal({
                   </button>
                 )}
               </div>
+
+              {selectedModeSpec.id === "pbr_return" && (
+                <div
+                  className="rounded-xl p-3.5 space-y-1.5 text-xs"
+                  data-testid="topology-fail-open-note"
+                  style={{
+                    background: "var(--surface-2)",
+                    boxShadow: "inset 3px 0 0 var(--good)",
+                  }}
+                >
+                  <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--good-ink)" }}>
+                    <CheckCircle2 size={13} className="shrink-0" />
+                    <span>{ROUTER_FAIL_OPEN_GUIDE.title}</span>
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed m-0" style={{ color: "var(--text-primary)" }}>
+                    {renderGuideTemplate(ROUTER_FAIL_OPEN_GUIDE.summary, net)}
+                  </p>
+                  <p className="text-[11px] leading-relaxed m-0" style={{ color: "var(--text-secondary)" }}>
+                    {ROUTER_FAIL_OPEN_GUIDE.boundary}
+                  </p>
+                </div>
+              )}
             </div>
           )}
 
@@ -886,6 +911,33 @@ export function NetworkingGuideModal({
                 onCopy={handleCopy}
               />
 
+              {/* Fail-Open Recommendation (PBR variants) */}
+              {selectedVariant.id === "pbr_return" && (() => {
+                const failOpen = getRouterFailOpenNote(selectedRouter.id);
+                if (!failOpen) return null;
+                return (
+                  <div
+                    className="rounded-xl p-3.5 space-y-1.5 text-xs"
+                    data-testid={`router-fail-open-${selectedRouter.id}`}
+                    style={{
+                      background: "var(--surface-2)",
+                      boxShadow: "inset 3px 0 0 var(--good)",
+                    }}
+                  >
+                    <div className="font-semibold flex items-center gap-1.5" style={{ color: "var(--good-ink)" }}>
+                      <CheckCircle2 size={13} className="shrink-0" />
+                      <span>主路由 Fail-Open 推荐（单机实测验收 · 保留手动停规则退路）</span>
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed m-0" style={{ color: "var(--text-primary)" }}>
+                      {renderGuideTemplate(failOpen.summary, net)}
+                    </p>
+                    <p className="text-[11px] leading-relaxed m-0" style={{ color: "var(--text-secondary)" }}>
+                      {ROUTER_FAIL_OPEN_GUIDE.boundary}
+                    </p>
+                  </div>
+                );
+              })()}
+
               {/* Pitfall & 1-Step Rollback */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                 <div
@@ -1038,6 +1090,100 @@ export function NetworkingGuideModal({
           {/* ==================== TAB 3: OFFLINE RESCUE & UPGRADE ==================== */}
           {tab === "rescue" && (
             <div className="space-y-4">
+              {/* Top 30-Second Offline Rescue Card */}
+              <div
+                data-testid="rescue-30s-card"
+                className="rounded-xl p-4 space-y-3"
+                style={{
+                  background: "var(--surface-2)",
+                  boxShadow: "inset 3px 0 0 var(--critical)",
+                }}
+              >
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <LifeBuoy size={15} style={{ color: "var(--critical-ink)" }} className="shrink-0" />
+                      <span className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {RESCUE_30S_CARD.title}
+                      </span>
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                        style={{ background: "var(--critical-soft)", color: "var(--critical-ink)" }}
+                      >
+                        {RESCUE_30S_CARD.badge}
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] m-0" style={{ color: "var(--text-secondary)" }}>
+                      {RESCUE_30S_CARD.subtitle}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5">
+                  <div
+                    className="rounded-lg p-3 flex items-start gap-2.5"
+                    style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  >
+                    <span
+                      className="w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] font-semibold shrink-0 mt-0.5"
+                      style={{ background: "var(--critical-soft)", color: "var(--critical-ink)" }}
+                    >
+                      1
+                    </span>
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {RESCUE_30S_CARD.step1Title}
+                      </div>
+                      <p className="text-[11.5px] leading-relaxed m-0" style={{ color: "var(--text-secondary)" }}>
+                        {renderGuideTemplate(RESCUE_30S_CARD.step1Detail, net)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div
+                    className="rounded-lg p-3 space-y-2.5"
+                    style={{ background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <span
+                        className="w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] font-semibold shrink-0 mt-0.5"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        2
+                      </span>
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                          {RESCUE_30S_CARD.step2Title}
+                        </div>
+                        <p className="text-[11.5px] leading-relaxed m-0" style={{ color: "var(--text-secondary)" }}>
+                          {RESCUE_30S_CARD.step2Detail}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {RESCUE_30S_CARD.commands.map((item) => (
+                        <CopyCommandBlock
+                          key={item.id}
+                          label={item.label}
+                          code={item.code}
+                          copiedKey={copiedKey}
+                          itemKey={`rescue-30s-${item.id}`}
+                          onCopy={handleCopy}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="text-[11px] leading-relaxed flex items-start gap-1.5"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <Info size={12} className="shrink-0 mt-0.5" style={{ color: "var(--accent)" }} />
+                  <span>{RESCUE_30S_CARD.escapeHatchTip}</span>
+                </div>
+              </div>
+
               {/* 4 Offline Triage Cards */}
               <div className="space-y-2.5">
                 <div className="text-xs font-semibold flex items-center gap-1.5">

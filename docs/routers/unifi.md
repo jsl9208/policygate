@@ -96,6 +96,8 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
    - **全屋放量**：确认灰度无误后，进入 `Settings → Networks → Default → DHCP Service Management → DHCP DNS Server`，设为 `192.168.1.2`（终端默认网关仍保持 Auto `192.168.1.1`）。
 5. **主路由 WAN/中转健康探针对齐**：
    - PolicyGate 的 `policygate-dataplane.sh` 会自动依据 `PBR_PEER_IP`（默认等于 `GATEWAY_PBR_GW`，即 `10.0.0.1`）对中转口来自主路由的 `:53` 探针放行并 DNAT 到本机 DNS，同时在 `DOCKER-USER` 放行转发与 ICMP 探针；若 UniFi 健康探针源地址与 `GATEWAY_PBR_GW` 不同，请显式在 `.env.stack` 中对齐 `PBR_PEER_IP`。
+6. **Fail-Open 推荐设置与实测边界**：
+   - 按当前 UniFi Network 版本在 `Settings → Routing → Policy-Based Routes` 对应条目中**关闭断网阻断（Kill Switch）并保持启用 Fallback**：当所选出接口处于 `down` 时会回退默认或下一优先级 WAN；**但普通中转 VLAN 上仅下一跳主机不通未必会触发接口 `down` 而自动切回默认 WAN**，务必先在单台测试终端（`192.168.1.100`）实测断路判定，无法自动切回时以在后台手动禁用该 PBR 条目为退路。注：Fail-Open 仅作用于 IP 转发层；DNS 层仅在内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 以实际 VIP 归属验收），只要终端唯一 DNS 不可用，仍需将主路由或终端 DNS 改回 `Auto` 并重连 Wi-Fi/续租。
 
 ---
 

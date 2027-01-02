@@ -127,6 +127,7 @@ GATEWAY_BUILTIN_DNS_FALLBACK_UPSTREAMS=223.5.5.5,119.29.29.29
      ```
    - **方式 B：持久化使用 `pbr` 插件（`opkg install pbr luci-app-pbr`）**：
      在 `服务 → 策略路由（Policy Routing）` 中为接口 `transit`（网关 `10.0.0.2`）添加规则，源地址先填 `192.168.1.100`（全网放量时显式排除 `192.168.1.2`）。
+   - **Fail-Open 推荐设置与边界**：使用 `pbr` 插件时，其 `strict_enforcement` **默认值为 `1`**，请务必核实并显式设为 `0`（如 `uci set pbr.config.strict_enforcement='0' && uci commit pbr && /etc/init.d/pbr restart`），且不在 `table 90` 添加 `blackhole` 路由。注意：`strict_enforcement='0'` 仅处理策略目标接口处于 `down` 时的回退，**无法保证中转接口仍 UP 但对端网关不通时自动发现故障**；若使用上方手写 `table 90` 静态默认路由，仅对端不通不会自行撤销路由，需配合健康探测脚本联动撤路由或手动停用 `ip rule` / `pbr`（上线前请在单台测试终端实测断路验收）。DNS 层仅在内置 `:53` 正常监听且降级上游可达时提供降级解析（双机 HA 以实际 VIP 归属验收），终端唯一 DNS 不可用时仍需恢复可用 DNS 并续租。
 3. **灰度验收通过后再增量下发全屋 DHCP DNS（网关仍为 OpenWrt `192.168.1.1`）**：
    ```sh
    uci del_list dhcp.lan.dhcp_option='6,192.168.1.2' 2>/dev/null || true

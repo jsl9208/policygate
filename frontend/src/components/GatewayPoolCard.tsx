@@ -45,6 +45,7 @@ import {
   needsGatewayReapply,
   shouldAcceptPoolSnapshot,
 } from "../utils/gatewayPool";
+import { formatPoolEntrySafetyBadge } from "../utils/gatewaySafety";
 import { copyToClipboard } from "../utils/settingsMeta";
 
 export interface GatewayPoolCardProps {
@@ -61,7 +62,17 @@ type AddModalTab = "join" | "manual";
 function gatewayOnlineDotClass(entry: GatewayPoolEntry): string {
   if (!entry.enabled || entry.maintenance) return "pg-status-dot-muted";
   if (!entry.status.reachable) return "pg-status-dot-error";
-  if (!entry.status.singbox_running || Boolean(entry.status.last_error)) return "pg-status-dot-warn";
+  if (entry.status.escape_hatch || entry.status.gateway_safety?.escape_hatch) {
+    return "pg-status-dot-error";
+  }
+  if (
+    entry.status.lkg_env_fallback ||
+    entry.status.gateway_safety?.lkg_env_fallback ||
+    !entry.status.singbox_running ||
+    Boolean(entry.status.last_error)
+  ) {
+    return "pg-status-dot-warn";
+  }
   return "pg-status-dot-good";
 }
 
@@ -749,6 +760,7 @@ export function GatewayPoolCard({
                 haActivatingStandbyId
               );
               const syncBadge = formatGatewaySyncBadge(gw);
+              const safetyBadge = formatPoolEntrySafetyBadge(gw.status);
               const showReapply = needsGatewayReapply(gw);
               const isProbing = probingId === gw.id;
               const isReapplying = reapplyingId === gw.id;
@@ -798,6 +810,16 @@ export function GatewayPoolCard({
                               已停用
                             </span>
                           )}
+                          {safetyBadge && (
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                              data-testid={`gateway-pool-safety-${gw.id}`}
+                              style={{ background: safetyBadge.bg, color: safetyBadge.fg }}
+                              title={safetyBadge.title}
+                            >
+                              {safetyBadge.label}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] flex items-center gap-2" style={{ color: "var(--text-muted)" }}>
                           <span className="tabular-nums">优先级 {gw.ha_priority}</span>
@@ -842,11 +864,25 @@ export function GatewayPoolCard({
                           ? `sing-box ${gw.status.singbox_version}`
                           : "版本待探测"}
                       </div>
-                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      <div
+                        className="text-[11px]"
+                        style={{
+                          color:
+                            safetyBadge?.mode === "escape_hatch"
+                              ? "var(--critical-ink)"
+                              : safetyBadge?.mode === "lkg_env_fallback"
+                              ? "var(--warning-ink)"
+                              : "var(--text-muted)",
+                        }}
+                      >
                         {!gw.status.reachable
                           ? "控制口未连"
+                          : safetyBadge?.mode === "escape_hatch"
+                          ? "逃生舱 DNS 保底中"
                           : gw.status.singbox_running
-                          ? gw.status.clash_reachable
+                          ? safetyBadge?.mode === "lkg_env_fallback"
+                            ? "内核运行 · 环境兜底"
+                            : gw.status.clash_reachable
                             ? "内核运行中"
                             : "内核运行 · 监控未连"
                           : "内核未运行"}
@@ -981,7 +1017,10 @@ export function GatewayPoolCard({
                     <div
                       className="px-4 pb-2.5 -mt-1 flex items-start gap-1.5 text-[11px] leading-snug"
                       style={{
-                        color: gw.status.reachable ? "var(--warning-ink)" : "var(--critical-ink)",
+                        color:
+                          !gw.status.reachable || safetyBadge?.mode === "escape_hatch"
+                            ? "var(--critical-ink)"
+                            : "var(--warning-ink)",
                       }}
                     >
                       <AlertTriangle size={12} className="shrink-0 mt-0.5" />
